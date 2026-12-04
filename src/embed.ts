@@ -6,6 +6,7 @@ import type { Icons } from './react/edit/Toolbar'
 import type { StringsOverride } from './react/strings'
 import { createViewerController, type ViewerController } from './react/controller'
 import type { FontSource } from './core/fonts'
+import type { PdfJsSource } from './react/pdf/source'
 
 export type MountOptions = Omit<DocViewerProps, 'styleTarget'>
 
@@ -53,18 +54,21 @@ const ElementBase: typeof HTMLElement = typeof HTMLElement === 'undefined' ? (cl
  * Attributes: src, name, language (a source file's: "typescript", "py"…), editable, toolbar / thumbnails / save / download /
  * file-menu / open / capture-select-all ("false" to turn off), theme ("light" | "dark" | "auto"),
  * locale (BCP 47 tag for number/date formatting and numeric input: "de-DE" reads 1,5), fonts (a JSON list of `{ family, src, weight?, style?, unicodeRange? }` with URLs);
+ * pdfjs (the address of pdf.js's module file, `…/build/pdf.min.mjs`, for PDF files);
  * real-time collaboration: collab (hub WebSocket URL), room, user (display name), base (snapshot seq `src` was opened at).
  * Properties: `file` (File/Blob/ArrayBuffer) for local data; `icons` (map or resolver, as DocViewer's `icons`);
  * `fonts` (as DocViewer's `fonts`, bytes too; over the attribute); `strings` (texts replacing the optional enclosing table or English).
- * `controller` (ViewerController) for state and commands; `headless` displays the document alone.
+ * `controller` (ViewerController) for state and commands; `headless` displays the document alone; `pdfjs` (as
+ * DocViewer's `pdfjs`: the module, a function importing it, `{ module, assets }`; over the attribute).
  */
 export class OfficeViewerElement extends ElementBase {
-  static observedAttributes = ['src', 'name', 'language', 'toolbar', 'thumbnails', 'editable', 'save', 'download', 'file-menu', 'open', 'capture-select-all', 'theme', 'collab', 'room', 'user', 'base', 'comments', 'locale', 'fonts', 'headless']
+  static observedAttributes = ['src', 'name', 'language', 'toolbar', 'thumbnails', 'editable', 'save', 'download', 'file-menu', 'open', 'capture-select-all', 'theme', 'collab', 'room', 'user', 'base', 'comments', 'locale', 'fonts', 'headless', 'pdfjs']
   private viewer?: MountedViewer
   private _file?: Blob | ArrayBuffer
   private _icons?: Icons
   private _strings?: StringsOverride
   private _fonts?: readonly FontSource[]
+  private _pdfjs?: PdfJsSource
   // one function each for the element's life: a new one with every update would run the viewer's load effect again (a `load` event per update)
   private readonly onLoad: NonNullable<MountOptions['onLoad']> = (client) => this.dispatchEvent(new CustomEvent('load', { detail: { kind: client.kind, name: client.name } }))
   private readonly onError: NonNullable<MountOptions['onError']> = (error) => this.dispatchEvent(new CustomEvent('error', { detail: error }))
@@ -100,6 +104,14 @@ export class OfficeViewerElement extends ElementBase {
   }
   set fonts(v: readonly FontSource[] | undefined) {
     this._fonts = v
+    this.sync()
+  }
+
+  get pdfjs() {
+    return this._pdfjs
+  }
+  set pdfjs(v: PdfJsSource | undefined) {
+    this._pdfjs = v
     this.sync()
   }
 
@@ -143,6 +155,7 @@ export class OfficeViewerElement extends ElementBase {
       headless: this.hasAttribute('headless') && this.getAttribute('headless') !== 'false',
       controller: this.controller,
       fonts: this._fonts ?? fontsAttr(this.getAttribute('fonts')),
+      pdfjs: this._pdfjs ?? (this.getAttribute('pdfjs') || undefined),
       collab:
         this.getAttribute('collab') && this.getAttribute('room')
           ? {

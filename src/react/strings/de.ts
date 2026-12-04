@@ -53,7 +53,7 @@ export const de: Strings = {
   untitled: { docx: 'Unbenanntes Dokument', xlsx: 'Unbenannte Tabelle', pptx: 'Unbenannte Präsentation' },
   newWhat: { docx: 'Ein neues Dokument', xlsx: 'Eine neue Tabelle', pptx: 'Eine neue Präsentation' },
 
-  kind: { docx: 'Word-Dokument', xlsx: 'Excel-Arbeitsmappe', pptx: 'PowerPoint-Präsentation' },
+  kind: { docx: 'Word-Dokument', xlsx: 'Excel-Arbeitsmappe', pptx: 'PowerPoint-Präsentation', pdf: 'PDF-Dokument' },
   from: { pages: 'Apple-Pages-Dokument', keynote: 'Apple-Keynote-Präsentation', numbers: 'Apple-Numbers-Tabelle', visio: 'Microsoft-Visio-Zeichnung' },
   converted: {
     doc: 'Word-97-2003-Dokument',
@@ -518,6 +518,23 @@ export const de: Strings = {
     notShown: 'Das Bild wird nicht angezeigt',
     size: 'Bildgröße',
     notDrawn: 'Das SVG-Bild konnte nicht dargestellt werden.',
+  },
+
+  pdf: {
+    status: (page: number, count: number, locale: string | undefined = undefined) => `Seite ${page.toLocaleString(locale)} von ${count.toLocaleString(locale)}`,
+    noReader: 'Dieser Viewer kann keine PDF-Dateien anzeigen: pdf.js wurde ihm nicht übergeben. Laden Sie die Datei herunter, um sie zu öffnen.',
+    notShown: 'Die PDF-Datei wird nicht angezeigt.',
+    password: 'Diese PDF-Datei ist durch ein Kennwort geschützt.',
+    wrongPassword: 'Das Kennwort ist falsch. Versuchen Sie es erneut.',
+    passwordLabel: 'Kennwort',
+    unlock: 'Öffnen',
+    damaged: 'Die Datei ist beschädigt oder keine PDF-Datei.',
+    page: (n: number, locale: string | undefined = undefined) => `Seite ${n.toLocaleString(locale)}`,
+    pages: 'Seiten',
+    pageSize: 'Seitengröße',
+    version: 'PDF-Version',
+    producer: 'PDF-Erzeuger',
+    application: 'Anwendung',
   },
 
   pptx: {

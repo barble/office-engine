@@ -82,7 +82,7 @@ export async function viewer(params: Params, opts: { wait?: boolean; page?: stri
   return v
 }
 
-export const READY = { docx: '.de-page-inner', xlsx: '.de-grid', pptx: '.de-slide-inner' } as const
+export const READY = { docx: '.de-page-inner', xlsx: '.de-grid', pptx: '.de-slide-inner', pdf: '.de-pdf-page .textLayer span' } as const
 
 export class Viewer {
   readonly errors: string[] = []
