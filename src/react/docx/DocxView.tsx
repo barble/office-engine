@@ -33,6 +33,7 @@ import { layoutTabs } from './tabs'
 import { formatCount, formatNumber, useStrings } from '../strings'
 import { docxFonts, docxPageFonts } from '../../core/fonts'
 import { useDocFonts } from '../common/fonts'
+import { countWords } from './count'
 
 const PX = 4 / 3
 const GAP = 16
@@ -457,7 +458,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     const id = setTimeout(() => {
       let n = 0
       const count = (b: Block) => {
-        if (b.t === 'p') n += shownText(b).split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length
+        if (b.t === 'p') n += countWords(shownText(b))
         else if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) c.blocks.forEach(count)
       }
       st.blocks.forEach(count)
