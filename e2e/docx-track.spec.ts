@@ -62,7 +62,7 @@ describe('docx tracked changes', () => {
     await v.page.waitForTimeout(250)
     let ps = await docxParas((await v.save()).bytes)
     expect(show(ps.find((p) => show(p).startsWith('Hire'))!)).toBe('Hire the platform tea[-m]')
-    // typing at the caret (Save took the focus: put it back after "tea") goes in as inserted text, before the deletion
+    // typing at the caret, after "tea", goes in as inserted text, before the deletion
     await v.selectText('platform tea', 'end')
     await v.page.keyboard.type('ms')
     await v.page.waitForTimeout(250)

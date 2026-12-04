@@ -532,6 +532,25 @@ function Viewer(props: DocViewerProps) {
     handle.addEventListener('pointercancel', up)
   }
   const rootRef = useRef<HTMLDivElement>(null)
+  /**
+   * A click on Save leaves the focus in the field it is in. What that field writes as it loses the focus is written
+   * first, as when the button took the focus: a cell or a sheet's name being typed, a font size, the word an IME is
+   * composing. Then the focus goes back to the field, unless its blur put it elsewhere (a cell gives it to its grid)
+   * or the field went away with its edit (a sheet's name).
+   */
+  const saveFromBar = async () => {
+    const root = rootRef.current
+    const scope = root?.getRootNode() as Document | ShadowRoot | undefined
+    const field = scope?.activeElement as HTMLElement | null | undefined
+    if (root && field && root.contains(field) && isTextEntry(field)) {
+      field.blur()
+      // the field's edit renders before the focus goes back
+      await new Promise((r) => setTimeout(r))
+      const now = scope!.activeElement
+      if ((!now || !root.contains(now)) && field.isConnected) field.focus({ preventScroll: true })
+    }
+    await save()
+  }
   // captureSelectAll: Ctrl/⌘+A from the rest of the page too (the viewer's own keys are handled in onKeyDown below)
   useEffect(() => {
     const root = rootRef.current
@@ -777,7 +796,17 @@ function Viewer(props: DocViewerProps) {
             </button>
           )}
           {client && canSave && ((editing && !readOnly) || dirty) && (
-            <button type="button" className={dirty ? 'de-mode de-save-dirty' : 'de-mode'} disabled={saving} onClick={() => void save()} title={t.bar.saveTitle}>
+            // a click leaves the focus in the document (as the toolbar's buttons do), so Ctrl/⌘+Z goes on undoing there;
+            // aria-disabled, not disabled, while it saves: a disabled button loses the focus to the page, out of the viewer
+            // (a second save is refused by saveFile itself)
+            <button
+              type="button"
+              className={dirty ? 'de-mode de-save-dirty' : 'de-mode'}
+              aria-disabled={saving}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => void saveFromBar()}
+              title={t.bar.saveTitle}
+            >
               <Icon name="save" size={16} />
               {saving ? t.bar.saving : dirty || onSave ? t.bar.save : t.bar.download}
             </button>

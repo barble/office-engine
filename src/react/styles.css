@@ -748,7 +748,7 @@
 .de-mode-on { border-color: var(--de-accent); color: var(--de-accent); }
 .de-save-dirty { background: var(--de-accent); border-color: var(--de-accent); color: var(--de-accent-ink); }
 .de-save-dirty:hover { background: var(--de-accent-hover); }
-.de-mode:disabled { opacity: 0.6; cursor: default; }
+.de-mode:disabled, .de-mode[aria-disabled='true'] { opacity: 0.6; cursor: default; }
 .de-ebar-host {
   flex: none;
   padding: 6px 10px;
