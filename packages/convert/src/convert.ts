@@ -117,6 +117,8 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
     const name = opts.name ?? (typeof File !== 'undefined' && input instanceof File ? input.name : undefined)
     const info = await engine.open(input, { ...(name ? { name } : {}), ...(opts.encoding ? { encoding: opts.encoding } : {}), ...(opts.language ? { language: opts.language } : {}), maxUnpacked: opts.maxUnpacked ?? GB })
     aborted(opts.signal)
+    // (the viewer shows a PDF as it is, through pdf.js: nothing here reads its pages)
+    if (info.kind === 'pdf') throw new ConvertError('A PDF file cannot be converted: it is only shown, as it is, by the viewer', 'unsupported')
     const to = opts.to ?? info.kind
     if (!WRITES[info.kind].includes(to)) {
       throw new ConvertError(`A ${KIND_NAME[info.kind]} cannot be written as ${to.toUpperCase()}: ${WRITES[info.kind].map((t) => t.toUpperCase()).join(', ')}`, 'unsupported')

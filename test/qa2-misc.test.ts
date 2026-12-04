@@ -221,13 +221,9 @@ describe('P3-029 / N3-005: a file that is not what its name says', () => {
     expect((await openAs(await sample('sample.docx'), 'x.doc')).info.kind).toBe('docx')
   })
 
-  test('a PDF, an image, an empty file: the message says what the file is', async () => {
+  test('a PDF opens as one whatever its name says; an image, an empty file: the message says what the file is', async () => {
     const pdf = enc('%PDF-1.7\n%âãÏÓ\n1 0 obj\n<< /Type /Catalog >>\nendobj\n')
-    for (const name of ['congvan.pdf.docx', 'fake.docx', 'scan.xls', 'x.pptx', 'noname']) {
-      const msg = await failure(pdf, name)
-      expect(msg).toMatch(/^This is a PDF file/)
-      expect(msg).not.toMatch(RAW)
-    }
+    for (const name of ['congvan.pdf.docx', 'fake.docx', 'scan.xls', 'x.pptx', 'noname']) expect((await openAs(pdf, name)).info).toMatchObject({ kind: 'pdf', name })
     expect(await failure(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, ...new Array(40).fill(0)]), 'logo.xlsx')).toMatch(/^This is a PNG image/)
     expect(await failure(new Uint8Array(0), 'e.docx')).toBe('The file is empty')
     expect(await failure(Uint8Array.from({ length: 300 }, (_, i) => (i * 7 + 200) & 0xff), 'random.docx')).toMatch(/not in a format that can be opened here/)

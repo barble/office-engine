@@ -3,6 +3,14 @@ import { createRoot } from 'react-dom/client'
 import { DocViewer, type DocSource, type ThemeMode as Theme } from '../src'
 import type { CollabOptions } from '../src/collab'
 import { OPEN_ACCEPT } from '../src/react/file/importFile'
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+
+/** pdf.js for PDF files, imported when one is first shown (the library ships none) */
+async function pdfjs() {
+  const lib = await import('pdfjs-dist')
+  lib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+  return lib
+}
 
 const SAMPLES = [
   { label: 'sample.docx', url: 'samples/sample.docx' },
@@ -19,6 +27,7 @@ const SAMPLES = [
   { label: 'sample.ods', url: 'samples/sample.ods' },
   { label: 'sample.odp', url: 'samples/sample.odp' },
   { label: 'sample.rtf', url: 'samples/sample.rtf' },
+  { label: 'sample.pdf', url: 'samples/sample.pdf' },
   { label: 'sample.csv', url: 'samples/sample.csv' },
   { label: 'sample.md', url: 'samples/sample.md' },
   { label: 'sample.html', url: 'samples/sample.html' },
@@ -228,10 +237,10 @@ function App() {
         {sharing && <span style={{ color: /failed/.test(sharing) ? c.danger : c.muted }}>{sharing}</span>}
       </div>
       <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
-        <DocViewer src={src} onLoad={onLoad} onDirtyChange={setDirty} editable collab={collab} theme={theme} />
+        <DocViewer src={src} onLoad={onLoad} onDirtyChange={setDirty} editable collab={collab} theme={theme} pdfjs={pdfjs} />
         {drag && (
           <div style={{ position: 'absolute', inset: 12, border: `2px dashed ${c.accent}`, borderRadius: 12, background: 'rgba(26,115,232,.06)', display: 'grid', placeItems: 'center', fontSize: 16, color: c.accent, pointerEvents: 'none' }}>
-            Drop an Office, Pages, Keynote, Numbers, Visio, CSV, text, Markdown, HTML, Mermaid, PlantUML or Graphviz file
+            Drop an Office, Pages, Keynote, Numbers, Visio, PDF, CSV, text, Markdown, HTML, Mermaid, PlantUML or Graphviz file
           </div>
         )}
       </div>

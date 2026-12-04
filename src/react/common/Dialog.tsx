@@ -10,7 +10,11 @@ export interface PromptSpec {
   ok?: string
   /** multi-line input */
   area?: boolean
+  /** a password: typed unseen, never filled in by the browser */
+  secret?: boolean
   onOk: (value: string) => void
+  /** closed without OK (Cancel, Escape, a click outside) */
+  onCancel?: () => void
   /** extra button (e.g. "Remove link") */
   extra?: { label: string; run: () => void }
   note?: ReactNode
@@ -29,6 +33,10 @@ export function PromptDialog({ spec, onClose }: { spec: PromptSpec; onClose: () 
     onClose()
     spec.onOk(v)
   }
+  const cancel = () => {
+    onClose()
+    spec.onCancel?.()
+  }
   const actions: DialogAction[] = [
     ...(spec.extra
       ? [
@@ -42,16 +50,16 @@ export function PromptDialog({ spec, onClose }: { spec: PromptSpec; onClose: () 
           },
         ]
       : []),
-    { label: t.common.cancel, onClick: onClose },
+    { label: t.common.cancel, onClick: cancel },
     { label: spec.ok ?? t.common.ok, primary: true, submit: true, onClick: done },
   ]
   return (
-    <Dialog title={spec.title} onClose={onClose} onSubmit={done} actions={actions}>
+    <Dialog title={spec.title} onClose={cancel} onSubmit={done} actions={actions}>
       {spec.label && <label className="de-dialog-label">{spec.label}</label>}
       {spec.area ? (
         <textarea ref={ref} rows={3} value={v} placeholder={spec.placeholder} onChange={(e) => setV(e.target.value)} />
       ) : (
-        <input ref={ref} value={v} placeholder={spec.placeholder} onChange={(e) => setV(e.target.value)} />
+        <input ref={ref} value={v} placeholder={spec.placeholder} onChange={(e) => setV(e.target.value)} {...(spec.secret ? { type: 'password', autoComplete: 'off' } : {})} />
       )}
       {spec.note && <div className="de-dialog-note">{spec.note}</div>}
     </Dialog>

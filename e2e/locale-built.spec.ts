@@ -5,7 +5,7 @@ import { parasToDocx, rowsToXlsx } from '../src/core/convert'
 import { unzipSync, zipSync, strFromU8, strToU8 } from 'fflate'
 import { useBrowser, viewer, type Viewer, SAMPLES } from './harness'
 
-import { builtModule, useBuiltPackage } from './built-package'
+import { builtModule, packageRoot, useBuiltPackage } from './built-package'
 
 useBuiltPackage()
 useBrowser()
@@ -119,7 +119,9 @@ describe('built package localization', () => {
 
   test('standalone production embed loads English and explicitly imported German', async () => {
     const v = await viewer({}, { page: 'built-locale.html', wait: false, locale: 'vi-VN' })
-    await v.page.addScriptTag({ url: builtModule('office-engine.embed.js') })
+    // as a host serves it: a static file. (Vite's dev server would rewrite its dynamic import(), of pdf.js by its
+    // address, with an import statement of its own client, which a classic script cannot hold)
+    await v.page.addScriptTag({ content: readFileSync(`${packageRoot}/dist/office-engine.embed.js`, 'utf8') })
     await v.page.evaluate(() => {
       const el = document.createElement('office-viewer')
       el.setAttribute('src', '/samples/sample.docx')

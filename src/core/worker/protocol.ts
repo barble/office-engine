@@ -17,6 +17,12 @@ export interface MeasuredText extends Omit<TextMeasure, 'pieces'> {
   pieces: { from: number; to: number; family: string; width: number }[]
 }
 
+/**
+ * What a file opens as: a Word document, an Excel workbook, a PowerPoint presentation (also the files converted to
+ * them), or a PDF file, shown as it is (view only: pdf.js, which the host gives the viewer, draws its pages)
+ */
+export type FileKind = DocKind | 'pdf'
+
 export interface PdfExport {
   /** the slides written, by index (default all); hidden ones only with `hidden` */
   slides?: number[]
@@ -53,7 +59,7 @@ export interface OpenParams {
 }
 
 export interface OpenResult {
-  kind: DocKind
+  kind: FileKind
   name?: string
   size: number
   /** the file was converted from another format (shown read-only): Apple Pages (as docx), Keynote (as pptx), Numbers (as xlsx), Microsoft Visio (as pptx) */
@@ -164,6 +170,8 @@ export interface Methods {
   pdf(opts?: PdfExport): Blob
   /** a slide as an SVG picture, drawn as the PDF draws it */
   'pptx.svg'(index: number): string
+  /** a PDF file's bytes from `start` to `end` (excluded), as pdf.js asks for them */
+  'pdf.read'(start: number, end: number): Uint8Array
   /** collaboration (src/collab): a shared XLSX operation, outside the undo history; `rec` reverts it */
   'collab.xlsx.apply'(op: XOp): { res: XlsxEditResult | null; rec: number | null }
   'collab.xlsx.revert'(rec: number): XlsxEditResult | null

@@ -7,7 +7,7 @@
  */
 import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import { formatCommand } from './edit/format-values'
-import type { DocKind } from '../core/opc'
+import type { FileKind } from '../core/worker/protocol'
 import { stepZoom, type Zoom } from './common/ZoomControl'
 import { useLatest } from './common/hooks'
 
@@ -29,8 +29,8 @@ export interface ViewerOutline {
 export interface ViewerState {
   /** counts the changes */
   rev: number
-  /** the open document's kind, null before one is open */
-  kind: DocKind | null
+  /** the open document's kind ('pdf' for a PDF file, shown as it is), null before one is open */
+  kind: FileKind | null
   /** loading or downloading */
   loading: boolean
   editing: boolean

@@ -22,6 +22,8 @@ import { SourceEditor } from './source/SourceEditor'
 import { CodeView } from './source/CodeView'
 import { LANGUAGE_EXT, LANGUAGE_NAME, languageOf } from '../core/syntax'
 import { PictureView } from './picture/PictureView'
+import { PdfView } from './pdf/PdfView'
+import type { PdfJsSource } from './pdf/source'
 import { PptxView } from './pptx/PptxView'
 import { useDocument } from './useDocument'
 import { XlsxView } from './xlsx/XlsxView'
@@ -38,7 +40,8 @@ export interface DocViewerProps {
    * File, Blob, ArrayBuffer, Uint8Array or URL (HTTP Range requests are used when the server supports them): an Office file,
    * an Apple Pages / Keynote / Numbers file or a Microsoft Visio drawing (view only), CSV / TSV / text / Markdown / HTML (opened as a
    * workbook / document),
-   * an SVG picture, a Mermaid / PlantUML / Graphviz diagram, or a source file (main.ts, script.py, config.json…: shown as code).
+   * an SVG picture, a Mermaid / PlantUML / Graphviz diagram, a source file (main.ts, script.py, config.json…: shown as code),
+   * or a PDF file (view only, drawn by `pdfjs`).
    */
   src: DocSource | null | undefined
   /** Display name (defaults to File.name or the URL's last segment); its extension also tells the format of a source without one. */
@@ -157,9 +160,17 @@ export interface DocViewerProps {
    * out again when it arrives.
    */
   fonts?: readonly FontSource[]
+  /**
+   * pdf.js (pdfjs-dist 4 or later), which PDF files are shown with: the library ships none and depends on none.
+   * `() => import('pdfjs-dist')` (its worker set up as pdf.js asks: `GlobalWorkerOptions.workerSrc`), the address of its
+   * module file (`…/build/pdf.min.mjs`: its worker, character maps and fonts are then found beside it), or
+   * `{ module, assets }` with the address of its `cmaps/`, `standard_fonts/` and `wasm/` folders. Without it a PDF
+   * file opens to a message (its File menu still downloads it).
+   */
+  pdfjs?: PdfJsSource
 }
 
-const EXT: Record<string, string> = { docx: '.docx', xlsx: '.xlsx', pptx: '.pptx' }
+const EXT: Record<string, string> = { docx: '.docx', xlsx: '.xlsx', pptx: '.pptx', pdf: '.pdf' }
 const IMPORTED_BADGE: Record<PlainFormat, string> = { csv: 'csv', tsv: 'tsv', text: 'txt', markdown: 'md', html: 'html', svg: 'svg', mermaid: 'mmd', plantuml: 'puml', graphviz: 'dot', code: 'code' }
 /** plain formats saved back as themselves: Markdown and HTML built again from the document when it was edited, SVG and source files from their text */
 const SAVES_SOURCE = new Set<PlainFormat>(['markdown', 'html', 'svg', 'code'])
@@ -242,7 +253,9 @@ function Viewer(props: DocViewerProps) {
   }, [saveSession])
   const viewCtl = useMemo(() => ctl.createView(), [ctl, client])
   const docName = renamed ?? loadName
-  const collab = useCollab(client, props.collab)
+  // a PDF file: shown as it is, view only (nothing in it is edited, commented on or shared live)
+  const isPdf = client?.kind === 'pdf'
+  const collab = useCollab(client, isPdf ? undefined : props.collab)
   const srcFormat = client?.info?.imported
   // an SVG file: the picture alone, read only (its text is edited in the source pane)
   const isPicture = srcFormat === 'svg'
@@ -250,7 +263,7 @@ function Viewer(props: DocViewerProps) {
   const isCode = srcFormat === 'code'
   const codeLang = client?.info?.language ?? ''
   // converted from another format (Apple Pages, Keynote, Numbers, Microsoft Visio): view only
-  const readOnly = !!client?.info?.from || isPicture || (isCode && !!props.collab)
+  const readOnly = !!client?.info?.from || isPicture || isPdf || (isCode && !!props.collab)
   // with collaboration, editing waits for the shared history (offline edits sync on reconnect)
   const canEdit = !readOnly && (!props.collab || collab.status === 'live' || collab.status === 'offline')
   const [statusEl, setStatusEl] = useState<HTMLSpanElement | null>(null)
@@ -336,7 +349,7 @@ function Viewer(props: DocViewerProps) {
   }, [client])
 
   // ---- comments ----
-  const cmOn = props.comments !== false && !isPicture && !isCode
+  const cmOn = props.comments !== false && !isPicture && !isCode && !isPdf
   const cmCtl = useMemo(() => (client && cmOn ? new CommentsCtl(client) : null), [client, cmOn])
   useEffect(() => () => cmCtl?.dispose(), [cmCtl])
   const cmOpts = props.comments || {}
@@ -423,8 +436,8 @@ function Viewer(props: DocViewerProps) {
     const text = code ?? ((await client.call('plain.source')) as string | null) ?? ''
     return isCode && crlf.current ? text.replace(/\r?\n/g, '\r\n') : text
   }, [client, rebuilds, saveFormat, code, isCode])
-  // saving without onSave means downloading
-  const canSave = allowSave && (!!onSave || allowDownload)
+  // saving without onSave means downloading (a PDF file has nothing to save: it is downloaded as it is)
+  const canSave = allowSave && (!!onSave || allowDownload) && !isPdf
   const saveFile = useCallback(async (original = false) => {
     if (!client || !saveSession.live || saveSession.saving || !(original ? allowDownload : canSave)) return
     saveSession.saving = true
@@ -685,6 +698,7 @@ function Viewer(props: DocViewerProps) {
       <div className="de-center">{t.bar.noDocument}</div>
     )
   } else if (isPicture) body = <PictureView key={clientKey(client)} client={client} />
+  else if (isPdf) body = <PdfView key={clientKey(client)} client={client} pdfjs={props.pdfjs} initialZoom={zoom} />
   else if (isCode)
     body =
       code === null || shownCode === null ? (

@@ -12,6 +12,7 @@ python3 -m venv .venv && .venv/bin/pip install python-docx openpyxl python-pptx 
 .venv/bin/python scripts/fixtures.py --large   # generate samples + heavy files (--large-deck: only the deck the browser tests need)
 bun scripts/iwork-samples.ts                   # sample.pages / .key / .numbers (built by test/iwork-builder.ts)
 bun scripts/visio-samples.ts                   # sample.vsdx (built by test/visio-builder.ts)
+bun scripts/pdf-sample.ts                      # sample.pdf (built by test/pdf-builder.ts)
 bun scripts/legacy-samples/doc.ts              # .doc / .ppt / .rtf test fixtures and samples (also ppt.ts, rtf.ts; .xls / .odt / .ods / .odp from the *.py scripts: see scripts/legacy-samples/*.md)
 bun run screenshots  # README screenshots -> docs/screenshots/ (headless Chromium)
 bun run gifs         # README GIFs (300k-row sheet opening, collaboration) -> docs/screenshots/*.gif (headless Chromium + ffmpeg)
@@ -82,6 +83,7 @@ The app reads `DocViewer` props from the query string (`?src=samples/sample.docx
 | `pptx-qa3.spec.ts`         | presentation regressions (QA 3): undo / redo of text typed in a shape, the state of the buttons, typing and the slide list               |
 | `focus-qa3.spec.ts`        | the keyboard after a dialog, a thumbnail or a sheet tab: focus trap, focus return, Ctrl+S                                                |
 | `file-menu.spec.ts`        | every File entry: New, Open (conversions), Import, Save, Rename, Download as, Details, Print                                             |
+| `pdf.spec.ts`              | PDF files with pdf.js: text selected with the mouse and copied, links, bookmarks, zoom, long files, File menu, no pdf.js                 |
 | `permissions.spec.ts`      | `allowSave` / `allowDownload` combinations, image download, Ctrl+S / Ctrl+P                                                              |
 | `color.spec.ts`            | custom colors (system picker, recent list, persistence) in the 3 formats                                                                 |
 | `code.spec.ts`             | code blocks in Markdown and source files: syntax colors, editing, bytes and line breaks kept                                             |

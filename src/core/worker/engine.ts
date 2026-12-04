@@ -1,9 +1,10 @@
 import { DocxDocument } from '../docx/parser'
 import { addImage, addLink, applyEdit, applyTable, convertParas, ensureStyle, saveDocx, setHeaderFooter, setPage, setStyleLook } from '../docx/writer'
 import type { CanonStyle, EditOp, HFSet, PageSet, ParaSpec, StyleLook, TableOp } from '../docx/types'
-import { OpcPackage, type DocKind } from '../opc'
+import { OpcPackage } from '../opc'
 import { PptxPresentation } from '../pptx/parser'
-import { BlobSource, openSource, type DocSource } from '../source'
+import { BlobSource, openSource, type ByteSource, type DocSource } from '../source'
+import { isPdf, namedPdf } from '../filetype'
 import { decodeText, HAS_SOURCE, isMhtml, mayBePlain, mhtmlToHtml, plainFormat, plainToOffice, ungzipped, unpackedName } from '../plain'
 import { languageOf, languageOfFile } from '../syntax'
 import { knownEncoding } from '../encoding'
@@ -22,7 +23,7 @@ import { XlsxCollabWorker } from '../../collab/xlsx-worker'
 import type { XOp } from '../../collab/xlsx-ops'
 import { PptxCollabWorker } from '../../collab/pptx-worker'
 import type { POp } from '../../collab/pptx-ops'
-import type { Events, MeasuredText, Methods, OpenParams, OpenResult, PdfExport } from './protocol'
+import type { Events, FileKind, MeasuredText, Methods, OpenParams, OpenResult, PdfExport } from './protocol'
 import type { FontSource } from '../fonts'
 import { FontBook, type TextSpec } from '../font/book'
 import type { Shaper } from '../font/text'
@@ -46,7 +47,7 @@ type Emit = <K extends keyof Events>(event: K, data: Events[K]) => void
 /** Format-agnostic engine; runs inside the worker (or directly, e.g. in tests). */
 export class Engine {
   private pkg?: OpcPackage
-  private kind?: DocKind
+  private kind?: FileKind
   private docx?: DocxDocument
   private xlsx?: XlsxWorkbook
   private xlsxEd?: XlsxEditor
@@ -54,6 +55,8 @@ export class Engine {
   private abort = new AbortController()
   private plainText: string | null = null
   private original: Blob | null = null
+  /** a PDF file: read as the view asks (pdf.js draws it on the main thread) */
+  private pdfFile?: ByteSource
 
   constructor(private emit: Emit) {}
 
@@ -68,6 +71,12 @@ export class Engine {
     const size = source.size
     // the first bytes say the format, whatever the name says (a real .doc named .docx, a web page named .xls): a ZIP is a package
     const first = source.size ? await source.read(0, Math.min(source.size, 4096)) : new Uint8Array(0)
+    // a PDF file: shown as it is, nothing converted or read here (its pages are read where they are drawn)
+    if (isPdf(first, namedPdf(name, source.type))) {
+      this.kind = 'pdf'
+      this.pdfFile = source
+      return { kind: 'pdf', name, size }
+    }
     const head = first[0] === 0x50 && first[1] === 0x4b && !mayBePlain(name) ? null : first
     // Word / Excel / PowerPoint 97-2003, RTF, flat OpenDocument: converted to the Office Open XML file they open as (editable)
     const legacy = head && legacyFormatOf(head)
@@ -154,6 +163,13 @@ export class Engine {
         return this.plainText
       case 'plain.original':
         return this.original
+      case 'pdf.read': {
+        const pdf = this.need(this.pdfFile)
+        const [a, b] = args as [number, number]
+        if (!Number.isFinite(a) || !Number.isFinite(b)) throw new Error('Invalid range')
+        const start = Math.max(0, Math.min(pdf.size, Math.floor(a)))
+        return pdf.read(start, Math.max(0, Math.min(pdf.size, Math.ceil(b)) - start))
+      }
       case 'docx.start': {
         const doc = this.need(this.docx)
         try {
@@ -198,7 +214,7 @@ export class Engine {
       case 'save':
         return this.save()
       case 'dirty':
-        return this.docx ? this.docx.dirty : this.xlsxEd ? this.xlsxEd.dirty : this.pptx ? this.pptx.dirty : this.need(this.pkg).dirty
+        return this.pdfFile ? false : this.docx ? this.docx.dirty : this.xlsxEd ? this.xlsxEd.dirty : this.pptx ? this.pptx.dirty : this.need(this.pkg).dirty
       case 'xlsx.load': {
         const wb = this.need(this.xlsx)
         void wb.loadSheet(
@@ -359,6 +375,8 @@ export class Engine {
   }
 
   private async save(): Promise<Blob> {
+    // (nothing is edited in a PDF: the file as it is)
+    if (this.pdfFile) return new Blob([(await this.pdfFile.read(0, this.pdfFile.size)) as BlobPart], { type: 'application/pdf' })
     if (this.docx) return saveDocx(this.docx)
     if (this.xlsx) return this.xed().save()
     if (this.pptx) return this.pptx.save()
