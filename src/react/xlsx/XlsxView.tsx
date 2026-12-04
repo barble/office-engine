@@ -388,7 +388,11 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
   // The workbook owns completion publication even when the grid that began the edit changed sheets.
   // Layout cleanup removes this listener before a replacement document can receive late dirty state.
   useLayoutEffect(() => store.onEdit(() => viewer.setDirty(true)), [store, viewer.setDirty])
+  /** the shown grid's: writes the cell being typed in and waits for its last edit (set by the grid as it renders) */
+  const flushGrid = useRef<() => Promise<void>>(() => Promise.resolve())
   useFileOps({
+    // a save or an export from a click (Save, the File menu) does not blur the cell being typed in: it is written first
+    flush: () => flushGrid.current(),
     printable: () => sheetPrintable(client, cur, store.sheet(cur), meta, str),
     text: (format) => client.call('xlsx.text', cur, format === 'tsv' ? '\t' : ','),
     stats: () => {
@@ -564,6 +568,7 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
         edit={edit}
         setEdit={setEdit}
         hold={hold}
+        flush={flushGrid}
         onSheet={setActive}
         gotoSheet={gotoSheet}
       />
@@ -660,6 +665,8 @@ interface GridProps {
   edit: EditState | null
   setEdit: React.Dispatch<React.SetStateAction<EditState | null>>
   hold: MutableRefObject<boolean>
+  /** set to what writes the cell being typed in and waits for the last edit sent, before the document is saved */
+  flush: MutableRefObject<() => Promise<void>>
   onSheet: (i: number) => void
   gotoSheet: (id: string) => void
 }
@@ -856,7 +863,7 @@ export function withMerges(r: Range, merges: Merge[]): Range {
 /** the hidden input field of a grid at rest: inside the view, so that nothing scrolls to it */
 const SINK_STYLE: CSSProperties = { left: 4, top: 4, width: 1, height: 1 }
 
-function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, onSheet, gotoSheet }: GridProps) {
+function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onSheet, gotoSheet }: GridProps) {
   const viewer = useViewer()
   const str = useStrings()
   const editable = viewer.editable
@@ -1507,6 +1514,12 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, onSheet, g
     setEdit(null)
     if (e.sheet !== sheet) return backTo(e)
     focusGrid()
+  }
+
+  // before a save: the cell being typed in is written (as Enter would) and the edits sent are waited for
+  flush.current = async () => {
+    commit()
+    await lastRun.current
   }
 
   /** Ctrl+Enter: the entry goes into every cell of the selection (a formula keeps its relative references) */

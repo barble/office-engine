@@ -1,6 +1,6 @@
 /** QA round 3: the keyboard after a dialog, a thumbnail, a sheet tab */
 import { describe, expect, test } from 'bun:test'
-import { openFile, useBrowser, viewer, type Viewer } from './harness'
+import { openFile, useBrowser, viewer, xlsxSheet, type Viewer } from './harness'
 
 useBrowser()
 
@@ -111,6 +111,27 @@ describe('a click on Save leaves the keyboard in the document', () => {
     await v.page.keyboard.press('ControlOrMeta+z')
     await v.page.waitForTimeout(300)
     expect(await v.shown('J10')).toBe('')
+    expect(v.errors).toEqual([])
+  })
+
+  test('a sheet: a cell still being typed in, in the cell or the formula bar, is written into the file saved', async () => {
+    const v = await viewer({ src: 'samples/sample.xlsx', editable: true, onSave: true })
+    await v.page.locator('.de-ebar').waitFor()
+    // no Enter: the edit is still open when Save is clicked
+    await v.clickCell('J10')
+    await v.page.keyboard.type('typed, then Save')
+    expect((await xlsxSheet((await v.save()).bytes)).cell('J10')).toBe('typed, then Save')
+    expect((await active(v)).inViewer).toBe(true)
+    await v.clickCell('J11')
+    await v.page.locator('.de-fx-input').click()
+    await v.page.keyboard.type('in the bar, then Save')
+    const s = await xlsxSheet((await v.save()).bytes)
+    expect(s.cell('J10')).toBe('typed, then Save')
+    expect(s.cell('J11')).toBe('in the bar, then Save')
+    // the edit is closed: Ctrl/⌘+Z takes the last cell back
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await v.page.waitForTimeout(300)
+    expect(await v.shown('J11')).toBe('')
     expect(v.errors).toEqual([])
   })
 
