@@ -1,6 +1,6 @@
 /** QA round 3: the keyboard after a dialog, a thumbnail, a sheet tab */
 import { describe, expect, test } from 'bun:test'
-import { openFile, useBrowser, viewer, xlsxSheet, type Viewer } from './harness'
+import { docxParas, openFile, paraText, runsOf, useBrowser, viewer, xlsxSheet, type Viewer } from './harness'
 
 useBrowser()
 
@@ -102,6 +102,37 @@ describe('a click on Save leaves the keyboard in the document', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('a document: a word an IME is still composing is in the file saved, and the typing goes on after it', async () => {
+    const v = await viewer({ src: 'samples/sample.docx', editable: true, onSave: true })
+    await v.page.locator('.de-ebar').waitFor()
+    await v.selectText('Quarterly Report', 'end')
+    await v.page.keyboard.type(' ab')
+    await v.page.waitForTimeout(200)
+    // Telex half way through a word: "việ" is still underlined when Save is clicked
+    const cdp = await v.page.context().newCDPSession(v.page)
+    await cdp.send('Input.imeSetComposition', { text: 'việ', selectionStart: 3, selectionEnd: 3 })
+    await v.page.waitForTimeout(200)
+    const lines = (await docxParas((await v.save()).bytes)).map(paraText)
+    expect(lines).toContain('Quarterly Report abviệ')
+    expect((await active(v)).cls).toContain('de-pages')
+    await v.page.keyboard.type('t')
+    await v.page.waitForTimeout(200)
+    expect(await v.pagesText()).toContain('Quarterly Report abviệt')
+    expect(v.errors).toEqual([])
+  })
+
+  test('a document: a font size typed in the toolbar, with no Enter, is in the file saved', async () => {
+    const v = await viewer({ src: 'samples/sample.docx', editable: true, onSave: true })
+    await v.page.locator('.de-ebar').waitFor()
+    await v.selectText('Quarterly Report')
+    const size = v.page.locator('.de-size-input')
+    await size.click()
+    await size.fill('31')
+    const runs = (await docxParas((await v.save()).bytes)).flatMap(runsOf)
+    expect(runs.find((r) => r.text.includes('Quarterly Report'))?.s.sz).toBe(31)
+    expect(v.errors).toEqual([])
+  })
+
   test('a sheet: the grid keeps the focus, Ctrl/⌘+Z takes the cell back', async () => {
     const v = await viewer({ src: 'samples/sample.xlsx', editable: true, onSave: true })
     await v.page.locator('.de-ebar').waitFor()
@@ -132,6 +163,17 @@ describe('a click on Save leaves the keyboard in the document', () => {
     await v.page.keyboard.press('ControlOrMeta+z')
     await v.page.waitForTimeout(300)
     expect(await v.shown('J11')).toBe('')
+    expect(v.errors).toEqual([])
+  })
+
+  test('a sheet: a sheet name still being typed is the one saved', async () => {
+    const v = await viewer({ src: 'samples/sample.xlsx', editable: true, onSave: true })
+    await v.page.locator('.de-ebar').waitFor()
+    await v.page.locator('.de-tab').filter({ hasText: 'Sales' }).dblclick()
+    await v.page.locator('.de-tab-input').waitFor()
+    await v.page.keyboard.press('ControlOrMeta+a')
+    await v.page.keyboard.type('Renamed')
+    expect((await xlsxSheet((await v.save()).bytes)).names).toEqual(['Renamed', 'Notes', 'Data'])
     expect(v.errors).toEqual([])
   })
 

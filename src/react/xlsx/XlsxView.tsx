@@ -391,7 +391,7 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
   /** the shown grid's: writes the cell being typed in and waits for its last edit (set by the grid as it renders) */
   const flushGrid = useRef<() => Promise<void>>(() => Promise.resolve())
   useFileOps({
-    // a save or an export from a click (Save, the File menu) does not blur the cell being typed in: it is written first
+    // a save or an export that does not blur the cell being typed in (the host's own, through the controller, at any time): it is written first
     flush: () => flushGrid.current(),
     printable: () => sheetPrintable(client, cur, store.sheet(cur), meta, str),
     text: (format) => client.call('xlsx.text', cur, format === 'tsv' ? '\t' : ','),
