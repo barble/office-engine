@@ -38,7 +38,7 @@ describe('PDF files open as they are', () => {
     const { engine } = await open(new File([bytes as Uint8Array<ArrayBuffer>], 'x.pdf', { type: 'application/pdf' }))
     const saved = (await engine.call('save', [])) as Blob
     expect(saved.type).toBe('application/pdf')
-    expect(new Uint8Array(await saved.arrayBuffer())).toEqual(bytes)
+    expect(new Uint8Array(await saved.arrayBuffer())).toEqual(new Uint8Array(bytes))
     expect(await engine.call('dirty', [])).toBe(false)
     await expect(engine.call('docx.start', [])).rejects.toThrow('Operation not available for pdf')
     await expect(engine.call('part', ['docProps/core.xml'])).rejects.toThrow('Operation not available for pdf')
