@@ -57,7 +57,7 @@ export const en = {
   /** what File → New makes: the subject of `bar.replaceNew` */
   newWhat: { docx: 'document', xlsx: 'spreadsheet', pptx: 'presentation' },
 
-  kind: { docx: 'Word document', xlsx: 'Excel workbook', pptx: 'PowerPoint presentation' },
+  kind: { docx: 'Word document', xlsx: 'Excel workbook', pptx: 'PowerPoint presentation', pdf: 'PDF document' },
   from: { pages: 'Apple Pages document', keynote: 'Apple Keynote presentation', numbers: 'Apple Numbers spreadsheet', visio: 'Microsoft Visio drawing' },
   converted: {
     doc: 'Word 97-2003 document',
@@ -177,6 +177,8 @@ export const en = {
     editLink: 'Edit link',
     linkPlaceholder: 'https://…',
     openLink: 'Open link',
+    copyLink: 'Copy link',
+    linkCopied: 'Link copied',
     editLinkMenu: 'Edit link…',
     insertLinkMenu: 'Insert link…',
     removeLink: 'Remove link',
@@ -531,6 +533,25 @@ export const en = {
     notShown: 'The picture is not shown',
     size: 'Picture size',
     notDrawn: 'SVG picture not drawn.',
+  },
+
+  pdf: {
+    status: (page: number, count: number, locale: string | undefined = undefined) => `Page ${locale ? page.toLocaleString(locale) : page} of ${locale ? count.toLocaleString(locale) : count}`,
+    /** the viewer was given no pdf.js (`pdfjs`) */
+    noReader: 'This viewer cannot show PDF files: it was not given pdf.js. Download the file to open it.',
+    notShown: 'PDF not shown.',
+    password: 'This PDF is protected by a password.',
+    wrongPassword: 'That password is not this PDF’s: try again.',
+    passwordLabel: 'Password',
+    unlock: 'Open',
+    damaged: 'The file is damaged, or it is not a PDF file.',
+    /** a page's label, for screen readers */
+    page: (n: number, locale: string | undefined = undefined) => `Page ${locale ? n.toLocaleString(locale) : n}`,
+    pages: 'Pages',
+    pageSize: 'Page size',
+    version: 'PDF version',
+    producer: 'PDF producer',
+    application: 'Application',
   },
 
   pptx: {

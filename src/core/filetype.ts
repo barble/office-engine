@@ -8,6 +8,21 @@ export const PASSWORD_MESSAGE = 'This file is password-protected (encrypted): op
 
 const at = (b: Uint8Array, offset: number, text: string) => [...text].every((ch, i) => b[offset + i] === ch.charCodeAt(0))
 
+/**
+ * A PDF file: its header (`%PDF-`) first, or, when its name or type says PDF, anywhere in the first 1,024 bytes, where
+ * readers look for it (some files carry a few bytes before it). Text that only mentions `%PDF-` is not one.
+ */
+export function isPdf(b: Uint8Array, named = false): boolean {
+  if (at(b, 0, '%PDF-')) return true
+  if (!named) return false
+  const end = Math.min(b.length, 1024) - 5
+  for (let i = 1; i <= end; i++) if (b[i] === 0x25 && at(b, i, '%PDF-')) return true
+  return false
+}
+
+/** a PDF by its name or type, for `isPdf` */
+export const namedPdf = (name: string | undefined, type: string | undefined) => /\.pdf$/i.test(name ?? '') || /^application\/(?:x-)?pdf\b/i.test(type ?? '')
+
 /** what a binary file is by its first bytes, as "a PDF file"; null when it is not a format known here */
 export function describeBinary(b: Uint8Array): string | null {
   if (at(b, 0, '%PDF')) return 'a PDF file'

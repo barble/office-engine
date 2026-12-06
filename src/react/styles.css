@@ -64,6 +64,7 @@
   --de-kind-docx: #2b579a;
   --de-kind-xlsx: #217346;
   --de-kind-pptx: #c43e1c;
+  --de-kind-pdf: #b30b00;
   --de-kind-ink: #fff;
   /* white text on a person's color (avatars, cursors, comment pins) */
   --de-avatar-ink: #fff;
@@ -87,6 +88,8 @@
   --de-page: #fff;
   --de-page-ink: #000;
   --de-sheet-ink: #1d2127;
+  /* a web or mail address in a cell's text */
+  --de-sheet-link: #1155cc;
   --de-skeleton: #eef0f2;
   --de-ph-border: #b8bec6;
   --de-ph-a: #f6f7f9;
@@ -237,6 +240,7 @@
 .de-badge-docx { background: var(--de-kind-docx); }
 .de-badge-xlsx { background: var(--de-kind-xlsx); }
 .de-badge-pptx { background: var(--de-kind-pptx); }
+.de-badge-pdf { background: var(--de-kind-pdf); }
 .de-title {
   flex: 1;
   min-width: 0;
@@ -683,6 +687,47 @@
 }
 .de-hidden-slide { opacity: 0.55; }
 
+/* ---------------------------------------------------------------- pdf */
+/* pages drawn by pdf.js; the custom properties are those its text layer is sized by */
+.de-pdf-page {
+  position: absolute;
+  background: var(--de-page, #fff);
+  box-shadow: var(--de-shadow);
+  overflow: hidden;
+  --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+}
+.de-pdf-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+/* the text over a page: runs of transparent text where it is drawn, to select and copy (class names are pdf.js's) */
+.de-pdf .textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  text-align: initial;
+  line-height: 1;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 0;
+}
+.de-pdf .textLayer :is(span, br) { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0% 0%; }
+.de-pdf .textLayer > :not(.markedContent), .de-pdf .textLayer .markedContent span:not(.markedContent) { z-index: 1; }
+.de-pdf .textLayer span.markedContent { top: 0; height: 0; }
+.de-pdf .textLayer span[role='img'] { user-select: none; cursor: default; }
+.de-pdf .textLayer ::selection { background: var(--de-accent-soft); background: color-mix(in srgb, var(--de-accent) 28%, transparent); }
+.de-pdf .textLayer br::selection { background: transparent; }
+/* behind the runs: fills the page while text is selected in it, so the selection follows the pointer over the gaps */
+.de-pdf .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: 0; cursor: default; user-select: none; }
+.de-pdf .textLayer.selecting .endOfContent { top: 0; }
+.de-pdf-links { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+.de-pdf-links a { position: absolute; display: block; pointer-events: auto; border-radius: 2px; }
+.de-pdf-links a:hover { background: var(--de-accent-soft); background: color-mix(in srgb, var(--de-accent) 14%, transparent); }
+/* a selection dragged across a link does not follow it */
+.de-pdf .textLayer.selecting ~ .de-pdf-links { display: none; }
+
 /* ---------------------------------------------------------------- editing */
 .de-mode {
   display: inline-flex;
@@ -703,7 +748,7 @@
 .de-mode-on { border-color: var(--de-accent); color: var(--de-accent); }
 .de-save-dirty { background: var(--de-accent); border-color: var(--de-accent); color: var(--de-accent-ink); }
 .de-save-dirty:hover { background: var(--de-accent-hover); }
-.de-mode:disabled { opacity: 0.6; cursor: default; }
+.de-mode:disabled, .de-mode[aria-disabled='true'] { opacity: 0.6; cursor: default; }
 .de-ebar-host {
   flex: none;
   padding: 6px 10px;
@@ -1106,6 +1151,36 @@
 .de-fhint { padding: 6px 10px; font-family: var(--de-font-mono); }
 .de-fhint .de-fsug-desc { font-family: var(--de-font); }
 .de-fhint b { color: var(--de-accent); }
+/* XLSX: the addresses in a cell's text, and the card of the selected cell's links (under it) */
+.de-xlink { text-decoration: underline; color: var(--de-sheet-link); }
+.de-xlink-own { color: inherit; }
+.de-linkcard {
+  position: absolute;
+  z-index: 30;
+  box-sizing: border-box;
+  padding: 6px 4px 6px 10px;
+  background: var(--de-pop);
+  border: 1px solid var(--de-border);
+  border-radius: 10px;
+  box-shadow: var(--de-pop-shadow);
+  font: 13px/1.4 var(--de-font);
+  color: var(--de-text);
+  text-align: left;
+  white-space: normal;
+  cursor: default;
+}
+.de-linkcard-row { display: flex; align-items: center; gap: 8px; min-height: 36px; }
+.de-linkcard-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%; background: var(--de-hover-soft); color: var(--de-muted); }
+.de-linkcard-text { flex: 1; min-width: 0; }
+.de-linkcard-text > a,
+.de-linkcard-text > span,
+.de-linkcard-goto { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.de-linkcard-text > a,
+.de-linkcard-goto { color: var(--de-accent); text-decoration: none; }
+.de-linkcard-text > a:hover,
+.de-linkcard-goto:hover { text-decoration: underline; }
+.de-linkcard-goto { padding: 0; border: 0; background: none; font: inherit; font-weight: 500; cursor: pointer; text-align: left; }
+.de-linkcard-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--de-muted); font-size: 12px; }
 
 /* docx: picture selection, outline, dialogs */
 .de-img-sel { position: absolute; z-index: 4; border: 1.5px solid var(--de-accent); pointer-events: none; }

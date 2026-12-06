@@ -234,8 +234,9 @@ describe('office-convert', () => {
   const dir = mkdtempSync(`${tmpdir()}/office-convert-`)
   afterAll(() => rmSync(dir, { recursive: true, force: true }))
   const CLI = `${import.meta.dir}/../packages/convert/src/cli.ts`
+  // (spawnSync holds the thread: a test's own time can't stop it, the process is stopped instead)
   const run = (...args: string[]) => {
-    const p = Bun.spawnSync(['bun', CLI, ...args], { cwd: dir })
+    const p = Bun.spawnSync(['bun', CLI, ...args], { cwd: dir, timeout: 60_000 })
     return { code: p.exitCode, err: p.stderr.toString(), out: p.stdout }
   }
 
@@ -268,13 +269,14 @@ describe('office-convert', () => {
     expect(Buffer.compare(readFileSync(`${dir}/src.doc`), S('sample.doc'))).toBe(0)
   })
 
+  // (the big file takes the engine 4 to 6 seconds, a test has 5 by default: the time is this test's own)
   test('to stdout, whole', () => {
     writeFileSync(`${dir}/big.csv`, bigCsv())
     const r = run('big.csv', '-o', '-', '--timeout', '0')
     expect(r.code).toBe(0)
     expect(r.out.length).toBeGreaterThan(1_000_000)
     expect(r.out.subarray(0, 2).toString('latin1')).toBe('PK')
-  })
+  }, 60_000)
 })
 
 describe('PDF', () => {

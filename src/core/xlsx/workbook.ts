@@ -11,6 +11,7 @@ import { parseSheetStyles, type SheetStyles } from './styles'
 import { expandShared, formulaAt } from './structure'
 import { stripFunctionPrefixes, type PivotInfo, type TableInfo } from './formula'
 import { readPivots } from './pivot'
+import { linksAt } from './links'
 import { isoToSerial } from './formula/dates'
 import type { Shift } from './follow'
 import { MAX_COL, MAX_ROWS, MAX_COL_WIDTH, MAX_ROW_HEIGHT_PT, ooxmlCapped, ooxmlInt, ooxmlNumber } from './limits'
@@ -154,6 +155,11 @@ export class SheetData {
   maxCol = -1
   formulas = new Map<number, string>()
   merges: Merge[] = []
+  /**
+   * The links the file gives its cells (`<hyperlink>`), as read: where each is now is where `shifts` moved its `ref`,
+   * as the sheet's XML is when it is saved (see `linksAt`).
+   */
+  links: FileLink[] = []
   colInfo: ColInfo[] = []
   defaultColW = 64
   defaultRowH = 20
@@ -163,6 +169,17 @@ export class SheetData {
   error?: string
   loading?: Promise<void>
 }
+
+/** a `<hyperlink>` of a sheet: the cells it is on, its relationship (an address outside the file), a place in the workbook */
+export interface FileLink {
+  ref: string
+  rid?: string
+  location?: string
+  tooltip?: string
+}
+
+/** links of a sheet past which the rest are not read (Excel keeps 65,530 at most) */
+const MAX_LINKS = 100_000
 
 /** attributes of <row> / <col> the model does not edit but a rewrite of the element must keep */
 const ROW_KEEP = ['s', 'customFormat', 'outlineLevel', 'collapsed', 'thickTop', 'thickBot', 'ph']
@@ -320,6 +337,9 @@ class SheetHandler implements SaxHandler {
         }
         return
       }
+      case 'hyperlink':
+        if (a.ref && this.d.links.length < MAX_LINKS) this.d.links.push({ ref: a.ref, rid: a['r:id'] || undefined, location: a.location || undefined, tooltip: a.tooltip || undefined })
+        return true
       case 'extLst':
       case 'conditionalFormatting':
       case 'dataValidations':
@@ -1048,23 +1068,29 @@ export class XlsxWorkbook {
     return out
   }
 
-  async cell(sheet: number, r: number, c: number): Promise<CellDetail | undefined> {
+  /** what cell (r, c) holds, and where it links to (`withLinks`) */
+  async cell(sheet: number, r: number, c: number, withLinks = true): Promise<CellDetail | undefined> {
     const d = this.sheetsData.get(sheet)
     if (d) await this.ensure(d, r, r)
     const row = d?.rows[r]
     // as it is typed: without the prefixes the file gives the functions newer than its format
     const text = d && formulaAt(d, r * MAX_COL + c)
     const formula = text && stripFunctionPrefixes(text)
-    if (!row) return formula ? { value: '', formula: '=' + formula, type: 'formula' } : undefined
-    for (let k = 0; k < row.length; k += 4) {
+    let out: CellDetail | undefined = formula ? { value: '', formula: '=' + formula, type: 'formula' } : undefined
+    let t = T_EMPTY
+    for (let k = 0; row && k < row.length; k += 4) {
       if (row[k] !== c) continue
-      const t = row[k + 1] as number
+      t = row[k + 1] as number
       const v = row[k + 2]
       const value = t === T_SST ? this.sst[v as number] ?? '' : t === T_BOOL ? (v ? 'TRUE' : 'FALSE') : String(v)
       const type = ['number', 'string', 'string', 'boolean', 'error', 'date', 'empty'][t]
-      return { value, formula: formula ? '=' + formula : undefined, type }
+      out = { value, formula: formula ? '=' + formula : undefined, type }
+      break
     }
-    return formula ? { value: '', formula: '=' + formula, type: 'formula' } : undefined
+    if (!d || !withLinks) return out
+    const links = await linksAt(this, sheet, d, r, c, formula || undefined, t === T_SST || t === T_STR ? out?.value : undefined)
+    if (!links.length) return out
+    return { ...(out ?? { value: '', type: 'empty' }), links }
   }
 
   unload(sheet: number) {

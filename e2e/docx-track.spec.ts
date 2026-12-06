@@ -62,7 +62,7 @@ describe('docx tracked changes', () => {
     await v.page.waitForTimeout(250)
     let ps = await docxParas((await v.save()).bytes)
     expect(show(ps.find((p) => show(p).startsWith('Hire'))!)).toBe('Hire the platform tea[-m]')
-    // typing at the caret (Save took the focus: put it back after "tea") goes in as inserted text, before the deletion
+    // typing at the caret, after "tea", goes in as inserted text, before the deletion
     await v.selectText('platform tea', 'end')
     await v.page.keyboard.type('ms')
     await v.page.waitForTimeout(250)
@@ -74,6 +74,47 @@ describe('docx tracked changes', () => {
     await v.page.waitForTimeout(300)
     ps = await docxParas((await v.save()).bytes)
     expect(show(ps.find((p) => show(p).startsWith('Hire'))!)).toBe('Hire the platform team')
+    expect(v.errors).toEqual([])
+  })
+
+  test('typed and struck out a second apart: one insertion and one deletion; struck-through text inserted keeps its line', async () => {
+    const v = await open('samples/sample.docx')
+    await v.btn('Track changes').click()
+    // the page's clock moves on a second at every reading: every key press is a second after the one before
+    const clock = (on: boolean) =>
+      v.page.evaluate((on) => {
+        const w = window as unknown as { Date: DateConstructor; __Date?: DateConstructor }
+        w.__Date ??= w.Date
+        const D = w.__Date
+        if (!on) return void (w.Date = D)
+        let t = D.now()
+        w.Date = class extends D {
+          constructor(...a: unknown[]) {
+            if (a.length) super(...(a as [number]))
+            else super((t += 1000))
+          }
+          static override now() {
+            return (t += 1000)
+          }
+        } as DateConstructor
+      }, on)
+    await v.selectText('Hire the platform team', 'end')
+    await clock(true)
+    await v.page.keyboard.type('xyz', { delay: 50 })
+    await v.selectText('Hire the platform', 'end')
+    await v.page.keyboard.press('Backspace')
+    await v.page.keyboard.press('Backspace')
+    await v.page.waitForTimeout(250)
+    await clock(false)
+    const ps = await docxParas((await v.save()).bytes)
+    expect(show(ps.find((p) => show(p).startsWith('Hire'))!)).toBe('Hire the platfo[-rm] team[+xyz]')
+
+    // the inserted text struck through (formatting is not tracked): both lines show, the change's and the text's own
+    await v.selectText('xyz')
+    await v.btn('Strikethrough').click()
+    const xyz = v.page.locator('.de-pages [data-tc="ins"]', { hasText: 'xyz' })
+    await v.page.waitForFunction(() => [...document.querySelectorAll('.de-pages [data-tc="ins"]')].some((el) => el.textContent === 'xyz' && getComputedStyle(el).textDecorationLine.includes('line-through')))
+    expect(await xyz.evaluate((el) => getComputedStyle(el).textDecorationLine)).toContain('underline')
     expect(v.errors).toEqual([])
   })
 })

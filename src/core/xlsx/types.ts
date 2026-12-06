@@ -104,6 +104,25 @@ export interface CellDetail {
   value: string
   formula?: string
   type: string
+  /** where the cell links to, when it does (see `CellLink`) */
+  links?: CellLink[]
+}
+
+/**
+ * A link of a cell: one the file gives it (`<hyperlink>`), the HYPERLINK function of its formula, or a web or mail
+ * address written in its text. It leads to an address (`href`), to a place in the workbook (`location`), or both.
+ */
+export interface CellLink {
+  /** a web, mail or phone address as the file or the text has it; another file's path when it has no scheme */
+  href?: string
+  /** a place in the workbook as the file names it: a cell or range (`'Sheet 2'!A1`), a defined name */
+  location?: string
+  /** that place, when it is a sheet of the workbook: its first cell */
+  goto?: { sheet: number; r: number; c: number }
+  /** the hint the file gives for it */
+  tooltip?: string
+  /** a link of the file, the HYPERLINK function of the cell's formula, or an address in its text */
+  from: 'file' | 'formula' | 'text'
 }
 
 export interface CellInput {

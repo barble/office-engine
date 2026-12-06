@@ -1472,7 +1472,7 @@ export class XlsxEditor {
     const cells = at ? [at] : await this.wb.find(sheet, query, opts, 1e9)
     for (const { r, c } of cells) {
       const f = d.formulas.get(r * MAX_COL + c)
-      const raw = opts.formulas && f ? '=' + f : (await this.wb.cell(sheet, r, c))?.value
+      const raw = opts.formulas && f ? '=' + f : (await this.wb.cell(sheet, r, c, false))?.value
       if (raw === undefined || (f && !opts.formulas)) continue
       // (the text to put, as it is: "$&" and "$1" mean nothing here)
       const next = raw.replace(re, () => by)

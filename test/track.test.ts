@@ -80,6 +80,90 @@ describe('tracking an edit', () => {
     const r = trackEdit(b, n, '0', caret(1, '1'), caret(1), ME)
     expect(r.next.map(show)).toEqual(['a[+X]', '[+Y]b'])
   })
+
+  // (every edit is stamped with its own time: these come a second after one another)
+  const at = (s: number): TrackMark => ({ ...ME, date: `2026-11-08T10:00:0${s}Z` })
+  const dates = (p: Paragraph) => p.runs.flatMap((r) => (r.t === 'text' && r.tc ? [r.tc.date] : []))
+
+  test('what I type or strike out next to a change of mine goes on with it: one change, whatever the clock says', () => {
+    const type = (p: Paragraph, o: number, text: string, mark: TrackMark) =>
+      trackEdit([p], [para(insertText(p.runs as RRun[], o, text) as Inline[])], '0', caret(o + text.length), caret(o), mark).next[0]
+    const strike = (p: Paragraph, a: number, mark: TrackMark) => trackEdit([p], [para(deleteRange(p.runs as RRun[], a, a + 1) as Inline[])], '0', caret(a), caret(a + 1), mark).next[0]
+
+    // "m", then "s" after it, then "r" before them: one insertion, of when it began
+    let p = type(para([t('tea')]), 3, 'm', at(0))
+    p = type(p, 4, 's', at(1))
+    expect([show(p), dates(p)]).toEqual(['tea[+ms]', [at(0).date]])
+    p = type(p, 3, 'r', at(2))
+    expect([show(p), dates(p)]).toEqual(['tea[+rms]', [at(0).date]])
+    // Backspace, and again: one deletion
+    let d = strike(para([t('Hello')]), 4, at(0))
+    d = strike(d, 3, at(1))
+    expect([show(d), dates(d)]).toEqual(['Hel[-lo]', [at(0).date]])
+    // typed next to a deletion of mine: an insertion of its own (a change of another kind is not gone on with), and
+    // what is typed after it goes on with that insertion
+    let both = type(strike(para([t('team')]), 3, at(0)), 3, 'x', at(1))
+    expect([show(both), dates(both)]).toEqual(['tea[+x][-m]', [at(1).date, at(0).date]])
+    both = type(both, 4, 'y', at(2))
+    expect([show(both), dates(both)]).toEqual(['tea[+xy][-m]', [at(1).date, at(0).date]])
+
+    // someone else's change next to mine is theirs: mine begins a change of its own
+    const theirs = para([t('ab'), t('X', 'ins'), t('cd')])
+    const mine = type(theirs, 3, 'Y', at(0))
+    expect(mine.runs.filter((r) => r.t === 'text' && r.tc).map((r) => (r as { tc: TrackMark }).tc.author)).toEqual(['Lan', 'Vy'])
+    // …and so does text I take out of what someone inserted: it keeps their insertion with it
+    const lan = para([t('ab'), t('XY', 'ins'), t('cd')])
+    const cut = strike(strike(lan, 3, at(0)), 2, at(1))
+    expect(show(cut)).toBe('ab[-XY]cd')
+    expect(cut.runs.filter((r) => r.t === 'text' && r.tc).every((r) => (r as { tc: TrackMark }).tc.ins?.author === 'Lan')).toBe(true)
+  })
+
+  test('a change goes on with one of mine only where they touch', () => {
+    const mine = (text: string, k: TrackMark['k'], s: number) => ({ ...t(text), tc: { ...at(s), k } }) as Inline
+    const range = (a: number, f: number) => ({ a: { pa: '0', o: a }, f: { pa: '0', o: f } })
+    const b = para([t('ab'), mine('X', 'del', 0), t('e')])
+
+    // Enter over a selection right before a deletion of mine: the new deletion stays in the first paragraph, mine
+    // starts the next one
+    const enter = trackEdit([b], [para([t('a')]), para([mine('X', 'del', 0), t('e')], 2)], '0', caret(0, '1'), range(1, 2), at(1)).next
+    expect([enter.map(show), enter.map(dates)]).toEqual([['a[-b]', '[-X]e'], [[at(1).date], [at(0).date]]])
+    // a picture pasted over it: the picture is between them
+    const img: Inline = { t: 'img', target: 'media/image1.png', w: 10, h: 10 }
+    const pic = trackEdit([b], [para([t('a'), img, mine('X', 'del', 0), t('e')])], '0', caret(2), range(1, 2), at(1)).next[0]
+    expect([show(pic), dates(pic)]).toEqual(['a[-b]￼[-X]e', [at(1).date, at(0).date]])
+
+    // a paste that begins with a paragraph mark, right after an insertion of mine: the pasted text is in the next paragraph
+    const typed = para([t('tea'), mine('m', 'ins', 0), t('x')])
+    const paste = trackEdit([typed], [para([t('tea'), mine('m', 'ins', 0)]), para([t('foox')], 2)], '0', caret(3, '1'), caret(4), at(1)).next
+    expect([paste.map(show), paste.map(dates)]).toEqual([['tea[+m]', '[+foo]x'], [[at(0).date], [at(1).date]]])
+    // …or that holds one, or a picture: only part of it would touch mine, it is a change of its own
+    const two = trackEdit([typed], [para([t('tea'), mine('m', 'ins', 0), t('foo')]), para([t('barx')], 2)], '0', caret(3, '1'), caret(4), at(1)).next
+    expect([two.map(show), two.map(dates)]).toEqual([['tea[+m][+foo]', '[+bar]x'], [[at(0).date, at(1).date], [at(1).date]]])
+    const pictured = trackEdit([typed], [para([t('tea'), mine('m', 'ins', 0), t('foo'), img, t('barx')])], '0', caret(8), caret(4), at(1)).next[0]
+    expect([show(pictured), dates(pictured)]).toEqual(['tea[+m][+foo]￼[+bar]x', [at(0).date, at(1).date, at(1).date]])
+
+    // a selection over a deletion of mine and the letter after it, struck out: the letter goes on with my deletion
+    const struck = para([t('ab'), mine('X', 'del', 0), t('cd')])
+    const over2 = trackEdit([struck], [para(deleteRange(struck.runs as RRun[], 2, 4) as Inline[])], '0', caret(2), range(2, 4), at(1)).next[0]
+    expect([show(over2), dates(over2)]).toEqual(['ab[-Xc]d', [at(0).date]])
+
+    // typing over a selection right before an insertion of mine: the deletion comes first, the new text touches mine
+    const ins = para([t('ab'), mine('XY', 'ins', 0)])
+    const over = trackEdit([ins], [para(insertText(deleteRange(ins.runs as RRun[], 1, 2), 1, 'Z') as Inline[])], '0', caret(2), range(1, 2), at(1)).next[0]
+    expect([show(over), dates(over)]).toEqual(['a[-b][+ZXY]', [at(1).date, at(0).date]])
+  })
+
+  test('a change read from the file is not gone on with, even with my name on it: it was made before', () => {
+    const old: TrackMark = { k: 'ins', id: '12', author: 'Vy', date: '2026-10-01T09:00:00Z' }
+    const file = para([t('tea'), { ...t('m'), tc: old } as Inline])
+    const typed = trackEdit([file], [para(insertText(file.runs as RRun[], 4, 's') as Inline[])], '0', caret(5), caret(4), at(0)).next[0]
+    expect([show(typed), dates(typed)]).toEqual(['tea[+m][+s]', [old.date, at(0).date]])
+    expect(typed.runs.map((r) => r.tc?.id)).toEqual([undefined, '12', undefined])
+
+    const gone = para([t('Hell'), { ...t('o'), tc: { ...old, k: 'del' } } as Inline])
+    const struck = trackEdit([gone], [para(deleteRange(gone.runs as RRun[], 3, 4) as Inline[])], '0', caret(3), caret(4), at(0)).next[0]
+    expect([show(struck), dates(struck)]).toEqual(['Hel[-l][-o]', [at(0).date, old.date]])
+  })
 })
 
 describe('accept / reject', () => {

@@ -33,6 +33,7 @@ import { layoutTabs } from './tabs'
 import { formatCount, formatNumber, useStrings } from '../strings'
 import { docxFonts, docxPageFonts } from '../../core/fonts'
 import { useDocFonts } from '../common/fonts'
+import { countWords } from './count'
 
 const PX = 4 / 3
 const GAP = 16
@@ -241,16 +242,39 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   useIsoLayoutEffect(() => { renderedScroll.current = scroll.y })
   // A native scroll changes the viewport before useScroll's frame-batched
   // update repositions the pages. Measure a target only after that commit.
+  // A jump (Find, the outline, a comment) ends there, a few frames later, and Find and the outline then select their
+  // target. What happens meanwhile comes first, and the rest of the jump is dropped: a newer jump (a page or a comment
+  // too), a new query in Find, or a click, a key or the wheel in the document (`dropJump`). Else the match was
+  // selected over the caret the reader had just clicked in, and the next key typed replaced the word. (Not the event
+  // that began the jump, as a host's shortcut listening before the document: it is older than the jump.)
+  const jump = useRef({ id: 0, at: 0 })
+  const dropJump = (e?: { timeStamp: number }) => {
+    if (!e || e.timeStamp >= jump.current.at) jump.current = { id: jump.current.id + 1, at: 0 }
+  }
   const afterScroll = (run: () => void) => {
+    const id = jump.current.id + 1
+    jump.current = { id, at: performance.now() }
     let frames = 0
     const tick = () => {
       const sc = scrollRef.current
-      if (!sc || ++frames > 120) return
+      if (!sc || id !== jump.current.id || ++frames > 120) return
       if (Math.abs(sc.scrollTop - renderedScroll.current) > 1) requestAnimationFrame(tick)
       else run()
     }
     requestAnimationFrame(tick)
   }
+  // The selection a jump puts in place at its end is not put where the reader has gone since it began: the focus has
+  // moved (into the text, set there by the host, or into a field of the Find bar or the toolbar), unless the element
+  // that had it is gone (the Find bar closed). Nor in a paragraph whose text has changed since: the offsets are out of
+  // date. `jumpFrom` is taken when the jump begins, `jumpLands` asked at its end, each with what the target's
+  // offsets depend on (`stamp`).
+  const focused = () => (pagesRef.current?.getRootNode() as Document | ShadowRoot | undefined)?.activeElement ?? null
+  const jumpFrom = (stamp: string) => ({ active: focused(), stamp })
+  const jumpLands = (from: ReturnType<typeof jumpFrom>, stamp: string) => {
+    const now = focused()
+    return isEditing && stamp === from.stamp && (now === from.active || (!!from.active && !from.active.isConnected && (!now || now === document.body)))
+  }
+  const stampOf = (b: Block | undefined, text = true) => (!b ? '' : b.t === 'p' ? `${b.pid}` + (text ? `\n${runsText(b.runs as RRun[])}` : '') : b.t === 'tbl' ? `t${b.tid}` : b.t)
   const totalW = Math.max(size.w, pageW * z + PAD * 2)
   const left = Math.max(PAD, (totalW - pageW * z) / 2)
 
@@ -434,7 +458,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     const id = setTimeout(() => {
       let n = 0
       const count = (b: Block) => {
-        if (b.t === 'p') n += shownText(b).split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length
+        if (b.t === 'p') n += countWords(shownText(b))
         else if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) c.blocks.forEach(count)
       }
       st.blocks.forEach(count)
@@ -600,6 +624,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     const pi = pageOfPos(m.pa, m.a)
     if (pi >= 0) scrollToY(tops[pi] - 16)
     setFind((f) => ({ ...f, idx }))
+    const from = jumpFrom(stampOf(editor.para(m.pa)))
     afterScroll(() => {
       const root = pagesRef.current
       const r = root && paraRanges(root, m.pa, m.a, m.b)[0]
@@ -607,7 +632,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       const rect = r.getBoundingClientRect()
       const box = sc.getBoundingClientRect()
       scrollByY(rect.top - box.top - box.height / 3)
-      if (isEditing) editor.input.restore({ a: { pa: m.pa, o: m.a }, f: { pa: m.pa, o: m.b } }, false)
+      if (jumpLands(from, stampOf(editor.para(m.pa)))) editor.input.restore({ a: { pa: m.pa, o: m.a }, f: { pa: m.pa, o: m.b } }, false)
     })
   }
 
@@ -908,6 +933,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     if (!place || !sc) return
     const pi = pageOfPos(place.pa, place.o)
     if (pi < 0) return
+    dropJump()
     const show = () => {
       const el = pagesRef.current?.querySelector(`[data-cm~="${CSS.escape(id)}"]`)
       if (!el) return false
@@ -992,10 +1018,12 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     if (!sc || pi < 0) return
     setJumpBi(bi)
     scrollToY(tops[pi] - 16)
+    // (the caret goes to the start of the block: only which block it is matters)
+    const from = jumpFrom(stampOf(st.blocks[bi], false))
     afterScroll(() => {
       const el = pagesRef.current?.querySelector(`[data-pa="${bi}"]`)
       if (el) scrollByY(el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 24)
-      if (isEditing) editor.input.restore({ a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } })
+      if (jumpLands(from, stampOf(st.blocks[bi], false))) editor.input.restore({ a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } })
     })
   }
 
@@ -1034,6 +1062,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     setZoom,
     goto: (id) => gotoBlock(Number(id)),
     gotoPage: (n) => {
+      dropJump()
       const top = tops[Math.min(Math.max(1, n), tops.length) - 1]
       if (top !== undefined) scrollToY(top - 16)
     },
@@ -1070,6 +1099,9 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         ref={scrollRef}
         className="de-scroll"
         tabIndex={-1}
+        onPointerDownCapture={dropJump}
+        onKeyDownCapture={dropJump}
+        onWheelCapture={dropJump}
         onKeyDown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
             e.preventDefault()
@@ -1186,7 +1218,10 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           index={find.idx}
           count={matches.length}
           editable={isEditing}
-          onQuery={(q) => setFind({ open: true, q, idx: 0 })}
+          onQuery={(q) => {
+            dropJump()
+            setFind({ open: true, q, idx: 0 })
+          }}
           onNav={(d) => matches.length && gotoMatch((find.idx + d + matches.length) % matches.length)}
           onClose={() => setFind({ open: false, q: find.q, idx: 0 })}
           onReplace={(text, all) => {

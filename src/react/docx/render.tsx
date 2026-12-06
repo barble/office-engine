@@ -51,12 +51,17 @@ export function authorColor(author: string | undefined): string {
   return TRACK_COLORS[i % TRACK_COLORS.length]
 }
 
-/** inserted text underlined, deleted text struck through, in the author's colour */
-function trackCss(tc: TrackMark): CSSProperties {
+/**
+ * `run`'s style as a tracked change: inserted text underlined, deleted text struck through, in the author's colour,
+ * with the lines the text has of its own (struck-through text inserted is still struck through). One style for all
+ * the lines: solid, as the change's. (Longhands only, here and in `runCss`: React warns when a run's style changes
+ * and has both a shorthand and one of its longhands.)
+ */
+function trackCss(tc: TrackMark, run: CSSProperties): CSSProperties {
   const color = authorColor(tc.author)
-  return tc.k === 'ins'
-    ? { color, textDecoration: 'underline', textDecorationColor: color }
-    : { color, textDecoration: 'line-through', textDecorationColor: color }
+  const own = String(run.textDecorationLine ?? '').split(' ').filter((x) => x && x !== 'none')
+  const line = tc.k === 'ins' ? 'underline' : 'line-through'
+  return { ...run, color, textDecorationLine: [...new Set([...own, line])].join(' '), textDecorationColor: color, textDecorationStyle: 'solid' }
 }
 
 export function runCss(s: RunStyle | undefined): CSSProperties {
@@ -68,8 +73,8 @@ export function runCss(s: RunStyle | undefined): CSSProperties {
   else if (s.i === false) css.fontStyle = 'normal'
   const u = s.u && s.u !== 'none'
   const deco = [u ? 'underline' : '', s.strike || s.dstrike ? 'line-through' : ''].filter(Boolean).join(' ')
-  if (deco) css.textDecoration = deco
-  else if (s.u === 'none' || s.strike === false) css.textDecoration = 'none'
+  if (deco) css.textDecorationLine = deco
+  else if (s.u === 'none' || s.strike === false) css.textDecorationLine = 'none'
   if (u && UNDERLINE_STYLE[s.u!]) css.textDecorationStyle = UNDERLINE_STYLE[s.u!]
   if (s.dstrike) css.textDecorationStyle = 'double'
   // colors of the model come from the file, a peer or the clipboard: `background` would load a url() in one
@@ -244,7 +249,7 @@ function InlineView({ x, ctx, o, pieces, tabs }: { x: Inline; ctx: RenderCtx; o:
       const span = (
         <span
           data-o={o}
-          style={tc ? { ...runCss(x.s), ...trackCss(tc) } : runCss(x.s)}
+          style={tc ? trackCss(tc, runCss(x.s)) : runCss(x.s)}
           data-cm={x.cm?.join(' ')}
           data-tc={tc?.k}
           title={tc ? tcTitle(ctx, tc, true) : undefined}

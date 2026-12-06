@@ -77,11 +77,7 @@ describe('pptx editing', () => {
     expect(s1.meta.count).toBe(5)
     expect((await s1.slide(0)).els.some((e: any) => e.geom === 'rect' && e.fill?.c === '#00ff00')).toBe(true)
 
-    // Save took the focus: select the shape again (it is the topmost at the slide center)
-    const f = (await slide1(v).boundingBox())!
-    await v.page.mouse.click(f.x + f.width / 2, f.y + f.height / 2)
-    // a click on a shape with a text body edits its text: Esc keeps the shape selected
-    if (await v.page.locator('.de-txt-edit').count()) await stopEditing(v)
+    // Save left the shape selected
     await v.btn('Delete').waitFor()
     await v.btn('Delete').click()
     await v.page.waitForTimeout(300)
