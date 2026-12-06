@@ -703,3 +703,137 @@ describe('PDF: with PDF files opened (main merged)', () => {
     }
   })
 })
+
+describe('PDF: re-check after main', () => {
+  const dir = mkdtempSync(`${tmpdir()}/office-convert-pdf5-`)
+  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(`${dir}/calibri.ttf`, testFont({ family: 'Calibri', advance: 500 }))
+  const fonts = [{ family: 'Calibri', src: `${dir}/calibri.ttf` }]
+  const deck = S('sample.pptx')
+  const pdf = new TextEncoder().encode('%PDF-1.4\n%%EOF\n')
+  const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms))
+  const form = (n: number, fields: [string, string][] = []) => {
+    const fd = new FormData()
+    for (let i = 0; i < n; i++) fd.append('files', new File([deck as BlobPart], `d${i}.pptx`))
+    for (const [k, v] of fields) fd.append(k, v)
+    return fd
+  }
+  const handle = createHandler(new Converter({ workers: 0, fonts }))
+  const post = (body: FormData, path = '/forms/libreoffice/convert') => handle(new Request(`http://x${path}`, { method: 'POST', body }))
+
+  test("the early check reads only a little, on the server's thread: past it, the engine decides", async () => {
+    const { kindOfBytes } = await import('../packages/convert/src/convert')
+    const { writeZip } = await import('../src/core/zipwrite')
+    const zipOf = async (parts: Map<string, Uint8Array>) => new Uint8Array(await (await writeZip(parts)).arrayBuffer())
+    const many = new Map<string, Uint8Array>()
+    for (let i = 0; i < 5000; i++) many.set(`x/${i}.xml`, new Uint8Array(0))
+    expect(await kindOfBytes(await zipOf(many))).toBeUndefined()
+    const zip = await ZipArchive.open(new BlobSource(new Blob([S('sample.docx') as BlobPart])))
+    const parts = new Map<string, Uint8Array>()
+    for (const e of zip.list()) if (!e.name.endsWith('/')) parts.set(e.name, await zip.bytes(e.name))
+    expect(await kindOfBytes(await zipOf(parts))).toBe('docx')
+    const types = new TextDecoder().decode(parts.get('[Content_Types].xml')!)
+    parts.set('[Content_Types].xml', new TextEncoder().encode(types.replace('?>', '?>' + ' '.repeat(2 * 1024 * 1024))))
+    expect(await kindOfBytes(await zipOf(parts))).toBeUndefined()
+    const bigDoc = new Uint8Array(33 * 1024 * 1024)
+    bigDoc.set(S('sample.doc'))
+    expect(await kindOfBytes(bigDoc)).toBeUndefined()
+    expect(await kindOfBytes(S('sample.doc'))).toBe('docx')
+  })
+
+  test('a thread held for a PDF waiting for the fonts is not taken by a conversion queued after it', async () => {
+    let found!: (l: typeof fonts) => void
+    const pool = new Converter({ workers: 1, queue: 1, fonts: () => new Promise((r) => (found = r)) })
+    try {
+      const order: string[] = []
+      const first = pool.convert(deck, { to: 'pdf' }).then((r) => (order.push('pdf'), r))
+      const txt = pool.convert(deck, { to: 'txt' }).then((r) => (order.push('txt'), r))
+      await tick(20)
+      expect(pool.load).toEqual({ running: 0, queued: 2 })
+      found(fonts)
+      expect((await first).ext).toBe('pdf')
+      expect((await txt).ext).toBe('txt')
+      expect(order).toEqual(['pdf', 'txt'])
+      // a waiter given up gives its thread to the queue
+      const ac = new AbortController()
+      const pool2 = new Converter({ workers: 1, queue: 1, fonts: () => new Promise(() => {}) })
+      const gone = pool2.convert(deck, { to: 'pdf', signal: ac.signal }).catch((e) => e)
+      const next = pool2.convert(deck, { to: 'txt' })
+      await tick(5)
+      ac.abort(new Error('gone'))
+      expect((await gone).message).toBe('gone')
+      expect((await next).ext).toBe('txt')
+      await pool2.close()
+    } finally {
+      await pool.close()
+    }
+  })
+
+  test("a file's own check comes before the font list, failed or found; a PDF file is told at once, busy or not", async () => {
+    let calls = 0
+    let fail!: (e: Error) => void
+    const pool = new Converter({ workers: 1, queue: 1, fonts: () => (++calls === 1 ? new Promise((_, r) => (fail = r)) : new Promise(() => {})) })
+    try {
+      const a = pool.convert(deck, { to: 'pdf' }).catch((e) => e)
+      await tick(20)
+      const b = pool.convert(S('sample.docx'), { to: 'pdf' }).catch((e) => e)
+      fail(new Error('no font index'))
+      expect((await a).message).toBe('no font index')
+      expect((await b).code).toBe('not-implemented')
+    } finally {
+      await pool.close()
+    }
+    const full = new Converter({ workers: 1, queue: 0, fonts: () => new Promise(() => {}) })
+    try {
+      const holding = full.convert(deck, { to: 'pdf' }).catch((e) => e)
+      expect(await full.convert(deck, { to: 'pdf' }).catch((e) => e)).toBeInstanceOf(BusyError)
+      expect((await full.convert(pdf, { to: 'pdf' }).catch((e) => e)).code).toBe('unsupported')
+      await full.close()
+      await holding
+    } finally {
+      await full.close()
+    }
+  })
+
+  test('a search no one waits for is given up: after the last waiter is gone, and when the converter closes', async () => {
+    let asked = 0
+    const pool = new Converter({ workers: 1, fonts: () => (++asked === 1 ? new Promise(() => {}) : Promise.resolve(fonts)) })
+    try {
+      const ac = new AbortController()
+      const gone = pool.convert(deck, { to: 'pdf', signal: ac.signal }).catch((e) => e)
+      await tick(20)
+      ac.abort(new Error('gone'))
+      await gone
+      expect((await pool.convert(deck, { to: 'pdf' })).ext).toBe('pdf')
+      expect(asked).toBe(2)
+    } finally {
+      await pool.close()
+    }
+    let started = 0
+    const closing = new Converter({ workers: 1, fonts: async () => (started++, fonts) })
+    const job = closing.convert(deck, { to: 'pdf' }).catch((e) => e)
+    await closing.close()
+    expect((await job).message).toContain('closed')
+    await tick(20)
+    expect(started).toBe(0)
+  })
+
+  test('a thenable font list is taken once', async () => {
+    let used = 0
+    const once = { then: (ok: (l: typeof fonts) => void) => (used++ ? undefined : ok(fonts)) }
+    const pool = new Converter({ workers: 1, timeout: 5000, fonts: once as unknown as Promise<typeof fonts> })
+    try {
+      expect((await pool.convert(deck, { to: 'pdf' })).ext).toBe('pdf')
+      expect(used).toBe(1)
+    } finally {
+      await pool.close()
+    }
+  })
+
+  test('merge counts every time it is sent; metadata of only spaces is not JSON', async () => {
+    expect((await post(form(2, [['merge', 'false'], ['merge', 'true']]))).status).toBe(400)
+    expect((await post(form(2, [['merge', 'false']]), '/forms/libreoffice/convert?merge=true')).status).toBe(400)
+    expect((await post(form(2, [['merge', 'false']]))).status).toBe(200)
+    expect((await post(form(1, [['metadata', '   ']]))).status).toBe(400)
+  })
+})

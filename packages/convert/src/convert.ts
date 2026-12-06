@@ -123,12 +123,15 @@ export async function kindOfBytes(b: Uint8Array): Promise<Kind | undefined> {
     if (isRtf(b)) return 'docx'
     if (isBareBiff(b)) return 'xlsx'
     if (isCfb(b)) {
+      if (b.length > PEEK.cfb) return undefined
       const cfb = Cfb.open(b)
       if (cfb.has('EncryptedPackage') || cfb.has('EncryptionInfo')) return undefined
       return cfb.has('WordDocument') ? 'docx' : cfb.has('Workbook') || cfb.has('Book') ? 'xlsx' : cfb.has('PowerPoint Document') ? 'pptx' : undefined
     }
-    if (b[0] !== 0x50 || b[1] !== 0x4b) return undefined
+    if (b[0] !== 0x50 || b[1] !== 0x4b || !(zipEntries(b) <= PEEK.entries)) return undefined
     const zip = await ZipArchive.open(new BlobSource(new Blob([b as BlobPart])))
+    // (only small parts are read: the ones that say what the package is)
+    for (const part of ['mimetype', '_rels/.rels', '[Content_Types].xml']) if ((zip.get(part)?.size ?? 0) > PEEK.part) return undefined
     const odf = await odfFormatOf(zip)
     if (odf) return LEGACY_KIND[odf]
     if (isVisioZip(zip)) return 'pptx'
@@ -137,6 +140,19 @@ export async function kindOfBytes(b: Uint8Array): Promise<Kind | undefined> {
   } catch {
     return undefined
   }
+}
+
+/**
+ * How much of a file `kindOfBytes` looks at: it runs on the server's own thread, before a conversion's time limit, so
+ * past these it says nothing and the engine decides, in a thread
+ */
+const PEEK = { cfb: 32 * 1024 * 1024, entries: 4096, part: 1024 * 1024 }
+
+/** the entries a ZIP's end record announces (the classic record; a ZIP64 file gives 0xffff, past the limit); NaN without one */
+function zipEntries(b: Uint8Array): number {
+  for (let i = b.length - 22, end = Math.max(0, b.length - 22 - 0xffff); i >= end; i--)
+    if (b[i] === 0x50 && b[i + 1] === 0x4b && b[i + 2] === 0x05 && b[i + 3] === 0x06) return b[i + 10] | (b[i + 11] << 8)
+  return NaN
 }
 
 /** the refusal of PDF output for a kind of document that has none yet; undefined when it has */
@@ -152,8 +168,12 @@ const pdfInput = () => new ConvertError('A PDF file cannot be converted: it is o
  * its pages here), and PDF output of a document or a workbook (none yet). Undefined when the engine has to decide.
  */
 export async function refusedBytes(data: Uint8Array, name: string | undefined, to: Target | undefined): Promise<ConvertError | undefined> {
-  if (isPdf(data.subarray(0, 1024), namedPdf(name, undefined))) return pdfInput()
-  return to === 'pdf' ? pdfLater(await kindOfBytes(data)) : undefined
+  return pdfRefused(data, name) ?? (to === 'pdf' ? pdfLater(await kindOfBytes(data)) : undefined)
+}
+
+/** a PDF file as input, which is never converted: told at once, by its first bytes */
+export function pdfRefused(data: Uint8Array, name: string | undefined): ConvertError | undefined {
+  return isPdf(data.subarray(0, 1024), namedPdf(name, undefined)) ? pdfInput() : undefined
 }
 
 /** pages a list may name, and the highest page number read: no presentation has more */

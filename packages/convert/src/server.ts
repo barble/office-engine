@@ -79,17 +79,18 @@ export function createHandler(converter: Converter, opts: ServiceOptions = {}): 
       // Gotenberg's LibreOffice route writes PDF whatever else it is told; what it can be asked for and is not done here
       // is refused, not left out without a word (a file asked for with a password is not given without one)
       if (gotenberg) {
-        if (flag(fields, 'merge') && files.length > 1) throw new HttpError(400, 'merge is not supported yet: convert the files one by one')
         // (every time a field is given counts here, whichever one the route reads: a watermark sent after an empty one
         // is still asked for)
         const each = (f: string) => all.get(f) ?? []
+        // (each is read, so a value that is no boolean is refused with one file too)
+        if (each('merge').map((v) => parseFlag('merge', v)).some((v) => v) && files.length > 1) throw new HttpError(400, 'merge is not supported yet: convert the files one by one')
         const undone = (f: string) => new HttpError(400, `${f} is not supported yet`)
         for (const f of UNDONE_TEXT) if (each(f).some((v) => v)) throw undone(f)
         for (const f of UNDONE_FLAGS) if (each(f).some((v) => parseFlag(f, v))) throw undone(f)
         // a permission taken away is a promise the PDF cannot keep without encryption
         for (const f of PERMISSIONS) if (each(f).some((v) => v !== '' && !parseFlag(f, v))) throw undone(`${f}=false`)
         // metadata: an empty object (or null) asks for nothing, as Gotenberg reads it
-        for (const v of each('metadata')) if (v.trim() && !emptyJson(v)) throw undone('metadata')
+        for (const v of each('metadata')) if (v !== '' && !emptyJson(v)) throw undone('metadata')
         for (const f of files) if (f.field !== undefined && UNDONE_FILES.includes(f.field)) throw new HttpError(400, `${f.field} is not supported yet`)
       }
       const field = gotenberg ? 'pdf' : fields.get('to')
@@ -183,10 +184,15 @@ async function readRequest(req: Request, url: URL, maxBytes: number, hold: (n: n
   const body = await readBody(req, maxBytes, hold)
   // every value of every field, the query's then the form's; `fields` the one each is read by
   const all = new Map<string, string[]>()
+  const add = (k: string, v: string) => {
+    const vs = all.get(k)
+    if (vs) vs.push(v)
+    else all.set(k, [v])
+  }
   const fields = new Map<string, string>()
   const query = new Map<string, string>()
   for (const [k, v] of url.searchParams) {
-    all.set(k, [...(all.get(k) ?? []), v])
+    add(k, v)
     if (!first || !query.has(k)) query.set(k, v)
   }
   for (const [k, v] of query) fields.set(k, v)
@@ -203,7 +209,7 @@ async function readRequest(req: Request, url: URL, maxBytes: number, hold: (n: n
     for (const [k, v] of form) {
       if (typeof v !== 'string') files.push({ name: v.name || 'document', data: new Uint8Array(await v.arrayBuffer()), field: k })
       else {
-        all.set(k, [...(all.get(k) ?? []), v])
+        add(k, v)
         if (!first || !own.has(k)) own.set(k, v)
       }
     }
