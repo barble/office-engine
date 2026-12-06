@@ -7,6 +7,14 @@ import type { SlideModel } from '../../../src/core/pptx/types'
 import type { SheetProgress } from '../../../src/core/xlsx/types'
 import { Engine } from '../../../src/core/worker/engine'
 import { isPdf, namedPdf } from '../../../src/core/filetype'
+import { isBareBiff, isCfb, isRtf, LEGACY_KIND } from '../../../src/core/legacy'
+import { Cfb } from '../../../src/core/legacy/cfb'
+import { odfFormatOf } from '../../../src/core/legacy/odf'
+import { OpcPackage } from '../../../src/core/opc'
+import { ZipArchive } from '../../../src/core/zip'
+import { BlobSource } from '../../../src/core/source'
+import { isVisioZip } from '../../../src/core/visio'
+import { isIworkZip } from '../../../src/core/iwork'
 import type { Events, OpenResult } from '../../../src/core/worker/protocol'
 import { docxToHtml, docxToMarkdown, docxToText, pictureData, slidesToText } from '../../../src/react/file/text'
 import { readFontFile, systemFonts, type FontFile } from './fonts'
@@ -105,27 +113,30 @@ export function targetOf(s: string | null | undefined): Target | null {
 }
 
 /**
- * What a file is, when its first and last megabyte say so for certain (an Office or OpenDocument package names its
- * parts there, the end of a ZIP holds its directory; an old Office file its streams; RTF its first bytes); undefined
- * when they do not (text formats, Apple's files, a damaged one): the engine decides those
+ * What a file opens as, read the way the engine reads it but without parsing its content: an old Office file by its
+ * document stream, RTF by its first bytes, a ZIP by its OpenDocument mimetype or its Office main part (the package's
+ * relationships and content types). Undefined when that does not say (text formats, Apple's files, a damaged file,
+ * something else): the engine decides those.
  */
-export function kindOfBytes(b: Uint8Array): Kind | undefined {
-  const MB = 1024 * 1024
-  const latin1 = (x: Uint8Array) => new TextDecoder('latin1').decode(x)
-  const start = latin1(b.subarray(0, 8))
-  // only a container says what it holds: a ZIP, an old Office file, RTF. Text that names parts (a PDF titled
-  // word/document.xml, a page about Office files) says nothing; the engine decides those
-  if (start.startsWith('{\\rtf')) return 'docx'
-  const zip = start.startsWith('PK\x03\x04') || start.startsWith('PK\x05\x06')
-  if (!zip && !start.startsWith('\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1')) return undefined
-  const ends = latin1(b.subarray(0, MB)) + latin1(b.subarray(Math.max(MB, b.length - MB)))
-  const u16 = (s: string) => [...s].join('\0')
-  // a presentation first, and on any of its parts, not only the main one (a deck whose main part was moved, a deck that
-  // carries a document): a wrong "presentation" only costs the early answer, the engine still refuses what it must
-  if (/ppt\/|visio\/|application\/vnd\.oasis\.opendocument\.presentation/.test(ends) || ends.includes(u16('PowerPoint Document'))) return 'pptx'
-  if (/word\/document\.xml|application\/vnd\.oasis\.opendocument\.text/.test(ends) || ends.includes(u16('WordDocument'))) return 'docx'
-  if (/xl\/workbook\.xml|application\/vnd\.oasis\.opendocument\.spreadsheet/.test(ends) || ends.includes(u16('Workbook'))) return 'xlsx'
-  return undefined
+export async function kindOfBytes(b: Uint8Array): Promise<Kind | undefined> {
+  try {
+    if (isRtf(b)) return 'docx'
+    if (isBareBiff(b)) return 'xlsx'
+    if (isCfb(b)) {
+      const cfb = Cfb.open(b)
+      if (cfb.has('EncryptedPackage') || cfb.has('EncryptionInfo')) return undefined
+      return cfb.has('WordDocument') ? 'docx' : cfb.has('Workbook') || cfb.has('Book') ? 'xlsx' : cfb.has('PowerPoint Document') ? 'pptx' : undefined
+    }
+    if (b[0] !== 0x50 || b[1] !== 0x4b) return undefined
+    const zip = await ZipArchive.open(new BlobSource(new Blob([b as BlobPart])))
+    const odf = await odfFormatOf(zip)
+    if (odf) return LEGACY_KIND[odf]
+    if (isVisioZip(zip)) return 'pptx'
+    if (isIworkZip(zip)) return undefined
+    return (await new OpcPackage(zip).mainPart()).kind
+  } catch {
+    return undefined
+  }
 }
 
 /** the refusal of PDF output for a kind of document that has none yet; undefined when it has */
@@ -140,9 +151,9 @@ const pdfInput = () => new ConvertError('A PDF file cannot be converted: it is o
  * What the input's own bytes already refuse, before a thread or the font list is waited for: a PDF file (nothing reads
  * its pages here), and PDF output of a document or a workbook (none yet). Undefined when the engine has to decide.
  */
-export function refusedBytes(data: Uint8Array, name: string | undefined, to: Target | undefined): ConvertError | undefined {
+export async function refusedBytes(data: Uint8Array, name: string | undefined, to: Target | undefined): Promise<ConvertError | undefined> {
   if (isPdf(data.subarray(0, 1024), namedPdf(name, undefined))) return pdfInput()
-  return to === 'pdf' ? pdfLater(kindOfBytes(data)) : undefined
+  return to === 'pdf' ? pdfLater(await kindOfBytes(data)) : undefined
 }
 
 /** pages a list may name, and the highest page number read: no presentation has more */

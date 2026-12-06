@@ -95,97 +95,132 @@ export class Converter {
     this.bytesMax = opts.bytes ?? 1024 * 1024 * 1024
     this.memory = opts.memory
     this.fontSpec = opts.fonts
-    // (a list given as a promise that fails is answered to the PDFs that wait for it, not left unhandled until one does)
-    if (opts.fonts instanceof Promise) opts.fonts.catch(() => {})
+    // (a list given as a promise that fails is answered to the PDFs that wait for it, not left unhandled until one does;
+    // any thenable, a promise of another realm too)
+    const given = opts.fonts as { then?: unknown } | undefined
+    if (given && !Array.isArray(given) && typeof given.then === 'function') Promise.resolve(given).catch(() => {})
     // (a copy: the threads that have it and the ones sent it later have the same list)
     if (Array.isArray(opts.fonts)) this.catalog = [...opts.fonts]
   }
 
   private fontSpec: ConverterOptions['fonts']
-  /** found once, here, not in each thread */
-  private fontList?: Promise<FontFile[]>
   /** the list once found: a thread is sent it once */
   private catalog?: FontFile[]
-  /** PDF conversions waiting for the font list: queued work, given up with their caller or the converter */
-  private fontWaits = new Set<(e: unknown) => void>()
+  /** the search for the font list under way, by number: one given up on is not waited for again */
+  private fontSearch = 0
+  private searching = false
+  /**
+   * PDF conversions waiting for the font list, each with what it does once the list is found: queued work, given up
+   * with their caller, their time or the converter
+   */
+  private fontWaits = new Map<(e: unknown) => void, (fonts: FontFile[]) => void>()
 
   /** conversions running and waiting */
   get load(): { running: number; queued: number } {
     return { running: this.busy.size, queued: this.waiting.length + this.fontWaits.size }
   }
 
-  /** the font list, found when first asked for; one that could not be found is looked for again next time */
-  private fonts(): Promise<FontFile[]> {
-    if (this.catalog) return Promise.resolve(this.catalog)
-    if (!this.fontList) {
-      const spec = this.fontSpec
-      const p = Promise.resolve().then(() => (typeof spec === 'function' ? spec() : (spec ?? systemFonts())))
-      this.fontList = p.then((list) => (this.catalog = list))
-      this.fontList.catch(() => (this.fontList = undefined))
-    }
-    return this.fontList
+  /**
+   * Looks for the font list, once for all the conversions waiting (found here, not in each thread). A search that fails,
+   * or that every conversion stopped waiting for in time, is made again for the next one.
+   */
+  private findFonts(): void {
+    if (this.catalog || this.searching) return
+    this.searching = true
+    const search = ++this.fontSearch
+    const spec = this.fontSpec
+    Promise.resolve()
+      .then(() => (typeof spec === 'function' ? spec() : (spec ?? systemFonts())))
+      .then(
+        (list) => {
+          // (a list found after its search was given up is as good)
+          this.catalog ??= list
+          if (search === this.fontSearch) this.searching = false
+          for (const go of [...this.fontWaits.values()]) go(this.catalog)
+        },
+        (e) => {
+          if (search !== this.fontSearch) return
+          this.searching = false
+          for (const fail of [...this.fontWaits.keys()]) fail(e)
+        },
+      )
+  }
+
+  /**
+   * A new conversion has a thread or a place in the queue. Those waiting for the font list hold the threads that are
+   * free first (idle or not started yet), then places in the queue. On this thread (no workers) there is no queue.
+   */
+  private room(): boolean {
+    if (!this.workers) return true
+    const free = this.workers - this.busy.size
+    return this.fontWaits.size < free || this.waiting.length + Math.max(0, this.fontWaits.size - free) < this.queueMax
   }
 
   convert(data: Uint8Array, opts: ConvertOptions = {}): Promise<Converted> {
     if (this.closed) return Promise.reject(new Error('The converter is closed'))
-    if (opts.to === 'pdf' && !opts.fonts) {
-      if (this.catalog) return this.convert(data, { ...opts, fonts: this.catalog })
-      if (opts.signal?.aborted) return Promise.reject(opts.signal.reason)
-      // what the bytes already refuse is not made to wait for the fonts (nor to fail with them)
-      const refused = refusedBytes(data, opts.name, opts.to)
-      if (refused) return Promise.reject(refused)
-      // the font list is being looked for: the conversion waits for it as queued work does, its input counted. The
-      // ones waiting take the threads that are free first (idle or not started yet), then places in the queue; on this
-      // thread (no workers) there is no queue
-      const size = data.byteLength
-      if (this.workers) {
-        const free = this.workers - this.busy.size
-        const queued = this.waiting.length + Math.max(0, this.fontWaits.size - free)
-        if (this.fontWaits.size >= free && queued >= this.queueMax) return Promise.reject(new BusyError())
+    if (opts.signal?.aborted) return Promise.reject(opts.signal.reason)
+    const pdf = opts.to === 'pdf' && !opts.fonts
+    if (pdf && this.catalog) return this.convert(data, { ...opts, fonts: this.catalog })
+    if (!this.workers && !pdf) return convert(data, opts)
+    const size = data.byteLength
+    if (!this.room() || (this.tasks && this.bytes + size > this.bytesMax)) return Promise.reject(new BusyError())
+    if (!pdf) return this.start(data, opts)
+    // the font list is being looked for: the conversion waits for it as queued work does, its input counted
+    this.bytes += size
+    this.tasks++
+    const signal = opts.signal
+    // (let go of when the conversion is given up: an input is not held until the font folders are read)
+    let input: Uint8Array | null = data
+    return new Promise<Converted>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const settle = () => {
+        this.fontWaits.delete(fail)
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        this.bytes -= size
+        this.tasks--
+        const d = input!
+        input = null
+        return d
       }
-      if (this.tasks && this.bytes + size > this.bytesMax) return Promise.reject(new BusyError())
-      this.bytes += size
-      this.tasks++
-      const signal = opts.signal
-      // (let go of when the conversion is given up: an input is not held until the font folders are read)
-      let input: Uint8Array | null = data
-      return new Promise<Converted>((resolve, reject) => {
-        const settle = () => {
-          this.fontWaits.delete(fail)
-          clearTimeout(timer)
-          signal?.removeEventListener('abort', onAbort)
-          this.bytes -= size
-          this.tasks--
-          const d = input!
-          input = null
-          return d
-        }
-        const fail = (e: unknown) => {
-          settle()
-          reject(e)
-        }
-        const onAbort = () => fail(signal!.reason)
-        // (on threads, the wait for the fonts has the conversion's time too: a font list that never comes fails it)
-        const timer = this.workers && this.timeout ? setTimeout(() => this.fontWaits.has(fail) && fail(new TimeoutError(this.timeout)), this.timeout) : undefined
-        this.fontWaits.add(fail)
-        signal?.addEventListener('abort', onAbort, { once: true })
-        this.fonts().then(
-          (fonts) => {
-            // (given up while the fonts were looked for)
-            if (!this.fontWaits.has(fail)) return
-            this.convert(settle(), { ...opts, fonts }).then(resolve, reject)
-          },
-          (e) => this.fontWaits.has(fail) && fail(e),
-        )
-      })
-    }
+      const fail = (e: unknown) => {
+        settle()
+        reject(e)
+      }
+      const onAbort = () => fail(signal!.reason)
+      // (admitted already: it takes the thread it was counted on, or its place in the queue)
+      const go = (fonts: FontFile[]) => this.start(settle(), { ...opts, fonts }).then(resolve, reject)
+      this.fontWaits.set(fail, go)
+      signal?.addEventListener('abort', onAbort, { once: true })
+      // on threads, the wait for the fonts has the conversion's time too: a font list that never comes fails it, and
+      // once no one waits for it, the next PDF looks for it again
+      if (this.workers && this.timeout)
+        timer = setTimeout(() => {
+          if (!this.fontWaits.has(fail)) return
+          fail(new TimeoutError(this.timeout))
+          if (!this.fontWaits.size && this.searching) {
+            this.fontSearch++
+            this.searching = false
+          }
+        }, this.timeout)
+      // what the bytes already refuse is answered first: not made to wait for the fonts, nor to fail with them
+      refusedBytes(data, opts.name, 'pdf').then(
+        (refused) => {
+          if (!this.fontWaits.has(fail)) return
+          if (refused) fail(refused)
+          else this.findFonts()
+        },
+        () => this.fontWaits.has(fail) && this.findFonts(),
+      )
+    })
+  }
+
+  /** a conversion admitted: on a free thread, or in the queue */
+  private start(data: Uint8Array, opts: ConvertOptions): Promise<Converted> {
     if (!this.workers) return convert(data, opts)
     const { signal, ...rest } = opts
     if (signal?.aborted) return Promise.reject(signal.reason)
     const size = data.byteLength
-    if (this.tasks && this.bytes + size > this.bytesMax) return Promise.reject(new BusyError())
-    const idle = this.idle.length > 0 || this.busy.size < this.workers
-    if (!idle && this.waiting.length >= this.queueMax) return Promise.reject(new BusyError())
     this.bytes += size
     this.tasks++
     const done = () => {
@@ -231,7 +266,7 @@ export class Converter {
   /** ends every thread; conversions under way and waiting are rejected */
   async close(): Promise<void> {
     this.closed = true
-    for (const fail of [...this.fontWaits]) fail(new Error('The converter is closed'))
+    for (const fail of [...this.fontWaits.keys()]) fail(new Error('The converter is closed'))
     for (let t = this.dequeue(); t; t = this.dequeue()) t.reject(new Error('The converter is closed'))
     const all = [...this.idle.splice(0), ...this.busy]
     this.busy.clear()

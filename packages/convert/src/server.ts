@@ -73,15 +73,23 @@ export function createHandler(converter: Converter, opts: ServiceOptions = {}): 
       if (path !== '/convert' && !gotenberg) throw new HttpError(404, 'Not found')
       if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed: POST the files')
 
-      const { files, fields } = await readRequest(req, url, maxBytes, hold, gotenberg)
+      const { files, fields, all } = await readRequest(req, url, maxBytes, hold, gotenberg)
       if (!files.length) throw new HttpError(400, 'No file: POST the files as multipart/form-data, or one file as the body')
       if (files.length > maxFiles) throw new HttpError(400, `Too many files: at most ${maxFiles} in one request`)
       // Gotenberg's LibreOffice route writes PDF whatever else it is told; what it can be asked for and is not done here
       // is refused, not left out without a word (a file asked for with a password is not given without one)
       if (gotenberg) {
         if (flag(fields, 'merge') && files.length > 1) throw new HttpError(400, 'merge is not supported yet: convert the files one by one')
-        for (const f of UNDONE_TEXT) if (fields.get(f)) throw new HttpError(400, `${f} is not supported yet`)
-        for (const f of UNDONE_FLAGS) if (flag(fields, f)) throw new HttpError(400, `${f} is not supported yet`)
+        // (every time a field is given counts here, whichever one the route reads: a watermark sent after an empty one
+        // is still asked for)
+        const each = (f: string) => all.get(f) ?? []
+        const undone = (f: string) => new HttpError(400, `${f} is not supported yet`)
+        for (const f of UNDONE_TEXT) if (each(f).some((v) => v)) throw undone(f)
+        for (const f of UNDONE_FLAGS) if (each(f).some((v) => parseFlag(f, v))) throw undone(f)
+        // a permission taken away is a promise the PDF cannot keep without encryption
+        for (const f of PERMISSIONS) if (each(f).some((v) => v !== '' && !parseFlag(f, v))) throw undone(`${f}=false`)
+        // metadata: an empty object (or null) asks for nothing, as Gotenberg reads it
+        for (const v of each('metadata')) if (v.trim() && !emptyJson(v)) throw undone('metadata')
         for (const f of files) if (f.field !== undefined && UNDONE_FILES.includes(f.field)) throw new HttpError(400, `${f.field} is not supported yet`)
       }
       const field = gotenberg ? 'pdf' : fields.get('to')
@@ -90,7 +98,7 @@ export function createHandler(converter: Converter, opts: ServiceOptions = {}): 
       // what a file's bytes already refuse (a PDF, a document or a workbook to PDF) is answered so before the pool is
       // asked (not 503 when it is busy); the engine decides for the others, whatever their names
       for (const f of files) {
-        const refused = refusedBytes(f.data, f.name, to ?? undefined)
+        const refused = await refusedBytes(f.data, f.name, to ?? undefined)
         if (refused) throw refused
       }
       const rangeField = gotenberg ? 'nativePageRanges' : 'slides'
@@ -143,11 +151,24 @@ interface Upload {
  * The others (image quality, bookmarks, viewer preferences, Writer's or Calc's own options) are hints, left as they are.
  */
 const UNDONE_TEXT = [
-  'pdfa', 'userPassword', 'ownerPassword', 'password', 'splitMode', 'splitSpan', 'metadata',
+  'pdfa', 'userPassword', 'ownerPassword', 'password', 'splitMode', 'splitSpan',
   'nativeWatermarkText', 'nativeTiledWatermarkText', 'watermarkSource', 'watermarkExpression',
   'stampSource', 'stampExpression', 'rotateAngle', 'facturxConformanceLevel',
 ]
-const UNDONE_FLAGS = ['pdfua', 'generateTaggedPdf', 'exportNotes', 'exportNotesPages', 'exportOnlyNotesPages', 'exportNotesInMargin', 'addOriginalDocumentAsStream']
+const UNDONE_FLAGS = ['pdfua', 'generateTaggedPdf', 'splitUnify', 'exportNotes', 'exportNotesPages', 'exportOnlyNotesPages', 'exportNotesInMargin', 'addOriginalDocumentAsStream']
+/** the PDF's permissions: true (Gotenberg's default) is what the PDF gives anyway, false is refused */
+const PERMISSIONS = ['allowPrinting', 'allowCopying', 'allowModifying', 'allowAnnotating', 'allowFillingForms', 'allowAssembling']
+
+/** JSON that holds nothing: `{}` or `null`. Text that is not JSON is not empty (it is refused, as Gotenberg does) */
+function emptyJson(v: string): boolean {
+  try {
+    const o = JSON.parse(v)
+    return o === null || (typeof o === 'object' && !Array.isArray(o) && Object.keys(o).length === 0)
+  } catch {
+    return false
+  }
+}
+
 /** file fields that are not a file to convert */
 const UNDONE_FILES = ['embeds', 'watermark', 'stamp', 'facturxXml']
 
@@ -156,12 +177,19 @@ const UNDONE_FILES = ['embeds', 'watermark', 'stamp', 'facturxXml']
  * A field given twice: Gotenberg's route reads its first value, as Gotenberg does; /convert its last. The form's over
  * the query's either way.
  */
-async function readRequest(req: Request, url: URL, maxBytes: number, hold: (n: number) => void, first: boolean): Promise<{ files: Upload[]; fields: Map<string, string> }> {
+async function readRequest(req: Request, url: URL, maxBytes: number, hold: (n: number) => void, first: boolean): Promise<{ files: Upload[]; fields: Map<string, string>; all: Map<string, string[]> }> {
   const length = Number(req.headers.get('content-length') ?? NaN)
   if (length > maxBytes) throw new HttpError(413, `The request is larger than ${maxBytes / MB} MB`)
   const body = await readBody(req, maxBytes, hold)
+  // every value of every field, the query's then the form's; `fields` the one each is read by
+  const all = new Map<string, string[]>()
   const fields = new Map<string, string>()
-  for (const [k, v] of url.searchParams) fields.set(k, v)
+  const query = new Map<string, string>()
+  for (const [k, v] of url.searchParams) {
+    all.set(k, [...(all.get(k) ?? []), v])
+    if (!first || !query.has(k)) query.set(k, v)
+  }
+  for (const [k, v] of query) fields.set(k, v)
   const type = req.headers.get('content-type') ?? ''
   if (/^multipart\/form-data/i.test(type)) {
     let form: FormData
@@ -174,15 +202,18 @@ async function readRequest(req: Request, url: URL, maxBytes: number, hold: (n: n
     const own = new Map<string, string>()
     for (const [k, v] of form) {
       if (typeof v !== 'string') files.push({ name: v.name || 'document', data: new Uint8Array(await v.arrayBuffer()), field: k })
-      else if (!first || !own.has(k)) own.set(k, v)
+      else {
+        all.set(k, [...(all.get(k) ?? []), v])
+        if (!first || !own.has(k)) own.set(k, v)
+      }
     }
     for (const [k, v] of own) fields.set(k, v)
-    return { files, fields }
+    return { files, fields, all }
   }
-  if (!body.byteLength) return { files: [], fields }
+  if (!body.byteLength) return { files: [], fields, all }
   const disposition = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(req.headers.get('content-disposition') ?? '')
   const name = fields.get('name') || (disposition ? safeDecode(disposition[1]) : 'document')
-  return { files: [{ name, data: body }], fields }
+  return { files: [{ name, data: body }], fields, all }
 }
 
 const safeDecode = (s: string) => {
@@ -256,7 +287,11 @@ async function zipResponse(results: Converted[], outName?: string): Promise<Resp
  */
 function flag(fields: Map<string, string>, name: string): boolean {
   const v = fields.get(name)
-  if (v === undefined || v === '') return false
+  return v === undefined ? false : parseFlag(name, v)
+}
+
+function parseFlag(name: string, v: string): boolean {
+  if (v === '') return false
   if (/^(1|t|T|true|TRUE|True)$/.test(v)) return true
   if (/^(0|f|F|false|FALSE|False)$/.test(v)) return false
   throw new HttpError(400, `${name} “${v}” is not true or false`)
