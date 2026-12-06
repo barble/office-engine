@@ -21,6 +21,10 @@ export function useDocument(src: DocSource | null | undefined, options: OpenOpti
   const headersKey = options.headers ? JSON.stringify(options.headers) : ''
   const mailKey = options.mail ? JSON.stringify(options.mail) : ''
   const shown = useRef<DocumentClient | null>(null)
+  // the mail texts and locale a document was opened with: a change opens a mail message again (in the new words; it
+  // holds no edits), never another document, whose edits would be lost
+  const openedMail = useRef(mailKey)
+  const mailDep = shown.current?.info?.mail ? mailKey : openedMail.current
   const keepRef = useRef(keep)
   keepRef.current = keep
   /** the client shown from now on; the one before it is closed */
@@ -36,6 +40,7 @@ export function useDocument(src: DocSource | null | undefined, options: OpenOpti
       return
     }
     let live = true
+    openedMail.current = mailKey
     if (keepRef.current && shown.current) setState((s) => ({ ...s, error: null, loading: true }))
     else {
       show(null)
@@ -69,6 +74,7 @@ export function useDocument(src: DocSource | null | undefined, options: OpenOpti
       live = false
       giveUp.abort()
     }
-  }, [src, name, worker, credentials, headersKey, language, mailKey])
+    // (mailKey counts through mailDep: for a mail message only)
+  }, [src, name, worker, credentials, headersKey, language, mailDep]) // eslint-disable-line react-hooks/exhaustive-deps
   return state
 }

@@ -73,6 +73,9 @@ export class Engine {
     const size = source.size
     // the first bytes say the format, whatever the name says (a real .doc named .docx, a web page named .xls): a ZIP is a package
     const first = source.size ? await source.read(0, Math.min(source.size, 4096)) : new Uint8Array(0)
+    // (an engine opened again keeps nothing of the file before: its PDF or its message)
+    this.pdfFile = undefined
+    this.mail = null
     // a PDF file: shown as it is, nothing converted or read here (its pages are read where they are drawn)
     if (isPdf(first, namedPdf(name, source.type))) {
       this.kind = 'pdf'

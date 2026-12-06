@@ -315,3 +315,19 @@ describe('mail: the document', () => {
     expect(zip.list().map((e) => e.name)).toContain('word/media/image1.png')
   })
 })
+
+describe('an engine opened again', () => {
+  test('keeps nothing of the PDF or the message before', async () => {
+    const { samplePdf } = await import('./pdf-builder')
+    const { readFileSync } = await import('node:fs')
+    const eml = new Uint8Array(readFileSync(`${import.meta.dir}/../playground/public/samples/sample.eml`))
+    const e = new Engine(() => {})
+    expect((await e.open(new Blob([(await samplePdf()) as BlobPart]), { name: 'a.pdf' })).kind).toBe('pdf')
+    expect((await e.open(new Blob([eml as BlobPart]), { name: 'a.eml' })).kind).toBe('docx')
+    // (the PDF before is gone: nothing reads or saves it any more)
+    expect(e.call('pdf.read', [0, 4])).rejects.toThrow()
+    expect(await e.call('mail.attachment', [0])).toBeInstanceOf(Blob)
+    expect((await e.open(new Blob([(await samplePdf()) as BlobPart]), { name: 'b.pdf' })).kind).toBe('pdf')
+    expect(e.call('mail.attachment', [0])).rejects.toThrow('No such attachment')
+  })
+})

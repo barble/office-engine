@@ -562,7 +562,7 @@ const pdfjs = async () => {
 import { DocumentClient } from '@p10node/office-engine/core'
 
 const doc = await DocumentClient.open(fileOrUrl, { onProgress: console.log })
-doc.kind                                   // 'docx' | 'xlsx' | 'pptx'
+doc.kind                                   // 'docx' | 'xlsx' | 'pptx' | 'pdf' (a PDF file, read with 'pdf.read')
 doc.info.from                              // 'pages' / 'keynote' / 'numbers' / 'visio' / 'eml' / 'msg': an Apple or Visio file, converted to docx / pptx / xlsx / pptx,
                                            // or a mail message (.eml / .emlx, .msg / .oft) as docx (view only)
 doc.info.mail                              // a mail message: { subject, attachments: [{ name, type, size }] }
