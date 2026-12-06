@@ -540,3 +540,119 @@ describe('PDF: re-check', () => {
     }
   })
 })
+
+describe('PDF: with PDF files opened (main merged)', () => {
+  const dir = mkdtempSync(`${tmpdir()}/office-convert-pdf4-`)
+  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(`${dir}/calibri.ttf`, testFont({ family: 'Calibri', advance: 500 }))
+  const fonts = [{ family: 'Calibri', src: `${dir}/calibri.ttf` }]
+  const bytes = (s: string) => Uint8Array.from(s, (c) => c.charCodeAt(0))
+  const form = (files: [string, Uint8Array, string?][], fields: [string, string][] = []) => {
+    const fd = new FormData()
+    for (const [name, data, field] of files) fd.append(field ?? 'files', new File([data as BlobPart], name))
+    for (const [k, v] of fields) fd.append(k, v)
+    return fd
+  }
+  const handle = createHandler(new Converter({ workers: 0, fonts }))
+  const post = (body: FormData, path = '/forms/libreoffice/convert') => handle(new Request(`http://x${path}`, { method: 'POST', body }))
+  const deck = S('sample.pptx')
+  // a PDF whose text names a Word part, and a deck whose main part was moved and that carries a document's part
+  const pdf = bytes('%PDF-1.4\n1 0 obj << /Title (word/document.xml) >> endobj\n%%EOF\n')
+  const movedDeck = bytes('PK\x03\x04\x14\0\0\0ppt/main.xml PK\x01\x02 ppt/slides/slide1.xml PK\x01\x02 word/document.xml PK\x05\x06')
+
+  test('only a container says what it holds: a PDF that names a Word part is a PDF, a deck with a document part a deck', async () => {
+    const { kindOfBytes } = await import('../packages/convert/src/convert')
+    expect(kindOfBytes(pdf)).toBeUndefined()
+    expect(kindOfBytes(movedDeck)).toBe('pptx')
+    expect(kindOfBytes(bytes('word/document.xml, as plain text'))).toBeUndefined()
+    expect(kindOfBytes(S('sample.docx'))).toBe('docx')
+    expect(kindOfBytes(S('sample.pptx'))).toBe('pptx')
+    expect(kindOfBytes(S('sample.xlsx'))).toBe('xlsx')
+    expect(kindOfBytes(bytes('{\\rtf1 hello}'))).toBe('docx')
+    for (const [path, fields] of [['/forms/libreoffice/convert', []], ['/convert', [['to', 'pdf']]], ['/convert', []]] as [string, [string, string][]][]) {
+      const r = await post(form([['report.pdf', pdf]], [...fields]), path)
+      expect(r.status).toBe(400)
+      expect(await r.text()).toContain('A PDF file cannot be converted')
+    }
+    const batch = await post(form([['a.pdf', pdf], ['b.pptx', deck]], [['merge', 'false']]))
+    expect(batch.status).toBe(400)
+  })
+
+  test("Gotenberg's fields that change the PDF are refused; its hints are not", async () => {
+    for (const [k, v] of [
+      ['nativeWatermarkText', 'CONFIDENTIAL'],
+      ['nativeTiledWatermarkText', 'DRAFT'],
+      ['watermarkSource', 'text'],
+      ['stampExpression', 'PAID'],
+      ['rotateAngle', '90'],
+      ['metadata', '{"Author":"A"}'],
+      ['exportNotesPages', 'true'],
+      ['generateTaggedPdf', '1'],
+      ['pdfua', 'true'],
+      ['pdfa', 'PDF/A-2b'],
+    ]) {
+      const r = await post(form([['a.pptx', deck]], [[k, v]]))
+      expect([k, r.status]).toEqual([k, 400])
+      expect(await r.text()).toContain(k)
+    }
+    for (const field of ['embeds', 'watermark', 'stamp', 'facturxXml']) expect((await post(form([['a.pptx', deck], ['x.png', new Uint8Array(4), field]]))).status).toBe(400)
+    const hints = await post(form([['a.pptx', deck]], [['quality', '50'], ['landscape', 'true'], ['exportNotesPages', 'false'], ['initialView', '1']]))
+    expect(hints.status).toBe(200)
+  })
+
+  test('/convert reads a field given twice by its last value, as it did; Gotenberg its first', async () => {
+    const r = await post(form([['a.pptx', deck]], [['to', 'txt'], ['to', 'pptx']]), '/convert')
+    expect(r.status).toBe(200)
+    expect(r.headers.get('content-disposition')).toContain('a.pptx')
+  })
+
+  test('a font list that never comes fails the PDF in time; what the bytes refuse is answered without waiting for it', async () => {
+    const stalled = new Converter({ workers: 1, timeout: 20, fonts: () => new Promise(() => {}) })
+    try {
+      expect(await stalled.convert(deck, { to: 'pdf' }).catch((e) => e)).toBeInstanceOf(TimeoutError)
+      expect(stalled.load).toEqual({ running: 0, queued: 0 })
+      const e = await stalled.convert(pdf, { to: 'pdf', name: 'x.pdf' }).catch((e) => e)
+      expect([e instanceof ConvertError, e.code]).toEqual([true, 'unsupported'])
+      expect((await stalled.convert(S('sample.docx'), { to: 'pdf' }).catch((e) => e)).code).toBe('not-implemented')
+    } finally {
+      await stalled.close()
+    }
+    const failing = new Converter({ workers: 1, fonts: () => Promise.reject(new Error('no font index')) })
+    try {
+      expect((await failing.convert(pdf, { to: 'pdf' }).catch((e) => e)).code).toBe('unsupported')
+    } finally {
+      await failing.close()
+    }
+  })
+
+  test('a font list given as a promise that fails is not left unhandled', async () => {
+    const unhandled: unknown[] = []
+    const on = (e: unknown) => unhandled.push(e)
+    process.on('unhandledRejection', on)
+    try {
+      const pool = new Converter({ workers: 1, fonts: Promise.reject(new Error('missing font index')) })
+      await new Promise((r) => setTimeout(r, 10))
+      expect(unhandled).toEqual([])
+      expect((await pool.convert(deck, { to: 'pdf' }).catch((e) => e)).message).toBe('missing font index')
+      await pool.close()
+    } finally {
+      process.off('unhandledRejection', on)
+    }
+  })
+
+  test('PDFs waiting for the fonts take the free threads first, then the queue; on this thread there is no queue', async () => {
+    const here = new Converter({ workers: 0, queue: 0, fonts: async () => fonts })
+    expect((await here.convert(deck, { to: 'pdf' })).ext).toBe('pdf')
+    let found!: (l: typeof fonts) => void
+    const pool = new Converter({ workers: 1, queue: 0, fonts: () => new Promise((r) => (found = r)) })
+    try {
+      const first = pool.convert(deck, { to: 'pdf' })
+      expect(await pool.convert(deck, { to: 'pdf' }).catch((e) => e)).toBeInstanceOf(BusyError)
+      await new Promise((r) => setTimeout(r, 0))
+      found(fonts)
+      expect((await first).ext).toBe('pdf')
+    } finally {
+      await pool.close()
+    }
+  })
+})

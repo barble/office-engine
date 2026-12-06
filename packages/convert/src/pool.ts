@@ -4,7 +4,7 @@
  */
 import { availableParallelism } from 'node:os'
 import { Worker } from 'node:worker_threads'
-import { convert, ConvertError, type ConvertOptions, type Converted } from './convert'
+import { convert, ConvertError, refusedBytes, type ConvertOptions, type Converted } from './convert'
 import { systemFonts, type FontFile } from './fonts'
 import type { FontsMessage, Job, JobResult } from './worker'
 
@@ -95,6 +95,8 @@ export class Converter {
     this.bytesMax = opts.bytes ?? 1024 * 1024 * 1024
     this.memory = opts.memory
     this.fontSpec = opts.fonts
+    // (a list given as a promise that fails is answered to the PDFs that wait for it, not left unhandled until one does)
+    if (opts.fonts instanceof Promise) opts.fonts.catch(() => {})
     // (a copy: the threads that have it and the ones sent it later have the same list)
     if (Array.isArray(opts.fonts)) this.catalog = [...opts.fonts]
   }
@@ -128,11 +130,19 @@ export class Converter {
     if (this.closed) return Promise.reject(new Error('The converter is closed'))
     if (opts.to === 'pdf' && !opts.fonts) {
       if (this.catalog) return this.convert(data, { ...opts, fonts: this.catalog })
-      // the font list is being looked for: the conversion waits for it as queued work does, its input counted
       if (opts.signal?.aborted) return Promise.reject(opts.signal.reason)
+      // what the bytes already refuse is not made to wait for the fonts (nor to fail with them)
+      const refused = refusedBytes(data, opts.name, opts.to)
+      if (refused) return Promise.reject(refused)
+      // the font list is being looked for: the conversion waits for it as queued work does, its input counted. The
+      // ones waiting take the threads that are free first (idle or not started yet), then places in the queue; on this
+      // thread (no workers) there is no queue
       const size = data.byteLength
-      const free = this.idle.length + (this.workers - this.busy.size) - this.fontWaits.size
-      if (free <= 0 && this.waiting.length + this.fontWaits.size >= this.queueMax) return Promise.reject(new BusyError())
+      if (this.workers) {
+        const free = this.workers - this.busy.size
+        const queued = this.waiting.length + Math.max(0, this.fontWaits.size - free)
+        if (this.fontWaits.size >= free && queued >= this.queueMax) return Promise.reject(new BusyError())
+      }
       if (this.tasks && this.bytes + size > this.bytesMax) return Promise.reject(new BusyError())
       this.bytes += size
       this.tasks++
@@ -142,6 +152,7 @@ export class Converter {
       return new Promise<Converted>((resolve, reject) => {
         const settle = () => {
           this.fontWaits.delete(fail)
+          clearTimeout(timer)
           signal?.removeEventListener('abort', onAbort)
           this.bytes -= size
           this.tasks--
@@ -154,6 +165,8 @@ export class Converter {
           reject(e)
         }
         const onAbort = () => fail(signal!.reason)
+        // (on threads, the wait for the fonts has the conversion's time too: a font list that never comes fails it)
+        const timer = this.workers && this.timeout ? setTimeout(() => this.fontWaits.has(fail) && fail(new TimeoutError(this.timeout)), this.timeout) : undefined
         this.fontWaits.add(fail)
         signal?.addEventListener('abort', onAbort, { once: true })
         this.fonts().then(

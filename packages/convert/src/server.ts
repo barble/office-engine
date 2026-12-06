@@ -14,7 +14,7 @@
  * names the result, `Gotenberg-Trace` is sent back (a new id when the request has none).
  */
 import { writeZip } from '../../../src/core/zipwrite'
-import { ConvertError, kindOfBytes, pageRanges, pdfLater, targetOf, type ConvertOptions, type Converted, type Target } from './convert'
+import { ConvertError, pageRanges, refusedBytes, targetOf, type ConvertOptions, type Converted, type Target } from './convert'
 import { BusyError, ThreadError, TimeoutError, type Converter } from './pool'
 
 export interface ServiceOptions {
@@ -73,27 +73,26 @@ export function createHandler(converter: Converter, opts: ServiceOptions = {}): 
       if (path !== '/convert' && !gotenberg) throw new HttpError(404, 'Not found')
       if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed: POST the files')
 
-      const { files, fields } = await readRequest(req, url, maxBytes, hold)
+      const { files, fields } = await readRequest(req, url, maxBytes, hold, gotenberg)
       if (!files.length) throw new HttpError(400, 'No file: POST the files as multipart/form-data, or one file as the body')
       if (files.length > maxFiles) throw new HttpError(400, `Too many files: at most ${maxFiles} in one request`)
       // Gotenberg's LibreOffice route writes PDF whatever else it is told; what it can be asked for and is not done here
       // is refused, not left out without a word (a file asked for with a password is not given without one)
       if (gotenberg) {
         if (flag(fields, 'merge') && files.length > 1) throw new HttpError(400, 'merge is not supported yet: convert the files one by one')
-        if (fields.get('pdfa')) throw new HttpError(400, 'pdfa is not supported yet')
-        if (flag(fields, 'pdfua')) throw new HttpError(400, 'pdfua is not supported yet')
-        for (const f of ['userPassword', 'ownerPassword', 'splitMode', 'password']) if (fields.get(f)) throw new HttpError(400, `${f} is not supported yet`)
+        for (const f of UNDONE_TEXT) if (fields.get(f)) throw new HttpError(400, `${f} is not supported yet`)
+        for (const f of UNDONE_FLAGS) if (flag(fields, f)) throw new HttpError(400, `${f} is not supported yet`)
+        for (const f of files) if (f.field !== undefined && UNDONE_FILES.includes(f.field)) throw new HttpError(400, `${f.field} is not supported yet`)
       }
       const field = gotenberg ? 'pdf' : fields.get('to')
       const to = field ? targetOf(field) : undefined
       if (to === null) throw new HttpError(400, `Unknown format “${field}”`)
-      // a file whose bytes say it is a document or a workbook, which have no PDF output yet, is answered so before the
-      // pool is asked (not 503 when it is busy); the engine decides for the others, whatever their names
-      if (to === 'pdf')
-        for (const f of files) {
-          const later = pdfLater(kindOfBytes(f.data))
-          if (later) throw later
-        }
+      // what a file's bytes already refuse (a PDF, a document or a workbook to PDF) is answered so before the pool is
+      // asked (not 503 when it is busy); the engine decides for the others, whatever their names
+      for (const f of files) {
+        const refused = refusedBytes(f.data, f.name, to ?? undefined)
+        if (refused) throw refused
+      }
       const rangeField = gotenberg ? 'nativePageRanges' : 'slides'
       const range = fields.get(rangeField)?.trim()
       const slides = range ? pageRanges(range) : undefined
@@ -134,10 +133,30 @@ export function createHandler(converter: Converter, opts: ServiceOptions = {}): 
 interface Upload {
   name: string
   data: Uint8Array
+  /** the form field it came in (none for a body sent as the file) */
+  field?: string
 }
 
-/** the files and fields of a request: multipart, or the body as one file (`name` from the query or Content-Disposition) */
-async function readRequest(req: Request, url: URL, maxBytes: number, hold: (n: number) => void): Promise<{ files: Upload[]; fields: Map<string, string> }> {
+/**
+ * Gotenberg's fields that change what the PDF shows or what it claims to be, done by LibreOffice or its PDF engines,
+ * not here: refused, so no one is handed a file without the watermark, the attachment or the conformance asked for.
+ * The others (image quality, bookmarks, viewer preferences, Writer's or Calc's own options) are hints, left as they are.
+ */
+const UNDONE_TEXT = [
+  'pdfa', 'userPassword', 'ownerPassword', 'password', 'splitMode', 'splitSpan', 'metadata',
+  'nativeWatermarkText', 'nativeTiledWatermarkText', 'watermarkSource', 'watermarkExpression',
+  'stampSource', 'stampExpression', 'rotateAngle', 'facturxConformanceLevel',
+]
+const UNDONE_FLAGS = ['pdfua', 'generateTaggedPdf', 'exportNotes', 'exportNotesPages', 'exportOnlyNotesPages', 'exportNotesInMargin', 'addOriginalDocumentAsStream']
+/** file fields that are not a file to convert */
+const UNDONE_FILES = ['embeds', 'watermark', 'stamp', 'facturxXml']
+
+/**
+ * the files and fields of a request: multipart, or the body as one file (`name` from the query or Content-Disposition).
+ * A field given twice: Gotenberg's route reads its first value, as Gotenberg does; /convert its last. The form's over
+ * the query's either way.
+ */
+async function readRequest(req: Request, url: URL, maxBytes: number, hold: (n: number) => void, first: boolean): Promise<{ files: Upload[]; fields: Map<string, string> }> {
   const length = Number(req.headers.get('content-length') ?? NaN)
   if (length > maxBytes) throw new HttpError(413, `The request is larger than ${maxBytes / MB} MB`)
   const body = await readBody(req, maxBytes, hold)
@@ -152,11 +171,10 @@ async function readRequest(req: Request, url: URL, maxBytes: number, hold: (n: n
       throw new HttpError(400, 'The multipart body cannot be read')
     }
     const files: Upload[] = []
-    // (a field given twice is read as Gotenberg reads it: its first value; the form's over the query's)
     const own = new Map<string, string>()
     for (const [k, v] of form) {
-      if (typeof v !== 'string') files.push({ name: v.name || 'document', data: new Uint8Array(await v.arrayBuffer()) })
-      else if (!own.has(k)) own.set(k, v)
+      if (typeof v !== 'string') files.push({ name: v.name || 'document', data: new Uint8Array(await v.arrayBuffer()), field: k })
+      else if (!first || !own.has(k)) own.set(k, v)
     }
     for (const [k, v] of own) fields.set(k, v)
     return { files, fields }

@@ -6,6 +6,7 @@ import type { Block } from '../../../src/core/docx/types'
 import type { SlideModel } from '../../../src/core/pptx/types'
 import type { SheetProgress } from '../../../src/core/xlsx/types'
 import { Engine } from '../../../src/core/worker/engine'
+import { isPdf, namedPdf } from '../../../src/core/filetype'
 import type { Events, OpenResult } from '../../../src/core/worker/protocol'
 import { docxToHtml, docxToMarkdown, docxToText, pictureData, slidesToText } from '../../../src/react/file/text'
 import { readFontFile, systemFonts, type FontFile } from './fonts'
@@ -111,10 +112,18 @@ export function targetOf(s: string | null | undefined): Target | null {
 export function kindOfBytes(b: Uint8Array): Kind | undefined {
   const MB = 1024 * 1024
   const latin1 = (x: Uint8Array) => new TextDecoder('latin1').decode(x)
+  const start = latin1(b.subarray(0, 8))
+  // only a container says what it holds: a ZIP, an old Office file, RTF. Text that names parts (a PDF titled
+  // word/document.xml, a page about Office files) says nothing; the engine decides those
+  if (start.startsWith('{\\rtf')) return 'docx'
+  const zip = start.startsWith('PK\x03\x04') || start.startsWith('PK\x05\x06')
+  if (!zip && !start.startsWith('\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1')) return undefined
   const ends = latin1(b.subarray(0, MB)) + latin1(b.subarray(Math.max(MB, b.length - MB)))
   const u16 = (s: string) => [...s].join('\0')
-  if (/ppt\/presentation\.xml|application\/vnd\.oasis\.opendocument\.presentation|visio\/document\.xml/.test(ends) || ends.includes(u16('PowerPoint Document'))) return 'pptx'
-  if (/word\/document\.xml|application\/vnd\.oasis\.opendocument\.text|^\{\\rtf/.test(ends) || ends.includes(u16('WordDocument'))) return 'docx'
+  // a presentation first, and on any of its parts, not only the main one (a deck whose main part was moved, a deck that
+  // carries a document): a wrong "presentation" only costs the early answer, the engine still refuses what it must
+  if (/ppt\/|visio\/|application\/vnd\.oasis\.opendocument\.presentation/.test(ends) || ends.includes(u16('PowerPoint Document'))) return 'pptx'
+  if (/word\/document\.xml|application\/vnd\.oasis\.opendocument\.text/.test(ends) || ends.includes(u16('WordDocument'))) return 'docx'
   if (/xl\/workbook\.xml|application\/vnd\.oasis\.opendocument\.spreadsheet/.test(ends) || ends.includes(u16('Workbook'))) return 'xlsx'
   return undefined
 }
@@ -123,6 +132,17 @@ export function kindOfBytes(b: Uint8Array): Kind | undefined {
 export function pdfLater(kind: Kind | undefined): ConvertError | undefined {
   const issue = kind && PDF_LATER[kind]
   return issue ? new ConvertError(`PDF output of a ${KIND_NAME[kind]} is not available yet: it comes with ${issue}`, 'not-implemented') : undefined
+}
+
+const pdfInput = () => new ConvertError('A PDF file cannot be converted: it is only shown, as it is, by the viewer', 'unsupported')
+
+/**
+ * What the input's own bytes already refuse, before a thread or the font list is waited for: a PDF file (nothing reads
+ * its pages here), and PDF output of a document or a workbook (none yet). Undefined when the engine has to decide.
+ */
+export function refusedBytes(data: Uint8Array, name: string | undefined, to: Target | undefined): ConvertError | undefined {
+  if (isPdf(data.subarray(0, 1024), namedPdf(name, undefined))) return pdfInput()
+  return to === 'pdf' ? pdfLater(kindOfBytes(data)) : undefined
 }
 
 /** pages a list may name, and the highest page number read: no presentation has more */
@@ -173,7 +193,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
     const info = await engine.open(input, { ...(name ? { name } : {}), ...(opts.encoding ? { encoding: opts.encoding } : {}), ...(opts.language ? { language: opts.language } : {}), maxUnpacked: opts.maxUnpacked ?? GB })
     aborted(opts.signal)
     // (the viewer shows a PDF as it is, through pdf.js: nothing here reads its pages)
-    if (info.kind === 'pdf') throw new ConvertError('A PDF file cannot be converted: it is only shown, as it is, by the viewer', 'unsupported')
+    if (info.kind === 'pdf') throw pdfInput()
     const to = opts.to ?? info.kind
     if (to === 'pdf' && PDF_LATER[info.kind]) throw pdfLater(info.kind)!
     if (!WRITES[info.kind].includes(to)) {
