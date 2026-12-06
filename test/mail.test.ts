@@ -329,5 +329,16 @@ describe('an engine opened again', () => {
     expect(await e.call('mail.attachment', [0])).toBeInstanceOf(Blob)
     expect((await e.open(new Blob([(await samplePdf()) as BlobPart]), { name: 'b.pdf' })).kind).toBe('pdf')
     expect(e.call('mail.attachment', [0])).rejects.toThrow('No such attachment')
+    // a message, then a workbook: nothing of the message's document is left to save or read
+    const xlsx = new Uint8Array(readFileSync(`${import.meta.dir}/../playground/public/samples/sample.xlsx`))
+    await e.open(new Blob([eml as BlobPart]), { name: 'c.eml' })
+    expect((await e.open(new Blob([xlsx as BlobPart]), { name: 'd.xlsx' })).kind).toBe('xlsx')
+    expect(e.call('docx.start', [])).rejects.toThrow()
+    // an open that fails leaves nothing of the file before
+    await e.open(new Blob([eml as BlobPart]), { name: 'e.eml' })
+    expect(e.open(new Blob([new TextEncoder().encode('PK\x03\x04 broken')]), { name: 'f.docx' })).rejects.toThrow()
+    await Bun.sleep(0)
+    expect(e.call('mail.attachment', [0])).rejects.toThrow()
+    expect(e.call('pdf.read', [0, 4])).rejects.toThrow()
   })
 })

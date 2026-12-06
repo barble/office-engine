@@ -73,5 +73,17 @@ describe('mail messages', () => {
     await doc.page.waitForTimeout(1500)
     expect(await doc.pagesText()).toContain('documentXY')
     expect(doc.errors).toEqual([])
+
+    // a change of language, then another file: it is opened once, in the new words
+    const next = await viewer({ src: 'samples/sample.docx' })
+    const fetched: string[] = []
+    // (an open asks for the file's first byte, then reads it: the first requests count the opens)
+    next.page.context().on('request', (r) => r.url().includes('sample.eml') && r.headers().range === 'bytes=0-0' && fetched.push(r.url()))
+    await next.page.evaluate(() => window.__setLanguage('de-DE'))
+    await next.page.evaluate(() => window.__setProps({ src: 'samples/sample.eml' }))
+    await next.page.waitForFunction(() => /\bVon\b/.test((document.querySelector('.de-page-inner') as HTMLElement | null)?.innerText ?? ''), null, { timeout: 20_000 })
+    await next.page.waitForTimeout(1000)
+    expect(fetched.length).toBe(1)
+    expect(next.errors).toEqual([])
   })
 })

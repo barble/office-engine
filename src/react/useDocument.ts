@@ -21,10 +21,12 @@ export function useDocument(src: DocSource | null | undefined, options: OpenOpti
   const headersKey = options.headers ? JSON.stringify(options.headers) : ''
   const mailKey = options.mail ? JSON.stringify(options.mail) : ''
   const shown = useRef<DocumentClient | null>(null)
-  // the mail texts and locale a document was opened with: a change opens a mail message again (in the new words; it
-  // holds no edits), never another document, whose edits would be lost
+  // the mail texts and locale: the latest are what a document is opened with; a change opens a mail message shown
+  // again (in the new words; it holds no edits), never another document, whose edits would be lost
+  const mailRef = useRef(mailKey)
+  mailRef.current = mailKey
   const openedMail = useRef(mailKey)
-  const mailDep = shown.current?.info?.mail ? mailKey : openedMail.current
+  const [mailReload, setMailReload] = useState(0)
   const keepRef = useRef(keep)
   keepRef.current = keep
   /** the client shown from now on; the one before it is closed */
@@ -40,7 +42,7 @@ export function useDocument(src: DocSource | null | undefined, options: OpenOpti
       return
     }
     let live = true
-    openedMail.current = mailKey
+    const mail = (openedMail.current = mailRef.current)
     if (keepRef.current && shown.current) setState((s) => ({ ...s, error: null, loading: true }))
     else {
       show(null)
@@ -54,7 +56,7 @@ export function useDocument(src: DocSource | null | undefined, options: OpenOpti
       credentials,
       language,
       headers: headersKey ? JSON.parse(headersKey) : undefined,
-      mail: mailKey ? JSON.parse(mailKey) : undefined,
+      mail: mail ? JSON.parse(mail) : undefined,
       onProgress: (p) => live && setState((s) => ({ ...s, progress: p })),
       signal: giveUp.signal,
     }).then(
@@ -74,7 +76,10 @@ export function useDocument(src: DocSource | null | undefined, options: OpenOpti
       live = false
       giveUp.abort()
     }
-    // (mailKey counts through mailDep: for a mail message only)
-  }, [src, name, worker, credentials, headersKey, language, mailDep]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [src, name, worker, credentials, headersKey, language, mailReload])
+  // a mail message shown, opened in other words than the viewer's now (changed since, or while it was loading)
+  useEffect(() => {
+    if (state.client?.info?.mail && state.client === shown.current && openedMail.current !== mailKey) setMailReload((n) => n + 1)
+  }, [mailKey, state.client])
   return state
 }
