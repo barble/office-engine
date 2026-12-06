@@ -98,8 +98,10 @@ export class Converter {
     // a list given as a promise (any thenable, of another realm too) is taken once, here: one that fails is answered to
     // the PDFs that wait for it, not left unhandled until one does
     const given = opts.fonts as { then?: unknown } | undefined
-    if (given && !Array.isArray(given) && typeof given.then === 'function') {
-      const p = Promise.resolve(given as PromiseLike<FontFile[]>)
+    const then = given && !Array.isArray(given) ? given.then : undefined
+    if (typeof then === 'function') {
+      // (its `then` read once: called as it was read)
+      const p = new Promise<FontFile[]>((ok, no) => then.call(given, ok, no))
       p.catch(() => {})
       this.fontSpec = p
     }
@@ -211,7 +213,14 @@ export class Converter {
       }
       const onAbort = () => fail(signal!.reason)
       // (admitted already: it takes the thread it held, or its place in the queue)
-      const wait = { ready: false, go: (fonts: FontFile[]) => void this.start(settle(), { ...opts, fonts }).then(resolve, reject) }
+      const wait = {
+        ready: false,
+        go: (fonts: FontFile[]) => {
+          // (the waiters hold the free threads in the order they came: this one a thread when it is among the first)
+          const held = [...this.fontWaits.keys()].indexOf(fail) < this.workers - this.busy.size
+          void this.start(settle(), { ...opts, fonts }, held).then(resolve, reject)
+        },
+      }
       this.fontWaits.set(fail, wait)
       signal?.addEventListener('abort', onAbort, { once: true })
       // on threads, the wait for the fonts has the conversion's time too: a font list that never comes fails it
@@ -229,7 +238,7 @@ export class Converter {
   }
 
   /** a conversion admitted: on a free thread, or in the queue */
-  private start(data: Uint8Array, opts: ConvertOptions): Promise<Converted> {
+  private start(data: Uint8Array, opts: ConvertOptions, held = false): Promise<Converted> {
     if (!this.workers) return convert(data, opts)
     const { signal, ...rest } = opts
     if (signal?.aborted) return Promise.reject(signal.reason)
@@ -250,11 +259,12 @@ export class Converter {
       }
       let thread: Thread | undefined
       try {
-        // (not a thread held for a conversion waiting for the fonts)
-        thread = this.unheld() > 0 ? (this.idle.pop() ?? this.spawn()) : undefined
+        // (a thread held for it, or one held for no conversion waiting for the fonts)
+        thread = (held ? this.busy.size < this.workers : this.unheld() > 0) ? (this.idle.pop() ?? this.spawn()) : undefined
       } catch (e) {
-        // (a thread that cannot start: the conversion fails, its bytes are given back)
-        return task.reject(e as Error)
+        // (a thread that cannot start: the conversion fails, its bytes are given back, the thread held for it goes to the queue)
+        task.reject(e as Error)
+        return this.pump()
       }
       if (thread) return this.run(thread, task)
       this.waiting.push(task)

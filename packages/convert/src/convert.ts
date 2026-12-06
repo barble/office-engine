@@ -131,7 +131,7 @@ export async function kindOfBytes(b: Uint8Array): Promise<Kind | undefined> {
     if (b[0] !== 0x50 || b[1] !== 0x4b || !(zipEntries(b) <= PEEK.entries)) return undefined
     const zip = await ZipArchive.open(new BlobSource(new Blob([b as BlobPart])))
     // (only small parts are read: the ones that say what the package is)
-    for (const part of ['mimetype', '_rels/.rels', '[Content_Types].xml']) if ((zip.get(part)?.size ?? 0) > PEEK.part) return undefined
+    for (const part of ['mimetype', 'META-INF/manifest.xml', '_rels/.rels', '[Content_Types].xml']) if ((zip.get(part)?.size ?? 0) > PEEK.part) return undefined
     const odf = await odfFormatOf(zip)
     if (odf) return LEGACY_KIND[odf]
     if (isVisioZip(zip)) return 'pptx'

@@ -51,7 +51,7 @@ The exit status is 1 when a file failed (the others are still written), 2 for a 
 
 \* once e-mail messages are in the engine ([#55](https://github.com/p10node/office-engine/pull/55)).
 
-PDF of a document or a workbook is refused with `not-implemented` until #48 and #47.
+PDF of a document or a workbook is refused with `not-implemented` until #48 and #47. The service tells this from the file's bytes before it waits for a thread or the font list, so a busy server still answers `501`. That early look runs on the server's own thread and is kept small: a ZIP of up to 4,096 entries whose parts naming the kind are up to 1 MB each, an old Office file up to 32 MB. A larger file waits its turn like any other, and the engine refuses it in a thread.
 
 The format is read from the file's bytes; the name only helps for text formats. An Office file keeps its variant (a `.docm` stays `.docm`). CSV output has the values as shown (formats applied), formulas computed when the file has no value for them, and a byte order mark so Excel reads it as UTF-8.
 

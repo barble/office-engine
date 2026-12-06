@@ -837,3 +837,84 @@ describe('PDF: re-check after main', () => {
     expect((await post(form(1, [['metadata', '   ']]))).status).toBe(400)
   })
 })
+
+describe('PDF: final check', () => {
+  const dir = mkdtempSync(`${tmpdir()}/office-convert-pdf6-`)
+  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(`${dir}/calibri.ttf`, testFont({ family: 'Calibri', advance: 500 }))
+  const fonts = [{ family: 'Calibri', src: `${dir}/calibri.ttf` }]
+  const deck = S('sample.pptx')
+  const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms))
+
+  test('PDFs waiting for the fonts keep their order: the first holds the thread, a later one queues behind what came before it', async () => {
+    let found!: (l: typeof fonts) => void
+    const pool = new Converter({ workers: 1, queue: 2, fonts: () => new Promise((r) => (found = r)) })
+    try {
+      const order: string[] = []
+      const a = pool.convert(deck, { to: 'pdf' }).then(() => order.push('A'))
+      const t = pool.convert(deck, { to: 'txt' }).then(() => order.push('txt'))
+      const b = pool.convert(deck, { to: 'pdf' }).then(() => order.push('B'))
+      await tick(30)
+      found(fonts)
+      await Promise.all([a, t, b])
+      expect(order).toEqual(['A', 'txt', 'B'])
+    } finally {
+      await pool.close()
+    }
+  })
+
+  test('a thread that cannot start hands the queue on', async () => {
+    let found!: (l: typeof fonts) => void
+    const pool = new Converter({ workers: 1, queue: 1, fonts: () => new Promise((r) => (found = r)) })
+    const p = pool as unknown as { spawn: () => unknown }
+    const spawn = p.spawn.bind(pool)
+    let broken = true
+    p.spawn = () => {
+      if (broken) {
+        broken = false
+        throw new Error('no thread')
+      }
+      return spawn()
+    }
+    try {
+      const pdf = pool.convert(deck, { to: 'pdf' }).catch((e) => e)
+      const txt = pool.convert(deck, { to: 'txt' })
+      await tick(30)
+      found(fonts)
+      expect((await pdf).message).toBe('no thread')
+      expect((await txt).ext).toBe('txt')
+    } finally {
+      await pool.close()
+    }
+  })
+
+  test("an OpenDocument manifest past the early check's limit is left to the engine", async () => {
+    const { kindOfBytes } = await import('../packages/convert/src/convert')
+    const { writeZip } = await import('../src/core/zipwrite')
+    const zip = await ZipArchive.open(new BlobSource(new Blob([S('sample.odt') as BlobPart])))
+    const parts = new Map<string, Uint8Array>()
+    for (const e of zip.list()) if (!e.name.endsWith('/') && e.name !== 'mimetype') parts.set(e.name, await zip.bytes(e.name))
+    const manifest = new TextDecoder().decode(parts.get('META-INF/manifest.xml')!)
+    const small = new Uint8Array(await (await writeZip(parts)).arrayBuffer())
+    expect(await kindOfBytes(small)).toBe('docx')
+    parts.set('META-INF/manifest.xml', new TextEncoder().encode(manifest.replace('?>', '?>' + ' '.repeat(2 * 1024 * 1024))))
+    expect(await kindOfBytes(new Uint8Array(await (await writeZip(parts)).arrayBuffer()))).toBeUndefined()
+  })
+
+  test("a thenable's then is read once", async () => {
+    let reads = 0
+    const list = {
+      get then() {
+        if (reads++) throw new Error('read twice')
+        return (ok: (l: typeof fonts) => void) => ok(fonts)
+      },
+    }
+    const pool = new Converter({ workers: 1, timeout: 5000, fonts: list as unknown as Promise<typeof fonts> })
+    try {
+      expect((await pool.convert(deck, { to: 'pdf' })).ext).toBe('pdf')
+      expect(reads).toBe(1)
+    } finally {
+      await pool.close()
+    }
+  })
+})
