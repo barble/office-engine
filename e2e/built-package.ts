@@ -15,7 +15,7 @@ function newestSource(path: string): number {
 /** An external package without sources is checked for completeness only. */
 export function useBuiltPackage() {
   beforeAll(() => {
-    const outputs = ['index.js', 'locales/de.js', 'office-engine.worker.js', 'office-engine.embed.js', 'styles.css']
+    const outputs = ['index.js', 'locales/de.js', 'locales/zh-cn.js', 'office-engine.worker.js', 'office-engine.embed.js', 'styles.css']
     for (const file of outputs) {
       if (!existsSync(`${packageRoot}/dist/${file}`)) throw new Error(`Missing dist/${file} in ${packageRoot}; run bun run build before browser tests`)
     }
