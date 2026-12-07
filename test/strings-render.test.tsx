@@ -5,6 +5,7 @@ import { PromptDialog } from '../src/react/common/Dialog'
 import { FindBar } from '../src/react/docx/FindBar'
 import { resolveStrings, StringsProvider, useStrings } from '../src/react/strings'
 import { de } from '../src/locales/de'
+import { zhCn } from '../src/locales/zh-cn'
 import { drawingEl } from '../src/react/xlsx/drawings'
 import type { ChartModel } from '../src/core/xlsx/chart'
 
@@ -26,6 +27,24 @@ describe('rendered UI strings', () => {
     expect(html).toContain('>Ersetzen</button>')
     expect(html).toContain('>Alle Treffer ersetzen</button>')
     expect(html).toContain('>Abbrechen</button>')
+    expect(html).not.toContain('Find in document')
+    expect(html).not.toContain('>Cancel</button>')
+  })
+
+  test('Chinese find/replace labels and dialog buttons reach the rendered controls', () => {
+    const html = renderToStaticMarkup(
+      <StringsProvider strings={zhCn}>
+        {find}
+        <PromptDialog spec={{ title: 'Test', onOk: noop }} onClose={noop} />
+      </StringsProvider>,
+    )
+    expect(html).toContain('placeholder="在文档中查找"')
+    expect(html).toContain('aria-label="查找"')
+    expect(html).toContain('aria-label="上一个（Shift+Enter）"')
+    expect(html).toContain('aria-label="替换为"')
+    expect(html).toContain('>替换</button>')
+    expect(html).toContain('>全部</button>')
+    expect(html).toContain('>取消</button>')
     expect(html).not.toContain('Find in document')
     expect(html).not.toContain('>Cancel</button>')
   })
@@ -95,4 +114,11 @@ test('DocViewer inherits an enclosing German provider and applies partial overri
   expect(html).toContain('Datei wählen')
   expect(html).toContain('Datei')
   expect(html).not.toContain('Open a file')
+})
+
+test('DocViewer renders the Chinese bar from an enclosing provider', () => {
+  const html = renderToStaticMarkup(<StringsProvider strings={zhCn}><DocViewer src={null} /></StringsProvider>)
+  expect(html).toContain('无文档')
+  expect(html).toContain('文件')
+  expect(html).not.toContain('No document')
 })

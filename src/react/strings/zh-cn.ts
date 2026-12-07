@@ -1,6 +1,6 @@
 import type { Strings } from './en'
 
-/** 简体中文（中国）界面文本；措辞参照 Word / Excel / PowerPoint 中文版。 */
+/** Simplified Chinese (China) UI texts; terms as in the Chinese Word / Excel / PowerPoint. */
 export const zhCn: Strings = {
   locale: 'zh-CN',
 
@@ -50,9 +50,9 @@ export const zhCn: Strings = {
     renameOk: '重命名',
   },
 
-  /** 新建文档的文件名（扩展名会自动追加） */
+  /** file names of new documents (the extension is added) */
   untitled: { docx: '未命名文档', xlsx: '未命名电子表格', pptx: '未命名演示文稿' },
-  /** “文件 → 新建”所创建的内容，作为 bar.replaceNew 的宾语 */
+  /** what File → New makes: the subject of `bar.replaceNew` */
   newWhat: { docx: '文档', xlsx: '电子表格', pptx: '演示文稿' },
 
   kind: { docx: 'Word 文档', xlsx: 'Excel 工作簿', pptx: 'PowerPoint 演示文稿', pdf: 'PDF 文档' },
@@ -123,7 +123,7 @@ export const zhCn: Strings = {
     close: '关闭',
     preparingPdf: '正在生成 PDF…请在打印对话框中选择“另存为 PDF”',
     preparing: '正在准备…',
-    /** `what`：由文件头字节判断出的实际类型（如 ZIP 压缩包、可执行文件） */
+    /** `what`: what the file is instead, where its first bytes tell (a ZIP archive, an executable, ...) */
     unsupported: (name: string, what?: string) =>
       `无法打开“${name}”${what ? `（它是${what}）` : ''}：支持的文件格式包括 Word、Excel、PowerPoint（含 97-2003）、OpenDocument、RTF、Pages、Keynote、Numbers、Visio、CSV、文本、Markdown、HTML、SVG、Mermaid、PlantUML、Graphviz 以及源代码（也支持 gzip 压缩：.svgz、.csv.gz）`,
   },
@@ -148,7 +148,7 @@ export const zhCn: Strings = {
     tableSize: '表格大小',
   },
 
-  /** 文档、单元格和幻灯片编辑器共用的文本编辑文案 */
+  /** text editing shared by the document, cell and slide editors */
   edit: {
     undo: '撤销',
     redo: '重做',
@@ -192,13 +192,13 @@ export const zhCn: Strings = {
     selectAll: '全选',
     clipboardBlocked: (keys: string) => `浏览器阻止了剪贴板访问——请使用 ${keys} 粘贴`,
     useKeys: (keys: string) => `使用 ${keys}`,
-    /** 用于新建批注的右键菜单项 */
+    /** context menu entry that starts a comment */
     comment: '添加批注',
     showComment: '显示批注',
-    /** Delete 键，作为菜单提示 */
+    /** the Delete key, as a menu hint */
     delKey: 'Delete',
     findReplace: '查找和替换',
-    /** 带快捷键的菜单项或按钮 */
+    /** a menu entry or button with its shortcut */
     keyed: (label: string, keys: string) => `${label}（${keys}）`,
   },
 
@@ -332,7 +332,7 @@ export const zhCn: Strings = {
     bottomCenter: '底部居中：1',
     bottomRight: '右下角：1',
     bottomPageOf: '底部居中：第 1 页，共 5 页',
-    /** 上方预设的页脚文本（{PAGE} 和 {NUMPAGES} 是域代码） */
+    /** the footer text of the preset above ({PAGE} and {NUMPAGES} are the fields) */
     pageOfText: '第 {PAGE} 页，共 {NUMPAGES} 页',
     bottomVietnamese: '底部居中：Trang 1/5（越南语）',
     topRight: '右上角：1',
@@ -359,9 +359,9 @@ export const zhCn: Strings = {
     pasteLimit: (max: number, total: number, locale: string | undefined = undefined) => `仅粘贴了前 ${max.toLocaleString(locale)} 个单元格，共 ${total.toLocaleString(locale)} 个`,
     fillLimit: (max: number, locale: string | undefined = undefined) => `所选区域超过 ${max.toLocaleString(locale)} 个单元格：请减少选择范围后再填充`,
     mergedPaste: '此处无法粘贴：粘贴内容会落入合并单元格。请先取消合并，或粘贴到单个单元格。',
-    /** 合并后丢弃了 n 个值；undo 是撤销快捷键 */
+    /** after a merge that dropped `n` values; `undo` is the Undo shortcut */
     mergeDropped: (n: number, undo: string) => `合并只保留每个合并区域左上角的值：已删除另外 ${n} 个值。按 ${undo} 撤销即可恢复。`,
-    /** 单元格的输入框 */
+    /** the cell's input field */
     cell: '单元格',
     status: (rows: number, cols: number, locale: string | undefined = undefined) => `${rows.toLocaleString(locale)} 行 × ${cols.toLocaleString(locale)} 列`,
     statusLoading: ' · 正在加载…',
@@ -383,7 +383,7 @@ export const zhCn: Strings = {
     moveLeft: '向左移动',
     moveRight: '向右移动',
     deleteSheet: '删除工作表',
-    /** 删除工作表前的确认问题、说明和确认按钮 */
+    /** the question before a sheet is deleted (there is no undo of it), its note and its confirming button */
     deleteSheetTitle: (name: string) => `删除“${name}”？`,
     deleteSheetNote: '该工作表及其全部内容都将被删除。此操作无法撤销。',
     deleteSheetOk: '删除',
@@ -391,7 +391,7 @@ export const zhCn: Strings = {
     rowsBelow: (n: number) => `在下方插入 ${n} 行`,
     colsLeft: (n: number) => `在左侧插入 ${n} 列`,
     colsRight: (n: number) => `在右侧插入 ${n} 列`,
-    /** “第 3 行”/“第 3–5 行”、“B 列”/“B–D 列”，用于“删除…”和“隐藏…” */
+    /** "row 3" / "rows 3–5", "column B" / "columns B–D": used in Delete … and Hide … */
     row: (n: string) => `第 ${n} 行`,
     rows: (a: string, b: string) => `第 ${a}–${b} 行`,
     col: (c: string) => `${c} 列`,
@@ -493,7 +493,7 @@ export const zhCn: Strings = {
     },
   },
 
-  /** 文档、工作表和幻灯片工具栏共用的单元格与形状格式文案 */
+  /** cell and shape formatting shared by the document, sheet and slide toolbars */
   format: {
     noFill: '无填充',
     borderColor: '边框颜色',
@@ -535,7 +535,7 @@ export const zhCn: Strings = {
 
   pdf: {
     status: (page: number, count: number, locale: string | undefined = undefined) => `第 ${locale ? page.toLocaleString(locale) : page} 页，共 ${locale ? count.toLocaleString(locale) : count} 页`,
-    /** 查看器未传入 pdf.js（`pdfjs`） */
+    /** the viewer was given no pdf.js (`pdfjs`) */
     noReader: '此查看器无法显示 PDF 文件：未提供 pdf.js。请下载文件后打开。',
     notShown: 'PDF 未显示。',
     password: '此 PDF 受密码保护。',
@@ -543,7 +543,7 @@ export const zhCn: Strings = {
     passwordLabel: '密码',
     unlock: '打开',
     damaged: '文件已损坏，或不是 PDF 文件。',
-    /** 供屏幕阅读器使用的页面标签 */
+    /** a page's label, for screen readers */
     page: (n: number, locale: string | undefined = undefined) => `第 ${locale ? n.toLocaleString(locale) : n} 页`,
     pages: '页面',
     pageSize: '页面大小',
@@ -556,7 +556,7 @@ export const zhCn: Strings = {
     status: (slide: number, count: number, locale: string | undefined = undefined) => `第 ${locale ? slide.toLocaleString(locale) : slide} 张，共 ${locale ? count.toLocaleString(locale) : count} 张`,
     slides: '幻灯片',
     slideSize: '幻灯片大小',
-    /** 编辑时显示在空文本框中 */
+    /** shown in an empty text box while editing */
     placeholder: '单击此处添加文本',
     imageOf: (ext: string) => `${ext} 图片`,
     media: '媒体',

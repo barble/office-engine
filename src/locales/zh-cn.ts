@@ -1,2 +1,2 @@
-/** 可选的简体中文（中国）界面文本。导入后作为 `strings` 传入即可启用。 */
+/** Optional Simplified Chinese (China) UI texts. Import and pass as `strings` to opt in. */
 export { zhCn } from '../react/strings/zh-cn'
