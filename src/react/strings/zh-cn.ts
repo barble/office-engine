@@ -55,7 +55,7 @@ export const zhCn: Strings = {
   /** “文件 → 新建”所创建的内容，作为 bar.replaceNew 的宾语 */
   newWhat: { docx: '文档', xlsx: '电子表格', pptx: '演示文稿' },
 
-  kind: { docx: 'Word 文档', xlsx: 'Excel 工作簿', pptx: 'PowerPoint 演示文稿' },
+  kind: { docx: 'Word 文档', xlsx: 'Excel 工作簿', pptx: 'PowerPoint 演示文稿', pdf: 'PDF 文档' },
   from: { pages: 'Apple Pages 文档', keynote: 'Apple Keynote 演示文稿', numbers: 'Apple Numbers 电子表格', visio: 'Microsoft Visio 绘图' },
   converted: {
     doc: 'Word 97-2003 文档',
@@ -531,6 +531,25 @@ export const zhCn: Strings = {
     notShown: '图片未显示',
     size: '图片大小',
     notDrawn: 'SVG 图片未绘制。',
+  },
+
+  pdf: {
+    status: (page: number, count: number, locale: string | undefined = undefined) => `第 ${locale ? page.toLocaleString(locale) : page} 页，共 ${locale ? count.toLocaleString(locale) : count} 页`,
+    /** 查看器未传入 pdf.js（`pdfjs`） */
+    noReader: '此查看器无法显示 PDF 文件：未提供 pdf.js。请下载文件后打开。',
+    notShown: 'PDF 未显示。',
+    password: '此 PDF 受密码保护。',
+    wrongPassword: '密码与此 PDF 不符，请重试。',
+    passwordLabel: '密码',
+    unlock: '打开',
+    damaged: '文件已损坏，或不是 PDF 文件。',
+    /** 供屏幕阅读器使用的页面标签 */
+    page: (n: number, locale: string | undefined = undefined) => `第 ${locale ? n.toLocaleString(locale) : n} 页`,
+    pages: '页面',
+    pageSize: '页面大小',
+    version: 'PDF 版本',
+    producer: 'PDF 生成器',
+    application: '应用程序',
   },
 
   pptx: {
