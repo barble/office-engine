@@ -77,6 +77,10 @@ describe('xlsx: data validation', () => {
     await select(v, 'B3')
     await v.page.keyboard.press('Alt+ArrowDown')
     await card(v).locator('.de-listcard-item').first().waitFor()
+    // a modifier pressed alone (the start of Shift+… or Alt+…) leaves the list open
+    await v.page.keyboard.press('Shift')
+    await v.page.keyboard.press('Alt')
+    expect(await card(v).count()).toBe(1)
     await v.page.keyboard.press('ArrowDown')
     await v.page.keyboard.press('ArrowDown')
     expect(await card(v).locator('.de-listcard-item.on').innerText()).toBe('Green')
