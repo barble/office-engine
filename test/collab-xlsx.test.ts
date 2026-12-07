@@ -6,6 +6,7 @@ import { startCollab, type Collab } from '../src/collab'
 import { MemoryTransport } from '../src/collab/transport'
 import { ZipArchive } from '../src/core/zip'
 import { openSource } from '../src/core/source'
+import { book, rows, type CellSpec } from './xlsx-builder'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
 const file = (n: string) => Bun.file(S(n)) as unknown as Blob
@@ -463,4 +464,101 @@ describe('collab xlsx', () => {
     for (const x of [a, b]) x.collab.close()
     for (const x of [a, b]) x.client.destroy()
   })
+
+  /**
+   * Two collaborators on a sheet whose "kind" reads a cell of another sheet in its first row; 40,002 rows under the
+   * header, "a" and "b" in turn: the 20,001 runs of "b" rows are more than a filter operation says, the rows more
+   * than a sort says the order of.
+   */
+  const MANY = 40_002
+  const many = async (room: string) => {
+    const grid: (CellSpec | null)[][] = [['kind', 'n'], [{ f: 'Lists!A1', v: 'a' }, 0]]
+    for (let i = 1; i < MANY; i++) grid.push([i % 2 ? 'b' : 'a', i])
+    const blob = await book({ sheets: [{ name: 'Data', rows: rows(grid) }, { name: 'Lists', rows: rows([['a']]) }] })
+    const hub = new CollabHub()
+    const mk = async (name: string) => {
+      const client = await DocumentClient.open(blob, { worker: false })
+      await client.call('xlsx.load', 0)
+      await client.call('xlsx.load', 1)
+      await sleep(50)
+      const transport = new MemoryTransport(hub, () => 0)
+      return { client, transport, collab: startCollab(client, { transport, room, user: { name } }) }
+    }
+    const a = await mk('Ann')
+    const b = await mk('Bob')
+    await settle([a.collab, b.collab])
+    /** the rows of the file (1-based) that are hidden: how many, the first ones; what the first rows show */
+    const state = async (x: typeof a) => {
+      const zip = await ZipArchive.open(await openSource(await x.client.call('save')))
+      const xml = new TextDecoder().decode(await zip.bytes(x.client.info.xlsx!.sheets[0].path))
+      const hidden = [...xml.matchAll(/<row r="(\d+)"[^>]*hidden="1"/g)].map((m) => Number(m[1]))
+      const top = (await x.client.call('xlsx.block', 0, 1, 6)).rows.map((r) => r.cells.map((c) => c[1]).join(' '))
+      return { hidden: hidden.length, first: hidden.slice(0, 3), top }
+    }
+    const close = () => {
+      for (const x of [a, b]) x.collab.close()
+      for (const x of [a, b]) x.client.destroy()
+    }
+    return { a, b, state, close }
+  }
+
+  test('a filter that hides more runs of rows than it says hides the same rows for all, also with a cell typed at the same moment, on its sheet or another', async () => {
+    const { a, b, state, close } = await many('filter-many')
+    const filter = async () => {
+      await a.client.call('xlsx.sheetOp', 0, { op: 'filter', range: { r0: 0, c0: 0, r1: MANY, c1: 1 } })
+      const res = await a.client.call('xlsx.sheetOp', 0, { op: 'filterBy', col: 0, shown: ['a'] })
+      // (the rows are not said: every replica works them out)
+      expect(res.filtered).toBeUndefined()
+    }
+    // Bob, offline, makes the cell "kind" reads on the other sheet a "b"; Ann's filter, sequenced first, is of the rows as they were
+    b.transport.drop()
+    await b.client.call('xlsx.set', 1, [{ r: 0, c: 0, input: 'b' }])
+    await filter()
+    await settle([a.collab])
+    b.transport.connect()
+    await settle([a.collab, b.collab])
+    const first = await state(a)
+    expect(first.hidden).toBe(MANY / 2)
+    expect(first.first).toEqual([3, 5, 7])
+    expect(await state(b)).toEqual(first)
+    // the other order: Bob's cell (an "a" again) is sequenced first, Ann's filter was made without it
+    await a.client.call('xlsx.sheetOp', 0, { op: 'filter', range: null })
+    await settle([a.collab, b.collab])
+    a.transport.drop()
+    await filter()
+    await b.client.call('xlsx.set', 1, [{ r: 0, c: 0, input: 'a' }])
+    await settle([b.collab])
+    a.transport.connect()
+    await settle([a.collab, b.collab])
+    expect((await state(a)).first).toEqual([3, 5, 7])
+    expect(await state(b)).toEqual(await state(a))
+    // a cell of the filtered column itself, typed offline while the filter is made
+    await a.client.call('xlsx.sheetOp', 0, { op: 'filter', range: null })
+    await settle([a.collab, b.collab])
+    b.transport.drop()
+    await b.client.call('xlsx.set', 0, [{ r: 3, c: 0, input: 'a' }])
+    await filter()
+    await settle([a.collab])
+    b.transport.connect()
+    await settle([a.collab, b.collab])
+    expect((await state(a)).first).toEqual([3, 5, 7])
+    expect(await state(b)).toEqual(await state(a))
+    close()
+  }, 120_000)
+
+  test('a sort of more rows than it says the order of gives the same rows for all, also with a cell of another sheet typed at the same moment', async () => {
+    const { a, b, state, close } = await many('sort-many')
+    // Bob, offline, makes the cell "kind" reads a "b"; Ann sorts by "kind", A → Z: her first row stays first
+    b.transport.drop()
+    await b.client.call('xlsx.set', 1, [{ r: 0, c: 0, input: 'b' }])
+    const res = await a.client.call('xlsx.sheetOp', 0, { op: 'sort', range: { r0: 1, c0: 0, r1: MANY, c1: 1 }, col: 0 })
+    expect(res.sorted).toBeUndefined()
+    await settle([a.collab])
+    b.transport.connect()
+    await settle([a.collab, b.collab])
+    const top = (await state(a)).top
+    expect(top.map((t) => t.split(' ')[1])).toEqual(['0', '2', '4', '6', '8'])
+    expect((await state(b)).top).toEqual(top)
+    close()
+  }, 120_000)
 })
