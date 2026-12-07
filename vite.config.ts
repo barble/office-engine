@@ -11,7 +11,7 @@ export default defineConfig({
     sourcemap: true,
     target: 'es2022',
     lib: {
-      entry: { index: 'src/index.ts', core: 'src/core/index.ts', embed: 'src/embed.ts', collab: 'src/collab/index.ts', 'locales/de': 'src/locales/de.ts' },
+      entry: { index: 'src/index.ts', core: 'src/core/index.ts', embed: 'src/embed.ts', collab: 'src/collab/index.ts', 'locales/de': 'src/locales/de.ts', 'locales/zh-cn': 'src/locales/zh-cn.ts' },
       formats: ['es'],
     },
     rollupOptions: {

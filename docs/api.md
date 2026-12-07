@@ -41,6 +41,7 @@ New / Open replace the shown document until the host passes another `src` (unsav
 Rename changes the shown name and the name used by Save / Download (`onRename` receives it); it does not reload the document.
 Document details also lists the file's core properties (title, author, created, modified…).
 PDF goes through the browser print dialog ("Save as PDF"), so text stays selectable. `allowDownload={false}` also hides Download as / Print and blocks `Ctrl+P`.
+A PDF file has a shorter menu: Download as gives the file itself and its plain text, Document details its title, author, pages, page size and producer, and Print prints the file (see [PDF files](#pdf-files)).
 
 ```tsx
 <DocViewer
@@ -55,12 +56,12 @@ CSS is auto-injected, no import needed (or import `@p10node/office-engine/styles
 
 | Prop               | Type                                                         | Default   | Notes                                                                                                                                                        |
 |--------------------|--------------------------------------------------------------|-----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `src`              | `File \| Blob \| ArrayBuffer \| Uint8Array \| string \| URL` | –         | Office (also 97-2003); OpenDocument; RTF; Pages/Keynote/Numbers; Visio; CSV/TSV, text, code, Markdown, HTML, diagrams                                        |
+| `src`              | `File \| Blob \| ArrayBuffer \| Uint8Array \| string \| URL` | –         | Office (also 97-2003); OpenDocument; RTF; Pages/Keynote/Numbers; Visio; CSV/TSV, text, code, Markdown, HTML, diagrams; PDF (with `pdfjs`)                    |
 | `name`             | `string`                                                     | auto      | Display name; its extension also tells the format of a `Blob` / `ArrayBuffer`                                                                                |
 | `language`         | `string`                                                     | –         | Source code in this language (`'typescript'`, `'ts'`, `'python'`, `'c++'`…): the code view, whatever the name says                                           |
 | `toolbar`          | `boolean`                                                    | `true`    | Top bar (name, status, progress)                                                                                                                             |
 | `toolbarExtra`     | `ReactNode`                                                  | –         | Extra buttons on the right of the toolbar                                                                                                                    |
-| `zoom`             | `number \| 'fit'`                                            | `'fit'`   | Initial zoom (docx/pptx)                                                                                                                                     |
+| `zoom`             | `number \| 'fit'`                                            | `'fit'`   | Initial zoom (docx/pptx/pdf)                                                                                                                                 |
 | `thumbnails`       | `boolean`                                                    | `true`    | Thumbnail column for pptx                                                                                                                                    |
 | `headers`          | `Record<string,string>`                                      | –         | Headers for URL requests                                                                                                                                     |
 | `credentials`      | `RequestCredentials`                                         | –         | Cross-origin cookies                                                                                                                                         |
@@ -81,6 +82,7 @@ CSS is auto-injected, no import needed (or import `@p10node/office-engine/styles
 | `icons`            | `Icons`                                                      | built-in  | Your own icons: a map by `IconName` or a resolver `(name, { size }) => node`; see [Icons](#icons)                                                            |
 | `components`       | `Partial<UIComponents>`                                      | built-in  | Replacements for toolbar and dialog controls. See [Theming](theming.md#your-own-components).                                                                 |
 | `fonts`            | `FontSource[]`                                               | –         | Font files for the documents' text (the library ships none), loaded when a document uses them; see [Fonts](#fonts)                                           |
+| `pdfjs`            | `PdfJsSource`                                                | –         | pdf.js, to show PDF files: a module URL, an `import()` function or the module; loaded when a PDF opens. See [PDF files](#pdf-files)                          |
 | `onRename`         | `(name) => void`                                             | –         | File → Rename result (extension included)                                                                                                                    |
 | `onClose`          | `() => void`                                                 | –         | Adds File → Close                                                                                                                                            |
 | `onSave`           | `(blob, name) => void`                                       | download  | Receives saved file (downloads by default): the Office file, or a Markdown / HTML / SVG / source file as itself                                              |
@@ -127,14 +129,14 @@ function Viewer({ file }: { file: File }) {
 | `ViewerState`        | Meaning                                                                                                                                                                                                           |
 |----------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `rev`                | counts the changes (the state object is replaced on each)                                                                                                                                                         |
-| `kind`               | `'docx'`, `'xlsx'`, `'pptx'`, or `null` before a document is open                                                                                                                                                 |
+| `kind`               | `'docx'`, `'xlsx'`, `'pptx'`, `'pdf'`, or `null` before a document is open                                                                                                                                        |
 | `loading`            | loading or downloading                                                                                                                                                                                            |
 | `editing`, `canEdit` | in edit mode; whether editing is possible (allowed, not view only)                                                                                                                                                |
 | `dirty`, `saving`    | unsaved changes; a save running                                                                                                                                                                                   |
 | `canUndo`, `canRedo` | whether undo / redo can run (spreadsheets and presentations count the edits made here; in a text of a slide both are offered while it is edited)                                                                  |
 | `zoom`               | `{ value: 'fit' \| number, effective }`, `null` for spreadsheets                                                                                                                                                  |
 | `page`               | `{ current, count }` from 1: the page (documents; `count` 0 while laid out) or slide in view; `null` for spreadsheets                                                                                             |
-| `outline`            | `{ kind, items: [{ id, title, level, current }] }`: a document's headings, a workbook's visible sheets, a presentation's slides (titled by their title placeholder, else "Slide n")                               |
+| `outline`            | `{ kind, items: [{ id, title, level, current }] }`: a document's headings, a workbook's visible sheets, a presentation's slides (titled by their title placeholder, else "Slide n"), a PDF file's bookmarks       |
 | `status`             | the status line ("Page 2 of 7 · 1,204 words", "Slide 3 of 12", "200 rows × 8 cols")                                                                                                                               |
 | `format`             | while editing, the formatting at the selection (`TextFormat`, below), retained while using focused host controls; `null` without a valid target, while viewing, and in a presentation unless text is being edited |
 
@@ -351,13 +353,15 @@ import { IconsProvider, XlsxView } from '@p10node/office-engine'
 
 ### UI texts
 
-Viewer UI texts (titles, labels, menu entries, placeholders, dialogs, toasts, status lines such as "Page 1 of 5") come from one typed table, `Strings`, with the exceptions listed below. Only English UI texts with US spelling are included in the default viewer and standalone embed bundle. German is a separate optional import with standard German spelling and `de-DE` number/date formatting (for example `1.234.567,89`):
+Viewer UI texts (titles, labels, menu entries, placeholders, dialogs, toasts, status lines such as "Page 1 of 5") come from one typed table, `Strings`, with the exceptions listed below. Only English UI texts with US spelling are included in the default viewer and standalone embed bundle. German and Simplified Chinese are separate optional imports: German uses standard German spelling with `de-DE` number/date formatting (for example `1.234.567,89`):
 
 ```tsx
 import { DocViewer } from '@p10node/office-engine'
 import { de } from '@p10node/office-engine/locales/de'
+import { zhCn } from '@p10node/office-engine/locales/zh-cn'
 
-<DocViewer src={file} strings={de} />
+<DocViewer src={file} strings={de} />     // German
+<DocViewer src={file} strings={zhCn} />   // Simplified Chinese
 ```
 
 The locale module is included only when your app imports it. The German table uses standard German spelling and `de-DE` formatting and numeric input. `locale="de-DE"` alone changes number/date formatting and numeric input while keeping English UI texts; it does not load German. With no table or formatting override, dates and grouped counts retain the browser's locale. Page/slide numbers, measurements, file sizes and zoom labels retain ASCII digits and a decimal point, as before. An explicit formatting tag applies to all of these displays. The English labels now use singular forms for counts of one. Sheet counts and paste limits use the active formatting locale or the browser default. Zoom percentages use Intl rounding, which can differ at exact halves.
@@ -412,7 +416,7 @@ const britishOverrides: StringsOverride = {
 
 The same overrides work with `StringsProvider`, `mount()` and the web component's `strings` property. The example changes only those two labels; other text keeps the US English defaults. Override any other regional differences you need.
 
-For a complete language of your own, pass a `Strings` table as `strings`. Starting from `en` (or `de`) keeps untranslated entries as fallbacks; the following example only translates Cancel. Replace the remaining entries to complete the translation:
+For a complete language of your own, pass a `Strings` table as `strings`. Starting from `en` (or `de` / `zhCn`) keeps untranslated entries as fallbacks; the following example only translates Cancel. Replace the remaining entries to complete the translation:
 
 ```ts
 import { en, type Strings } from '@p10node/office-engine'
@@ -421,7 +425,7 @@ export const fr: Strings = { ...en, locale: 'fr-FR', common: { ...en.common, can
 // <DocViewer src={file} strings={fr} />
 ```
 
-A host can keep its own language tables in its app and pass them through `strings`; no engine registration is needed. A new optional package locale follows the German entry: add its typed table, a `src/locales/<code>.ts` entry and the corresponding build/package export. Locale parity tests check complete keys and nonempty texts.
+A host can keep its own language tables in its app and pass them through `strings`; no engine registration is needed. A new optional package locale follows the German and Chinese entries: add its typed table, a `src/locales/<code>.ts` entry and the corresponding build/package export. Locale parity tests check complete keys and nonempty texts.
 
 For vanilla embeds, pass the same optional table to `mount(el, { src, strings: de })` or assign it to the web component:
 
@@ -498,6 +502,44 @@ const fonts: FontSource[] = [
 - **Layout**: a document is measured and paginated once the fonts it uses are loaded. A file that fails to load is reported to `onError` and in the console, and the text is shown in the next font of its list; one that takes more than 3 s is not waited for any longer: the document is laid out without it, and again when it arrives (the page in view and the caret stay where they are). A font the page provides itself (an `@font-face` of the host page) that arrives late also has the document laid out again. Spreadsheets fit numbers to their columns again; slides are laid out by the browser and follow by themselves. Printing and *Download as PDF* use the same files.
 - **Only from the host**: fonts are taken from this list only. A document's font names pick among them, and fonts embedded in a document (`word/fontTable.xml`) are not read.
 
+### PDF files
+
+A PDF file is shown as it is, view only: its pages are drawn by [pdf.js](https://mozilla.github.io/pdf.js/), which the
+host gives the viewer in `pdfjs`. The library does not bundle it: `pdfjs-dist` (4 or later) is an optional peer
+dependency, loaded when a PDF file is opened, never before. Without `pdfjs` a PDF file says it cannot be shown and
+offers its download.
+
+```tsx
+import { DocViewer } from '@p10node/office-engine'
+import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url' // Vite; another bundler: its own way to a file's URL
+
+// imported by your bundler, in a chunk of its own, the first time a PDF file is opened
+const pdfjs = async () => {
+  const lib = await import('pdfjs-dist')
+  lib.GlobalWorkerOptions.workerSrc = workerUrl
+  return lib
+}
+
+<DocViewer src={file} pdfjs={pdfjs} />
+```
+
+| `pdfjs`                                    | What it is                                                                                                       |
+|--------------------------------------------|------------------------------------------------------------------------------------------------------------------|
+| `() => import('pdfjs-dist')`               | A function that imports the module (set `GlobalWorkerOptions.workerSrc` there, as above)                         |
+| `'/static/pdfjs/build/pdf.min.mjs'`        | The address of the module file, on your server or a CDN; imported as it is, its worker taken beside it           |
+| the module itself                          | `import * as pdfjs from 'pdfjs-dist'`, already loaded                                                            |
+| `{ module, assets: '/static/pdfjs/' }`     | One of the above, and where pdfjs-dist's `cmaps/`, `standard_fonts/` and `wasm/` folders are served              |
+
+- **Assets**: the character maps of Chinese, Japanese and Korean fonts a file does not embed, the 14 standard fonts when not embedded, and the JPEG 2000 / JBIG2 decoders come from pdfjs-dist's `cmaps/`, `standard_fonts/` and `wasm/` folders. Given by its address (`…/build/pdf.min.mjs`), the module has them found beside it (`…/`); otherwise give `assets`, or pdf.js does without them (such text in a font of the system, such pictures left out).
+- **Reading**: the file is read in blocks of 256 KB as pdf.js asks for them (in the worker, also from a URL with HTTP Range), so a large file shows its first page before it is read through. Only the pages near the view are drawn; a page's picture is drawn again for a new zoom once the zoom has stopped changing, at most 4096 × 4096 pixels.
+- **Text**: each page has its text laid over its picture: it is selected with the mouse (across lines and pages, also from the gaps between lines), copied, and found by the browser's find (`Ctrl+F`) in the pages near the view. `Ctrl+A` selects the pages.
+- **Links and bookmarks**: links to `http(s)`, `mailto` and `tel` open in a new tab (others are not links); links to a place in the file go there. The file's bookmarks are the controller's `outline` (kind `'headings'`, the one in view `current`), and `goto(id)` goes to one.
+- **Zoom and pages**: `'fit'` fits the page width (up to 125 %), the zoom control, `setZoom`, `zoomIn` / `zoomOut`, `gotoPage(n)`; `page` and the status line follow the page in view.
+- **Password**: a protected file asks for its password (a wrong one asks again); cancelled, it says so.
+- **File menu**: Download as gives the file itself (`.pdf`, byte for byte) and its text (`.txt`, page after page); Document details its title, author, subject, pages, page size, PDF version, application and producer; Print (`Ctrl+P`) prints the file itself (the browser's PDF viewer in a hidden frame; where that cannot print, the file opens in a new tab). Save, Edit, comments and collaboration are off, and `onSave` is not called.
+- **Not yet**: a find bar over the whole file, page thumbnails, forms and annotations other than links (drawn as part of the page, not filled in), rotating pages. `@p10node/convert` refuses a PDF file (`code: 'unsupported'`).
+- **CSP**: pdf.js runs in its own worker (`worker-src` must allow its URL) and is given `isEvalSupported: false`, so it needs no `unsafe-eval`.
+
 ## Without a React build
 
 ```html
@@ -514,7 +556,7 @@ const fonts: FontSource[] = [
 </script>
 ```
 
-`<office-viewer>`: attributes `headless`, `src`, `name`, `language` (a source file's, as the prop), `editable`, `toolbar="false"`, `thumbnails="false"`, `save="false"`, `download="false"`, `file-menu="false"`, `open="false"`, `capture-select-all="false"`, `theme="dark"` (or `"auto"`), `locale="de-DE"` (number/date formatting and numeric input), `collab` / `room` / `user` / `base` (real-time collaboration; `user` also writes the comments), `comments="false"`, `fonts` (a JSON list of `FontSource` with URLs: `fonts='[{"family":"Carlito","src":"/fonts/Carlito-Regular.ttf"}]'`); properties `.file = File`, `.icons` (map or resolver, as `icons` above) `.strings = { … }` (see [UI texts](#ui-texts)) and `.fonts` (as `fonts` above, bytes too; it wins over the attribute), and `.controller` (see [headless mode](#headless-mode)); events `load`, `error`, `comment` (`detail`: a `CommentEvent`).
+`<office-viewer>`: attributes `headless`, `src`, `name`, `language` (a source file's, as the prop), `editable`, `toolbar="false"`, `thumbnails="false"`, `save="false"`, `download="false"`, `file-menu="false"`, `open="false"`, `capture-select-all="false"`, `theme="dark"` (or `"auto"`), `locale="de-DE"` (number/date formatting and numeric input), `collab` / `room` / `user` / `base` (real-time collaboration; `user` also writes the comments), `comments="false"`, `fonts` (a JSON list of `FontSource` with URLs: `fonts='[{"family":"Carlito","src":"/fonts/Carlito-Regular.ttf"}]'`), `pdfjs` (the address of pdf.js's module file: `pdfjs="/static/pdfjs/build/pdf.min.mjs"`, see [PDF files](#pdf-files)); properties `.file = File`, `.icons` (map or resolver, as `icons` above) `.strings = { … }` (see [UI texts](#ui-texts)) `.fonts` (as `fonts` above, bytes too; it wins over the attribute) and `.pdfjs` (as `pdfjs` above; it wins over the attribute), and `.controller` (see [headless mode](#headless-mode)); events `load`, `error`, `comment` (`detail`: a `CommentEvent`).
 
 ## Core API (no React)
 
@@ -542,6 +584,10 @@ await doc.call('xlsx.sheetOp', 0, { op: 'clear', range: { r0: 0, c0: 3, r1: 1048
 await doc.call('xlsx.sheetOp', 0, { op: 'validate', range: { r0: 1, c0: 1, r1: 99, c1: 1 }, rule: { values: ['Red', 'Green'] } }) // B2:B100 take a value of a list (`rule: { source: 'Lists!$A$1:$A$9' }`: held by cells; `strict: false`: others too; `rule: null` takes the validation off)
 await doc.call('xlsx.listValues', 0, 1, 1) // { values, inputs, capped? }: the list of B2 as shown, and what `xlsx.set` takes for each
 await doc.call('xlsx.set', 0, [{ r: 1, c: 1, input: 'Pink' }], { validate: true }) // as typed by a person: fails with the message of the list that does not take it (without `validate` every value goes in)
+await doc.call('xlsx.sheetOp', 0, { op: 'filter', range: { r0: 0, c0: 0, r1: 99, c1: 3 } })       // the sheet's filter over A1:D100 (row 1 is its header); `range: null` takes it off
+await doc.call('xlsx.sheetOp', 0, { op: 'filterBy', col: 1, shown: ['Red', ''] })               // column B shows the rows of "Red" and of blank cells; `shown: null` clears it
+const list = await doc.call('xlsx.filterValues', 0, 1) // { values, shown, capped?, other? }: what column B shows in the rows the other columns let through, and what is checked
+// the filter of a sheet comes with `xlsx:progress` once it is read, and with `layout` of every edit result: `filter: { range, cols } | null`
 await doc.call('xlsx.import', 0, csvFile, { name: 'cities' }) // a new sheet after sheet 0 with the rows of a CSV / TSV, streamed in when loaded
 await doc.call('xlsx.text', 0, ',') // the sheet as CSV (a Blob; '\t' for TSV), the values as shown
 // open(src, { residentCells: 12_000_000 }): cells of a CSV / TSV kept in memory; the other rows are read from the file as they are shown

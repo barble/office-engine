@@ -1087,8 +1087,7 @@ describe('xlsx whole columns and rows (QA 19/11/2026, P2-042)', () => {
     // the column holds what was typed and where the row crosses it, not a cell per row
     expect((xml.match(/<c r="M\d+"/g) ?? []).length).toBeLessThan(10)
 
-    // Undo takes the formats back, one at a time (the Save button has the focus: back to the grid)
-    await v.clickCell('J10')
+    // Undo takes the formats back, one at a time (Save left the focus in the grid)
     await v.page.keyboard.press('Control+z')
     await v.page.waitForTimeout(300)
     expect((await cellBox(v, 'K22'))?.style ?? '').not.toMatch(yellow)

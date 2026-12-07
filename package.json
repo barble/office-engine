@@ -1,7 +1,7 @@
 {
   "name": "@p10node/office-engine",
   "version": "0.1.0",
-  "description": "Browser engine to view & edit DOCX, XLSX, PPTX, DOC, XLS, PPT, RTF, ODT, ODS, ODP, CSV, TXT, Markdown, HTML, SVG, Mermaid, PlantUML, Graphviz. View-only: Pages, Keynote, Numbers, Visio (VSDX). Zero deps, no server, real-time collab, saves to original format. One-line React embed.",
+  "description": "Browser engine to view & edit DOCX, XLSX, PPTX, DOC, XLS, PPT, RTF, ODT, ODS, ODP, CSV, TXT, Markdown, HTML, SVG, Mermaid, PlantUML, Graphviz. View-only: Pages, Keynote, Numbers, Visio (VSDX), PDF (with pdf.js). Zero deps, no server, real-time collab, saves to original format. One-line React embed.",
   "type": "module",
   "license": "MIT",
   "files": [
@@ -26,6 +26,10 @@
     "./locales/de": {
       "types": "./dist/types/locales/de.d.ts",
       "import": "./dist/locales/de.js"
+    },
+    "./locales/zh-cn": {
+      "types": "./dist/types/locales/zh-cn.d.ts",
+      "import": "./dist/locales/zh-cn.js"
     },
     "./worker": "./dist/office-engine.worker.js",
     "./embed.js": "./dist/office-engine.embed.js",
@@ -65,8 +69,14 @@
     "build:packages": "bun scripts/build-packages.ts"
   },
   "peerDependencies": {
+    "pdfjs-dist": ">=4",
     "react": ">=18",
     "react-dom": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "pdfjs-dist": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
@@ -74,6 +84,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.2",
     "fflate": "^0.8.3",
+    "pdfjs-dist": "5.4.149",
     "playwright-core": "^1.64.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

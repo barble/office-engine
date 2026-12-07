@@ -57,7 +57,7 @@ export const en = {
   /** what File → New makes: the subject of `bar.replaceNew` */
   newWhat: { docx: 'document', xlsx: 'spreadsheet', pptx: 'presentation' },
 
-  kind: { docx: 'Word document', xlsx: 'Excel workbook', pptx: 'PowerPoint presentation' },
+  kind: { docx: 'Word document', xlsx: 'Excel workbook', pptx: 'PowerPoint presentation', pdf: 'PDF document' },
   from: { pages: 'Apple Pages document', keynote: 'Apple Keynote presentation', numbers: 'Apple Numbers spreadsheet', visio: 'Microsoft Visio drawing' },
   converted: {
     doc: 'Word 97-2003 document',
@@ -406,6 +406,19 @@ export const en = {
     sortSheetDesc: (col: string) => `Sort sheet by ${col}, Z → A`,
     sortRangeAsc: (col: string) => `Sort range by ${col}, A → Z`,
     sortRangeDesc: (col: string) => `Sort range by ${col}, Z → A`,
+    filterOn: 'Create a filter',
+    filterOff: 'Remove filter',
+    filterTable: 'These cells are part of a table, which has a filter of its own.',
+    filterDelete: 'The filtered rows are in too many separate blocks to delete at once: select fewer rows',
+    filterColumn: (col: string) => `Filter column ${col}`,
+    filterColumnOn: (col: string) => `Column ${col} is filtered`,
+    filterSearch: 'Search values',
+    filterSelectAll: '(Select all)',
+    filterBlanks: '(Blanks)',
+    filterNoMatch: 'No values match',
+    filterMore: (n: number, locale: string | undefined = undefined) => `${n.toLocaleString(locale)} more: search to narrow the list`,
+    filterCapped: (n: number, locale: string | undefined = undefined) => `Only the first ${n.toLocaleString(locale)} values of the column are listed`,
+    filterOther: 'This column has a filter of another kind (set in Excel). OK replaces it.',
     fillDown: 'Fill down',
     fillRight: 'Fill right',
     clearContents: 'Clear contents',
@@ -482,6 +495,7 @@ export const en = {
     sort: 'Sort range',
     sortAsc: 'Sort range A → Z',
     sortDesc: 'Sort range Z → A',
+    filter: 'Filter',
     viewMenuTitle: 'View: freeze, gridlines',
     viewMenu: 'View',
     freezeRow: 'Freeze 1 row',
@@ -549,6 +563,25 @@ export const en = {
     notShown: 'The picture is not shown',
     size: 'Picture size',
     notDrawn: 'SVG picture not drawn.',
+  },
+
+  pdf: {
+    status: (page: number, count: number, locale: string | undefined = undefined) => `Page ${locale ? page.toLocaleString(locale) : page} of ${locale ? count.toLocaleString(locale) : count}`,
+    /** the viewer was given no pdf.js (`pdfjs`) */
+    noReader: 'This viewer cannot show PDF files: it was not given pdf.js. Download the file to open it.',
+    notShown: 'PDF not shown.',
+    password: 'This PDF is protected by a password.',
+    wrongPassword: 'That password is not this PDF’s: try again.',
+    passwordLabel: 'Password',
+    unlock: 'Open',
+    damaged: 'The file is damaged, or it is not a PDF file.',
+    /** a page's label, for screen readers */
+    page: (n: number, locale: string | undefined = undefined) => `Page ${locale ? n.toLocaleString(locale) : n}`,
+    pages: 'Pages',
+    pageSize: 'Page size',
+    version: 'PDF version',
+    producer: 'PDF producer',
+    application: 'Application',
   },
 
   pptx: {

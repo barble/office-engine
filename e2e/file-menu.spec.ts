@@ -317,8 +317,8 @@ describe('New / Open', () => {
     await v.chooseFile(() => v.menu('Open…'), `${SAMPLES}/sample.pptx`)
     await v.page.locator('.de-slide-inner').first().waitFor()
     expect(await v.title()).toBe('sample.pptx')
-    await v.chooseFile(() => v.menu('Open…'), { name: 'scan.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.7') })
-    expect(await v.toast()).toContain('Cannot open “scan.pdf”')
+    await v.chooseFile(() => v.menu('Open…'), { name: 'photo.png', mimeType: 'image/png', buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]) })
+    expect(await v.toast()).toContain('Cannot open “photo.png”')
     expect(await v.title()).toBe('sample.pptx')
   })
 

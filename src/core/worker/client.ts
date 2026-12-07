@@ -1,8 +1,7 @@
-import type { DocKind } from '../opc'
 import { isWebImage } from '../opc'
 import { pictureUrl } from '../svgfile'
 import type { DocSource } from '../source'
-import type { Events, Evt, Methods, OpenParams, OpenResult, Req, Res } from './protocol'
+import type { Events, Evt, FileKind, Methods, OpenParams, OpenResult, Req, Res } from './protocol'
 import { Engine } from './engine'
 
 export interface OpenOptions extends OpenParams {
@@ -43,7 +42,7 @@ export function setDefaultWorker(factory: () => Worker) {
  * Parsing, unzipping and formatting never block the UI thread.
  */
 export class DocumentClient {
-  kind!: DocKind
+  kind!: FileKind
   name?: string
   size = 0
   info!: OpenResult

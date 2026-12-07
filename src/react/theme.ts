@@ -21,7 +21,7 @@ export const THEME_TOKENS = [
   // type and shape
   'font', 'font-mono', 'font-size', 'radius-sm', 'radius', 'radius-lg', 'radius-xl', 'shadow-sm', 'shadow-md', 'shadow-lg',
   // file kind badges, people's colors, find, tooltips, slideshow, connection state
-  'kind-docx', 'kind-xlsx', 'kind-pptx', 'kind-ink', 'avatar-ink',
+  'kind-docx', 'kind-xlsx', 'kind-pptx', 'kind-pdf', 'kind-ink', 'avatar-ink',
   'find', 'find-on', 'find-cell', 'find-cell-on', 'find-cell-line',
   'tip-bg', 'tip-ink', 'present-bg', 'present-ink',
   'status-idle', 'status-live', 'status-busy', 'status-error',

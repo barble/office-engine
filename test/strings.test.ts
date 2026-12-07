@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { en, formatBytes, formatCount, formatNumber, resolveStrings } from '../src/react/strings'
 import { de } from '../src/locales/de'
+import { zhCn } from '../src/locales/zh-cn'
 
 type Entry = [path: string, value: unknown]
 
@@ -16,7 +17,7 @@ describe('UI strings', () => {
   const enLeaves = leaves(en)
 
   test('every locale has exactly the keys of en, with the same kind of value', () => {
-    for (const [name, table] of Object.entries({ en, de })) {
+    for (const [name, table] of Object.entries({ en, de, zhCn })) {
       const got = new Map(leaves(table))
       expect([...got.keys()].sort(), name).toEqual(enLeaves.map(([k]) => k).sort())
       for (const [k, v] of enLeaves) if (k !== 'locale') expect(typeof got.get(k), `${name}.${k}`).toBe(typeof v)
@@ -24,7 +25,7 @@ describe('UI strings', () => {
   })
 
   test('no text is empty, also for 1 and for many', () => {
-    for (const [name, table] of Object.entries({ en, de })) {
+    for (const [name, table] of Object.entries({ en, de, zhCn })) {
       for (const [k, v] of leaves(table)) {
         if (k === 'locale') continue
         const texts = typeof v === 'function' ? [sample(v as never, 1), sample(v as never, 3)] : [v]
@@ -36,13 +37,19 @@ describe('UI strings', () => {
     }
   })
 
-  test('English is the only default; German is supplied explicitly with standard spelling', () => {
+  test('English is the only default; German and Chinese are supplied explicitly', () => {
     expect(en.locale).toBeUndefined()
     expect(resolveStrings('de-DE').common.cancel).toBe(en.common.cancel)
+    expect(resolveStrings('zh-CN').common.cancel).toBe(en.common.cancel)
     expect(resolveStrings(undefined, de)).toEqual(de)
+    expect(resolveStrings(undefined, zhCn)).toEqual(zhCn)
     expect(de.common.close).toBe('Schließen')
     expect(de.details.fileSize).toBe('Dateigröße')
     expect(de.headerFooter.kinds.footer).toBe('Fußzeile')
+    expect(zhCn.locale).toBe('zh-CN')
+    expect(zhCn.common.cancel).toBe('取消')
+    expect(zhCn.file.menu).toBe('文件')
+    expect(zhCn.details.fileSize).toBe('文件大小')
   })
 
   test('an override merges key by key over the locale', () => {
@@ -61,6 +68,7 @@ describe('UI strings', () => {
     expect(en.edit.textColor).toBe('Text color')
     expect(de.locale).toBe('de-DE')
     expect(de.common.close).toBe('Schließen')
+    expect(zhCn.locale).toBe('zh-CN')
     for (const locale of ['fr', 'de-AT', 'constructor', 'toString', '__proto__']) {
       expect(resolveStrings(locale).common.cancel, locale).toBe(en.common.cancel)
       expect(resolveStrings(locale, { file: { menu: 'Custom' } }).common.cancel, locale).toBe('Cancel')
@@ -77,6 +85,9 @@ describe('UI strings', () => {
     expect(formatCount(de, 1234567)).toBe('1.234.567')
     expect(formatNumber(de, 1234.5, { useGrouping: true })).toBe('1.234,5')
     expect(formatBytes(de, 1536 * 1024 * 1024)).toBe('1536,0 MB')
+    expect(zhCn.locale).toBe('zh-CN')
+    expect(formatCount(zhCn, 1234567)).toBe('1,234,567')
+    expect(formatNumber(zhCn, 1234.5, { useGrouping: true })).toBe('1,234.5')
   })
 })
 
@@ -99,6 +110,8 @@ test('count callbacks accept numbers and choose singular/plural before formattin
   expect(de.docx.status(1, 2, 1234, de.locale)).toBe('Seite 1 von 2 · 1.234 Wörter')
   expect(de.xlsx.status(1, 1)).toBe('1 Zeile × 1 Spalte')
   expect(de.xlsx.usedRangeValue(2, 3)).toBe('2 Zeilen × 3 Spalten')
+  expect(zhCn.docx.status(1, 2, 1234, zhCn.locale)).toBe('第 1 页，共 2 页 · 1,234 字')
+  expect(zhCn.xlsx.status(1, 1)).toBe('1 行 × 1 列')
   expect(en.xlsx.status(1, 1)).toBe('1 row × 1 col')
 })
 
@@ -127,4 +140,6 @@ test('clipboard feedback is translated and receives numeric counts', () => {
   expect(de.xlsx.clipboardCopyBlocked).toContain('Zwischenablage')
   expect(de.xlsx.pasteLimit(100000, 100001, de.locale)).toBe('Nur die ersten 100.000 von 100.001 Zellen wurden eingefügt')
   expect(en.xlsx.pasteLimit(100000, 100001, 'en-US')).toBe('Only the first 100,000 of the 100,001 cells were pasted')
+  expect(zhCn.xlsx.clipboardCopyBlocked).toContain('剪贴板')
+  expect(zhCn.xlsx.pasteLimit(100000, 100001, zhCn.locale)).toBe('仅粘贴了前 100,000 个单元格，共 100,001 个')
 })

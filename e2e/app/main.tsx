@@ -9,11 +9,14 @@
  *   &components=1: the host's own Button, Separator, Dialog and Toast (`data-host-*` markers)
  *   &headless=1: the document alone; the viewer is driven through window.__ctl (its controller) either way
  *   &chrome=1: the host-placed controls (ZoomBar, StatusText, FormatBar, OfficeUIProvider, OutlineList, SheetTabs) in `#host-chrome`
+ *   pdf.js for PDF files: imported, its worker set (default); &pdfjs=url: the address of its module file; &pdfjs=0: none
  */
 import { StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { createViewerController, useViewerState, DocViewer, FormatBar, OfficeUIProvider, OutlineList, SheetTabs, StatusText, useThemeRoot, ZoomBar, type DocViewerProps, type FileMenuItem, type UIComponents, type ViewerController } from '../../src'
 import { de } from '../../src/locales/de'
+import pdfjsUrl from 'pdfjs-dist/build/pdf.min.mjs?url'
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 
 type Ev = { type: string; [k: string]: unknown }
 declare global {
@@ -35,6 +38,14 @@ const log = (e: Ev) => window.__events.push(e)
 const q = new URLSearchParams(location.search)
 const flag = (k: string) => (q.has(k) ? q.get(k) !== '0' : undefined)
 const texts = q.get('texts') === 'de' ? de : undefined
+
+/** pdf.js as a host with a bundler gives it: imported when a PDF file is first shown, its worker set */
+async function importPdfJs() {
+  const lib = await import('pdfjs-dist')
+  lib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+  return lib
+}
+const pdfjs = q.get('pdfjs') === '0' ? undefined : q.get('pdfjs') === 'url' ? pdfjsUrl : importPdfJs
 
 async function b64(blob: Blob) {
   const bytes = new Uint8Array(await blob.arrayBuffer())
@@ -136,6 +147,7 @@ const initial: DocViewerProps = {
       )
     : undefined,
   fonts: q.get('fonts') ? JSON.parse(q.get('fonts')!) : undefined,
+  pdfjs,
   collab: q.get('collab') ? { transport: q.get('collab')!, room: q.get('room') ?? 'e2e', base: Number(q.get('base')) || 0, user: { name: q.get('user') ?? 'Tester' } } : undefined,
 }
 

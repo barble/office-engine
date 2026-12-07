@@ -9,8 +9,10 @@ import type { ViewController } from '../controller'
 export interface FileOps {
   /** Commit and await pending editor work before serializing the document. Rejects on failure. */
   flush?(): Promise<void>
-  /** all pages, for PDF / print and HTML */
-  printable(): Promise<Printable>
+  /** all pages, for PDF / print and HTML (a view without it offers neither) */
+  printable?(): Promise<Printable>
+  /** File → Print, when the view prints otherwise than through `printable` (a PDF file: the file itself) */
+  print?(): Promise<void>
   /** text formats: 'txt' / 'md' / 'html' (documents; 'txt' for presentations), 'csv' / 'tsv' (current sheet; a Blob, as a sheet can be large). `base`: the Markdown / HTML source the document was opened from, which what was not edited is kept from */
   text(format: string, base?: string): Promise<string | Blob>
   /** File → Document details: [label, value] rows */
