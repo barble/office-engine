@@ -2075,8 +2075,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
         else closeList()
         return
       }
-      // (any other key is the grid's)
-      setListAt(null)
+      // (any other key is the grid's; a modifier pressed alone is the start of one, as Alt of Alt+Down)
+      if (e.key !== 'Shift' && e.key !== 'Alt' && e.key !== 'Control' && e.key !== 'Meta') setListAt(null)
     }
     // Alt+Down on a cell that takes a value of a list opens the list (as in Excel)
     if (editable && e.altKey && !mod && e.key === 'ArrowDown' && detail?.validation?.type === 'list') {

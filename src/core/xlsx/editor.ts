@@ -25,7 +25,7 @@ import type { Value } from './formula'
 import { followNodes, followParts, followSheetTail, renameInCharts, sheetTail, type PartEdit } from './follow'
 import {
   colAt, colName, DEFAULT_STYLES_PART, ownRow, MAX_COL, MAX_ROWS, parseRef, rowSizesOf, SheetData, sheetFilter, stylesPartOf, T_BOOL, T_DATE, T_EMPTY, T_ERR, T_NUM,
-  T_SST, T_STR, XlsxWorkbook, type FilterCol, type ListItem,
+  T_SST, T_STR, XlsxWorkbook, type FilterCol, type ListItem, type ListRead,
 } from './workbook'
 import { quoteSheet } from './formula/refs'
 import { TABLE_FILTER } from './types'
@@ -739,10 +739,15 @@ export class XlsxEditor {
     }
   }
 
-  private record(sheet: number, cells: CellChange[], range: Range, lay?: Change['lay']): XlsxEditResult {
-    this.undoStack.push({ sheet, cells, range, lay })
+  /** a new step of Undo: what could be redone goes, and the oldest step past the last 200 */
+  private newStep(ch: Change) {
+    this.undoStack.push(ch)
     if (this.undoStack.length > 200) this.undoStack.shift()
     this.redoStack = []
+  }
+
+  private record(sheet: number, cells: CellChange[], range: Range, lay?: Change['lay']): XlsxEditResult {
+    this.newStep({ sheet, cells, range, lay })
     return { sheet, range, recalc: this.lastRecalc, layout: lay ? this.layout(sheet) : undefined, ...(this.lastGrown ? { grown: this.lastGrown } : {}) }
   }
 
@@ -791,10 +796,13 @@ export class XlsxEditor {
     await this.ready()
     const d = this.sheet(sheet)
     const xfs = this.wb.styles.xfs
+    // (cells that take the same list read it once: a value typed over a selection checks each of its cells)
+    const lists = new Map<string, ListRead>()
     for (const { r, c, input } of inputs) {
       const v = validationAt(d.validations, r, c)
       if (!v || !stops(v) || input === '') continue
-      const l = await this.wb.listItems(sheet, r, c, LIST_CHECK_MAX)
+      // (every value of the cells, also two that show alike: either may be typed)
+      const l = await this.wb.listItems(sheet, r, c, LIST_CHECK_MAX, 'value', lists)
       if (!l || l.capped || (!l.typed && !l.items.length)) continue
       const st = getEntry(d, r, c)?.[2] ?? this.lockStyleAt(d, r, c)
       const { e, f } = parseInput(input, st, { fmt: xfs[st]?.numFmt ?? '', date1904: this.wb.date1904, locale: opts.locale })
@@ -1243,8 +1251,7 @@ export class XlsxEditor {
       const before = layoutState(d)
       fn()
       const ch: Change = { sheet, cells: [], range, lay: { before, after: layoutState(d) } }
-      this.undoStack.push(ch)
-      this.redoStack = []
+      this.newStep(ch)
       return { sheet, range, layout: this.layout(sheet) }
     }
     switch (op.op) {
@@ -1289,8 +1296,7 @@ export class XlsxEditor {
           ch.parts = followed.parts
           ch.book = { before: book, after: { names: this.wb.names, tables: this.wb.tables, pivots: this.wb.pivots } }
         }
-        this.undoStack.push(ch)
-        this.redoStack = []
+        this.newStep(ch)
         return { sheet, range: all, layout: this.layout(sheet), recalc }
       }
       case 'merge':
@@ -1373,8 +1379,7 @@ export class XlsxEditor {
         }
         // nothing to take away: nothing to undo either
         else if (next.length === d.validations.length && next.every((v, i) => v === d.validations[i])) return { sheet, range }
-        this.undoStack.push({ sheet, cells: [], range, rules: [{ sheet, range: R, before: d.validations, after: next }] })
-        this.redoStack = []
+        this.newStep({ sheet, cells: [], range, rules: [{ sheet, range: R, before: d.validations, after: next }] })
         setValidations(d, next)
         return { sheet, range }
       }
@@ -1457,8 +1462,7 @@ export class XlsxEditor {
     d.filter = next && { ...next }
     d.filterCols = cols
     d.dirtyFilter = true
-    this.undoStack.push({ sheet, cells: [], range, lay: { before, after: layoutState(d) }, filtered: true })
-    this.redoStack = []
+    this.newStep({ sheet, cells: [], range, lay: { before, after: layoutState(d) }, filtered: true })
     const filtered: [number, number][] = []
     for (let i = 0; i < n && filtered.length <= FILTER_RUNS_MAX; i++) {
       if (!hide[i]) continue
@@ -1822,9 +1826,7 @@ export class XlsxEditor {
     this.moveRows(d, range, order, before, after)
     const lay = this.sortHidden(d, range, order)
     const ch: Change = { sheet, cells: [], range, sort: { order, before, after }, cm, lay, filtered: !!lay }
-    this.undoStack.push(ch)
-    if (this.undoStack.length > 200) this.undoStack.shift()
-    this.redoStack = []
+    this.newStep(ch)
     if (before.length) this.formulaTouched = true
     return { sheet, range, recalc: this.recalcAll(), ...(lay ? { layout: this.layout(sheet) } : {}), ...sorted }
   }

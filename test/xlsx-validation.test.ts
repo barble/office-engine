@@ -249,6 +249,28 @@ describe('xlsx data validation', () => {
     expect([await o.shown(0, 1, 1), await o.shown(0, 2, 1)]).toEqual(['2023-03-15', '100%'])
   })
 
+  test('two values of cells that show alike are one entry of the dropdown, and either may be typed', async () => {
+    const styles =
+      `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font/></fonts><fills count="1"><fill/></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs>` +
+      `<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="2" applyNumberFormat="1"/></cellXfs></styleSheet>`
+    const tail = `<dataValidations count="1"><dataValidation type="list" showErrorMessage="1" sqref="B2:B5"><formula1>$E$1:$E$2</formula1></dataValidation></dataValidations>`
+    const o = await openBook(await book({ sheets: [{ name: 'Data', rows: rows([[null, null, null, null, { s: 1, v: 1.001 }], [null, null, null, null, { s: 1, v: 1.002 }]]), tail }], styles }))
+    expect((await list(o, 'B2')).values).toEqual(['1.00'])
+    expect(await failure(type(o, 'B2', '1.001'))).toBeNull()
+    expect(await failure(type(o, 'B3', '1.002'))).toBeNull()
+    expect(await failure(type(o, 'B4', '1.003'))).not.toBeNull()
+  })
+
+  test('cells whose list is written for the first cell read their own cells, also typed at once', async () => {
+    // B2 reads E1:E2 (S, M), C2 reads F1:F2 (1, 2)
+    const tail = `<dataValidations count="1"><dataValidation type="list" showErrorMessage="1" sqref="B2:C2"><formula1>E$1:E$2</formula1></dataValidation></dataValidations>`
+    const o = await open(tail)
+    const both = (b: string, c: string) => failure(o.engine.call('xlsx.set', [0, [{ ...at('B2'), input: b }, { ...at('C2'), input: c }], { validate: true }]))
+    expect(await both('M', '2')).toBeNull()
+    expect(await both('M', 'M')).not.toBeNull()
+    expect(await both('2', '2')).not.toBeNull()
+  })
+
   test('whole columns take a list down to the last row, the sheet no longer for it', async () => {
     const o = await open('')
     const res = await op(o, { op: 'validate', range: { r0: 0, c0: 1, r1: 1048575, c1: 1 }, rule: { values: ['a'] } })

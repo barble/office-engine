@@ -24,6 +24,15 @@ const readFilter = (o: Opened) => o.events.filter((e) => e.event === 'xlsx:progr
 const op = (o: Opened, x: unknown) => o.engine.call('xlsx.sheetOp', [0, x]) as Promise<any>
 
 describe('xlsx filter', () => {
+  test('Undo keeps the last 200 filter steps, as it keeps the last 200 edits', async () => {
+    const o = await open()
+    await op(o, { op: 'filter', range: ALL })
+    for (let i = 0; i < 205; i++) await op(o, { op: 'filterBy', col: 1, shown: i % 2 ? null : ['Red'] })
+    let undone = 0
+    while (undone < 210 && (await o.engine.call('xlsx.undo', []))) undone++
+    expect(undone).toBe(200)
+  })
+
   test('a filter put on over a range, the values of a column set: the rows are hidden, the file says so', async () => {
     const o = await open()
     const on = await op(o, { op: 'filter', range: ALL })

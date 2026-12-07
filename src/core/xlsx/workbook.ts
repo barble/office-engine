@@ -204,6 +204,13 @@ export interface FileLink {
 }
 
 /** a value of a list: as shown, as typed to enter it (the number behind a formatted one), that number, and whether it shows as a date */
+/** the values of a list, as `listItems` reads them */
+export interface ListRead {
+  items: ListItem[]
+  typed: boolean
+  capped: boolean
+}
+
 export interface ListItem {
   text: string
   input: string
@@ -1242,16 +1249,28 @@ export class XlsxWorkbook {
    * The values of the list cell (r, c) takes, when its validation is one: those typed in the rule (`typed`), or what
    * the cells its formula names show, the empty ones left out, each value once. `max` values at most (`capped` past
    * it). Undefined when the cell has no list.
+   * `by`: what makes two values of cells one: the text they show (a dropdown: 1.001 and 1.002 shown as 1.00 are one
+   * entry) or what they are (the check of what is typed: both are in the list).
+   * `cache`: the lists of cells read before by the same caller, by the cells they come from.
    */
-  async listItems(sheet: number, r: number, c: number, max: number): Promise<{ items: ListItem[]; typed: boolean; capped: boolean } | undefined> {
+  async listItems(sheet: number, r: number, c: number, max: number, by: 'text' | 'value' = 'text', cache?: Map<string, ListRead>): Promise<ListRead | undefined> {
     const d = this.sheetsData.get(sheet)
     const v = d && validationAt(d.validations, r, c)
     if (!v || v.a.type !== 'list' || !v.f1) return undefined
     const typed = literalList(v.f1)
     if (typed) return { items: typed.slice(0, max).map((text) => ({ text, input: text })), typed: true, capped: typed.length > max }
-    const items: ListItem[] = []
     const at = this.calc.cellsOf(sheet, formulaFor(v, v.f1, r, c), r, c)
-    if (!at) return { items, typed: false, capped: false }
+    if (!at) return { items: [], typed: false, capped: false }
+    const key = `${by} ${max} ${at.sheet} ${at.r0} ${at.c0} ${at.r1} ${at.c1}`
+    const hit = cache?.get(key)
+    if (hit) return hit
+    const read = await this.readList(at, max, by)
+    cache?.set(key, read)
+    return read
+  }
+
+  private async readList(at: { sheet: number; r0: number; c0: number; r1: number; c1: number }, max: number, by: 'text' | 'value'): Promise<ListRead> {
+    const items: ListItem[] = []
     await this.loadSheet(at.sheet, () => {})
     const src = this.sheetsData.get(at.sheet)
     if (!src) return { items, typed: false, capped: false }
@@ -1277,9 +1296,10 @@ export class XlsxWorkbook {
           const text = serial !== null && fmt && fmt !== 'General' ? formatValue(serial, fmt, this.date1904).text : (val as string).replace('T00:00:00', '').replace('T', ' ').replace(/Z$/, '')
           item = serial === null ? { text, input: text } : { text, input: String(serial), num: serial, date: true }
         } else continue
-        if (item.text === '' || seen.has(item.text)) continue
+        const id = by === 'text' ? item.text : item.input
+        if (item.text === '' || seen.has(id)) continue
         if (items.length >= max) return { items, typed: false, capped: true }
-        seen.add(item.text)
+        seen.add(id)
         items.push(item)
       }
     }
