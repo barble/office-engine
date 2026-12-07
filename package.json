@@ -27,6 +27,10 @@
       "types": "./dist/types/locales/de.d.ts",
       "import": "./dist/locales/de.js"
     },
+    "./locales/zh-cn": {
+      "types": "./dist/types/locales/zh-cn.d.ts",
+      "import": "./dist/locales/zh-cn.js"
+    },
     "./worker": "./dist/office-engine.worker.js",
     "./embed.js": "./dist/office-engine.embed.js",
     "./collab": {
