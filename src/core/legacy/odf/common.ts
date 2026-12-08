@@ -157,7 +157,8 @@ export function descendants(n: ONode | undefined, name: string, out: ONode[] = [
 /** the text of an element and its descendants (text:s, text:tab, text:line-break as the characters they stand for) */
 export function textContent(n: ONode | string): string {
   if (typeof n === 'string') return n
-  if (n.name === 'text:s') return ' '.repeat(Number(n.attrs['text:c'] ?? 1) || 1)
+  // (as many spaces as it says, 1 to 1000 as the readers of each kind of file take them: a negative count threw)
+  if (n.name === 'text:s') return ' '.repeat(Math.max(1, Math.min(1000, Math.floor(Number(n.attrs['text:c'] ?? 1)) || 1)))
   if (n.name === 'text:tab') return '\t'
   if (n.name === 'text:line-break') return '\n'
   if (n.name === 'text:note' || n.name === 'office:annotation') return ''

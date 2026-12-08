@@ -8,6 +8,8 @@ import { colorOf, cssColor, cssPaint, customIndexed, drawingColor, fileHex, offi
 import { cssFont, docxFonts, familyKey, fontFamilies, fontsFor } from '../src/core/fonts'
 import type { Block } from '../src/core/docx/types'
 import { parseRaw } from '../src/core/raw'
+import { Cfb } from '../src/core/legacy/cfb'
+import { writeCfb } from './cfb-writer'
 import { BlobSource, BufferSource } from '../src/core/source'
 import { parseTheme } from '../src/core/theme'
 import { Engine } from '../src/core/worker/engine'
@@ -322,6 +324,30 @@ describe('XML nesting', () => {
     expect(() => parseRaw(nested(MAX_XML_DEPTH + 1))).toThrow(/nested deeper/)
     // elements one after the other are not nesting
     expect(parseXml('<r>' + '<a><b/></a>'.repeat(50_000) + '</r>')?.c.length).toBe(50_000)
+  })
+
+  test('a compound file that says a small stream is gigabytes, and every stream small: no larger than its mini stream', () => {
+    const f = writeCfb({ Small: new Uint8Array(100).fill(7) })
+    const dv = new DataView(f.buffer)
+    // the cutoff under which streams are small: all of them
+    dv.setUint32(0x38, 0xffffffff, true)
+    const name = [...'Small'].flatMap((ch) => [ch.charCodeAt(0), 0])
+    let at = -1
+    for (let i = 0; at < 0 && i + name.length <= f.length; i++) if (name.every((b, k) => f[i + k] === b)) at = i
+    expect(at).toBeGreaterThan(0)
+    dv.setUint32(at + 120, 0xf0000000, true)
+    const s = Cfb.open(f).stream('Small')!
+    expect(s.length).toBeLessThanOrEqual(f.length)
+    expect([...s.subarray(0, 100)].every((b) => b === 7)).toBe(true)
+  })
+
+  test('a comment, CDATA or instruction with no end runs to the end of the text (it did not end)', () => {
+    for (const xml of ['<a><!-- x', '<a><![CDATA[ x', '<a><?pi x', '<a><!DOCTYPE x']) {
+      const t = performance.now()
+      const nodes = parseRaw(xml)
+      expect(performance.now() - t).toBeLessThan(1000)
+      expect(JSON.stringify(nodes)).toContain(xml.slice(3))
+    }
   })
 
   test('a document nested past the limit fails to open with that error, not a stack overflow', async () => {

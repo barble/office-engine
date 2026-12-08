@@ -45,6 +45,8 @@ function codeHtml(body: string, lang: string, ctx: Ctx): string {
 }
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+/** `esc` undone */
+const unesc = (s: string) => s.replace(/&(amp|lt|gt|quot);/g, (_, e: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"' })[e]!)
 
 const FENCE = /^( {0,3})(`{3,}|~{3,})[ \t]*([^\s`]*)[^`\n]*$/
 const ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/
@@ -322,13 +324,22 @@ function inline(src: string, ctx: Ctx): string {
   const slots: string[] = []
   const hold = (html: string) => `\u0000${slots.push(html) - 1}\u0001`
   const unwrap = (u: string) => u.replace(/^<|>$/g, '')
+  /**
+   * An address as it is meant, its held parts (escaped punctuation: "javascript\:") put back: what is checked is what
+   * the page gets, not text a held part hides a scheme in
+   */
+  const literal = (u: string) => {
+    for (let k = 0; k < 4 && u.includes('\u0000'); k++) u = u.replace(/\u0000(\d+)\u0001/g, (_, n: string) => unesc(slots[Number(n)] ?? ''))
+    // (a part that cannot be put back is no address)
+    return u.includes('\u0000') ? '\u0000' : u.replace(PUNCT, '$1')
+  }
   const link = (href: string, html: string, title?: string) => {
-    const h = safeHref(href.replace(PUNCT, '$1'))
+    const h = safeHref(literal(href))
     // `html` is markup already: held whole so it is not escaped again
     return hold(h ? `<a href="${esc(h)}"${title ? ` title="${esc(title)}"` : ''}>${html}</a>` : html)
   }
   const image = (src: string, alt: string, title?: string) => {
-    const s = safeSrc(src.replace(PUNCT, '$1'))
+    const s = safeSrc(literal(src))
     const a = esc(alt.replace(PUNCT, '$1').replace(/[*_~`]/g, ''))
     return hold(s ? `<img src="${esc(s)}" alt="${a}"${title ? ` title="${esc(title)}"` : ''}>` : a)
   }

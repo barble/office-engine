@@ -192,14 +192,15 @@ export class Cfb {
   /** the bytes of a mini stream chain (streams under the cutoff size) */
   private miniChain(start: number, size: number): Uint8Array {
     const ms = this.miniSize
-    const out = new Uint8Array(size)
+    // (a size the file says, and cannot hold: no larger than the mini stream, the file's cutoff being its own to say)
+    const out = new Uint8Array(Math.min(size, this.miniStream.length))
     const seen = new Set<number>()
     let k = 0
     for (let s = start; s <= MAX_REG_SECT && s !== END_OF_CHAIN && k * ms < size; s = this.miniFat[s] ?? END_OF_CHAIN) {
       if (seen.has(s)) throw new Error('Compound file: mini sector chain loops')
       seen.add(s)
       const off = s * ms
-      const n = Math.min(ms, size - k * ms, this.miniStream.length - off)
+      const n = Math.min(ms, out.length - k * ms, this.miniStream.length - off)
       if (n > 0) out.set(this.miniStream.subarray(off, off + n), k * ms)
       k++
     }
