@@ -328,9 +328,17 @@ export function footprint(op: XOp): { sheet: string; range: Range } | null {
 
 const overlap = (a: Range, b: Range) => a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1
 
+/**
+ * A filter or a sort that does not say its rows (there are too many to say): they are worked out from the cells where
+ * it is applied, also from those of other sheets its formulas read.
+ */
+const fromCells = (o: XOp) => o.t === 'sheet' && ((o.op.op === 'filterBy' && !o.op.hidden) || (o.op.op === 'sort' && !o.op.order))
+
 /** whether remote ops interact with pending local ones (→ rebase) */
 export function conflictsX(pending: XOp[], remote: XOp[]): boolean {
   if (remote.some((o) => isStructural(o) || o.t === 'revert')) return true
+  // the same cells everywhere: those the room has, without what is typed here and not sequenced yet
+  if (pending.some(fromCells) || remote.some(fromCells)) return true
   // the same comment set on both sides: the one sequenced first is applied first everywhere
   const cids = new Set(pending.flatMap((o) => (o.t === 'comment' ? [o.cid] : [])))
   if (remote.some((o) => o.t === 'comment' && cids.has(o.cid))) return true
