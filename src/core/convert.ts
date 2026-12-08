@@ -353,7 +353,8 @@ function mdInline(s: string): string {
   const lit: string[] = []
   s = s.replace(/\\(&(?:amp|lt|gt|quot);|[!-/:-@[-`{-~])/g, (_, c: string) => `\u0001${lit.push(c) - 1}\u0001`)
   s = links(s, true, (t) => t)
-  s = links(s, false, (t, u) => (safeHref(u) ? `<a href="${u}">${t}</a>` : t))
+  // (the address checked as it will be, its escaped punctuation put back: "javascript\:" is a script link)
+  s = links(s, false, (t, u) => (safeHref(u.replace(/\u0001(\d+)\u0001/g, (_, n: string) => lit[Number(n)] ?? '')) ? `<a href="${u}">${t}</a>` : t))
   if (/[\n\r\u2028\u2029]/.test(s)) {
     // `.` stops at a line terminator, which the one-pass scanner does not model: the plain regexes (a line never has one here)
     s = s

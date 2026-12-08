@@ -118,6 +118,8 @@ describe('markdown', () => {
     const html = markdownToHtml('[x](javascript:alert(1)) <b>raw</b>')
     expect(html).not.toContain('javascript:')
     expect(html).toContain('&lt;b&gt;raw&lt;/b&gt;')
+    // a scheme hidden by escaped punctuation
+    expect(markdownToHtml(String.raw`[x](javascript\:alert(1)) [y](JaVaScRiPt\:alert(1))`)).not.toMatch(/href=/i)
   })
 })
 

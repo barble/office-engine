@@ -100,6 +100,14 @@ describe('@p10node/markdown', () => {
     expect(html).toContain('<p>x y z w')
   })
 
+  test('safe: a scheme hidden by escaped punctuation is still a script link', () => {
+    const html = md(String.raw`[a](javascript\:alert(1)) [b](JaVaScRiPt\:alert(1)) ![d](javascript\:alert(1)) [e](https\://example.org/a\_b)`)
+    expect(html).not.toMatch(/javascript:/i)
+    expect(html).toContain('<p>a b d')
+    // escaped punctuation in an address that is safe is the character itself
+    expect(html).toContain('<a href="https://example.org/a_b">e</a>')
+  })
+
   test('diagram code blocks are drawn, unless asked not to; a broken one shows why', () => {
     const src = '```mermaid\ngraph LR\n  A --> B\n```\n\n```plantuml\nA -> B\n```\n\n~~~dot\ndigraph { a -> b }\n~~~'
     expect(noSvg(md(src))).toBe('<figure class="md-diagram md-mermaid"><svg/></figure>\n<figure class="md-diagram md-plantuml"><svg/></figure>\n<figure class="md-diagram md-graphviz"><svg/></figure>')
