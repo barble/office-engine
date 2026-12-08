@@ -18,6 +18,8 @@ export interface PastedPara {
   level?: number
   /** `rich` only: a table, in place of a paragraph (`runs` is empty) */
   table?: PastedCell[][]
+  /** the table has lines between its cells (a `border` attribute or style) */
+  border?: boolean
 }
 
 /** a cell of a pasted table, with the paragraphs it holds */
@@ -25,6 +27,8 @@ export interface PastedCell {
   colSpan: number
   rowSpan: number
   paras: PastedPara[]
+  /** background color, '#rrggbb' (`bgcolor`, `background-color`) */
+  fill?: string
 }
 
 /** `rich` only: pictures are runs with the data: URL as `target` (size 0 when the HTML gives none) */
@@ -46,7 +50,8 @@ interface HElement extends HNode {
   getAttribute(name: string): string | null
 }
 
-type Ctx = RunStyle & { href?: string; fontName?: string }
+/** `box`: the background of the box the text is in, which is not the text's (`layout`): given to text too light to read without it */
+type Ctx = RunStyle & { href?: string; fontName?: string; box?: string }
 
 const BLOCK = new Set(['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'TR', 'BLOCKQUOTE', 'PRE', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'UL', 'OL', 'TABLE', 'TBODY', 'THEAD', 'DL', 'DT', 'DD', 'FIGURE'])
 const SKIP = new Set(['SCRIPT', 'STYLE', 'HEAD', 'TITLE', 'META', 'LINK', 'NOSCRIPT', 'TEMPLATE'])
@@ -139,8 +144,18 @@ function styleOf(el: HElement, base: Ctx): Ctx {
   return s
 }
 
-function toRun(text: string, c: Ctx): Inline {
-  const { href, fontName, ...rest } = c
+/** whether a color is too light to read on a white page */
+function light(color: string | undefined): boolean {
+  const m = color && /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color)
+  if (!m) return false
+  const [r, g, b] = [m[1], m[2], m[3]].map((h) => parseInt(h, 16) / 255)
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.75
+}
+
+function toRun(text: string, c0: Ctx): Inline {
+  // (light text on a box's dark background keeps that background, or it would not be seen)
+  const c: Ctx = c0.box && !c0.hl && light(c0.color) && !light(c0.box) ? { ...c0, hl: c0.box } : c0
+  const { href, fontName, box: _box, ...rest } = c
   const s: RunStyle = { ...rest }
   if (fontName) s.font = cssFont(fontName)
   const d: RunSet = {}
@@ -184,16 +199,51 @@ function lengthPt(v: string | null | undefined): number {
   return m ? Math.round(Number(m[1]) * (m[2]?.toLowerCase() === 'pt' ? 1 : 0.75) * 10) / 10 : 0
 }
 
+/** whether a style gives its element a border: a `border` that is not none, hidden or of no width ("0", "0px") */
+function styledBorder(style: string): boolean {
+  // (the last one said is the one that holds)
+  const value = [...style.matchAll(/(?:^|;)\s*border\s*:\s*([^;]*)/gi)].at(-1)?.[1].trim()
+  if (!value) return false
+  return !value.split(/\s+/).some((part) => /^(?:none|hidden|(?:0+(?:\.0*)?|\.0+)[a-z%]*)$/i.test(part))
+}
+
 /**
  * Converts HTML (clipboard from Word, Google Docs, web pages; .html files) into paragraphs of formatted runs (`dom`: false reads it with the light parser also where DOMParser exists, as the worker does).
  * `rich` (the clipboard): data: pictures come out as picture runs and, with `tables`, tables as `table` paragraphs; else a table is flattened to tab-separated lines and pictures are left out.
+ * `layout` (a mail message): a table of one column that holds tables lays the page out (a newsletter's): its cells come
+ * one after the other, the tables in them as tables; the background of a block (a cell, a box) is not the text's
  */
-export function htmlToParas(html: string, dom = true, rich?: { tables: boolean }): PastedPara[] {
+export function htmlToParas(html: string, dom = true, rich?: { tables: boolean; layout?: boolean }): PastedPara[] {
   const body: HNode = dom && typeof DOMParser !== 'undefined' ? new DOMParser().parseFromString(html, 'text/html').body : parseHtml(html)
-  return convert(body, {}, !!rich, !!rich?.tables)
+  return convert(body, {}, !!rich, !!rich?.tables, !!rich?.layout)
 }
 
-function convert(root: HNode, base: Ctx, rich: boolean, tables: boolean): PastedPara[] {
+/** elements whose background is a box's, not the text's (`layout`) */
+const BOXES = new Set([...BLOCK, 'TD', 'TH', 'TFOOT', 'CENTER', 'BODY', 'HTML', 'MAIN', 'NAV', 'ASIDE'])
+
+/** the style of an element; with `layout`, the background of a box is left to the box */
+function styleIn(el: HElement, base: Ctx, layout: boolean): Ctx {
+  const s = styleOf(el, base)
+  if (layout && BOXES.has(el.tagName) && s.hl !== base.hl) {
+    s.box = s.hl ?? s.box
+    s.hl = base.hl
+  }
+  return s
+}
+
+/** whether an element has one of these inside it */
+const holds = (el: HElement, tags: Set<string>): boolean => Array.from(el.childNodes).some((k) => k.nodeType === 1 && (tags.has((k as HElement).tagName) || holds(k as HElement, tags)))
+const TABLES = new Set(['TABLE'])
+const SHOWN = new Set(['TABLE', 'IMG'])
+
+/**
+ * A table that lays a page out (`layout`): one that holds tables, and has one column of content (cells left empty for
+ * margins apart). Its rows are taller than a page more often than not: they are read as the content they hold.
+ */
+const laysOut = (table: HElement): boolean =>
+  holds(table, TABLES) && tableRows(table).every((tr) => cellsOf(tr).filter((td) => textOf(td).trim() || holds(td, SHOWN)).length <= 1)
+
+function convert(root: HNode, base: Ctx, rich: boolean, tables: boolean, layout = false): PastedPara[] {
   const out: PastedPara[] = []
   let cur: PastedPara | null = null
   const para = (props: Partial<PastedPara> = {}) => {
@@ -242,15 +292,26 @@ function convert(root: HNode, base: Ctx, rich: boolean, tables: boolean): Pasted
       }
       if (el.tagName === 'TABLE' && tables) {
         cur = null
-        out.push({ runs: [], table: tableOf(el, c, rich) })
+        if (layout && laysOut(el)) {
+          const tc = styleIn(el, c, true)
+          for (const tr of tableRows(el)) {
+            for (const cell of cellsOf(tr)) {
+              walk(cell, styleIn(cell, styleIn(tr, tc, true), true), list, depth, pre)
+              cur = null
+            }
+          }
+          continue
+        }
+        const border = /^\s*[1-9]/.test(el.getAttribute('border') ?? '') || styledBorder(el.getAttribute('style') ?? '')
+        out.push({ runs: [], table: tableOf(el, c, rich, layout), ...(border ? { border } : {}) })
         continue
       }
       if (el.tagName === 'TD' || el.tagName === 'TH') {
         if (cur && (cur as PastedPara).runs.length) (cur as PastedPara).runs.push(toRun('\t', c))
-        walk(el, styleOf(el, c), list, depth, pre)
+        walk(el, styleIn(el, c, layout), list, depth, pre)
         continue
       }
-      const st = styleOf(el, c)
+      const st = styleIn(el, c, layout)
       if (BLOCK.has(el.tagName)) {
         const isList = el.tagName === 'UL' || el.tagName === 'OL'
         const nextList = el.tagName === 'UL' ? 'bullet' : el.tagName === 'OL' ? 'number' : list
@@ -290,7 +351,7 @@ function convert(root: HNode, base: Ctx, rich: boolean, tables: boolean): Pasted
 }
 
 /** the rows of a table (its TR elements, not those of tables inside its cells) */
-function tableOf(table: HElement, c: Ctx, rich: boolean): PastedCell[][] {
+function tableRows(table: HElement): HElement[] {
   const rows: HElement[] = []
   const find = (n: HNode) => {
     for (const k of Array.from(n.childNodes)) {
@@ -301,16 +362,20 @@ function tableOf(table: HElement, c: Ctx, rich: boolean): PastedCell[][] {
     }
   }
   find(table)
+  return rows
+}
+
+const cellsOf = (tr: HElement): HElement[] => Array.from(tr.childNodes).filter((k): k is HElement => k.nodeType === 1 && ((k as HElement).tagName === 'TD' || (k as HElement).tagName === 'TH'))
+
+function tableOf(table: HElement, c: Ctx, rich: boolean, layout = false): PastedCell[][] {
   const span = (el: HElement, name: string, max: number) => Math.max(1, Math.min(max, parseInt(el.getAttribute(name) ?? '1', 10) || 1))
-  const tc = styleOf(table, c)
-  return rows.map((tr) =>
-    Array.from(tr.childNodes)
-      .filter((k) => k.nodeType === 1 && ((k as HElement).tagName === 'TD' || (k as HElement).tagName === 'TH'))
-      .map((k) => {
-        const el = k as HElement
-        // a table inside a cell comes out as lines of text
-        return { colSpan: span(el, 'colspan', 64), rowSpan: span(el, 'rowspan', 1000), paras: convert(el, styleOf(el, tc), rich, false) }
-      }),
+  const tc = styleIn(table, c, layout)
+  return tableRows(table).map((tr) =>
+    cellsOf(tr).map((el) => {
+      const fill = hex(el.style.backgroundColor) ?? hex(el.getAttribute('bgcolor')) ?? hex(tr.style.backgroundColor) ?? hex(tr.getAttribute('bgcolor'))
+      // a table inside a cell comes out as lines of text
+      return { colSpan: span(el, 'colspan', 64), rowSpan: span(el, 'rowspan', 1000), paras: convert(el, styleIn(el, tc, layout), rich, false, layout), ...(fill ? { fill } : {}) }
+    }),
   )
 }
 
