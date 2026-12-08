@@ -423,6 +423,7 @@ export class Engine {
   private forget() {
     this.pkg = this.kind = this.docx = this.xlsx = this.xlsxEd = this.pptx = this.pdfFile = this.xcollab = this.pcollab = undefined
     this.plainText = this.original = this.mail = null
+    this.warned.clear()
   }
 
   private need<T>(v: T | undefined): T {

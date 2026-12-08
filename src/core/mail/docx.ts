@@ -19,6 +19,8 @@ interface Ctx {
   locale?: string
   /** attachments a body shows (its pictures): not listed */
   shown: Set<MailAttachment>
+  /** false: the document cannot hold pictures (the parts around an RTF body): cid: ones are not drawn, and stay listed */
+  pictures?: false
 }
 
 /** the label of an Outlook item that is not a plain message */
@@ -134,7 +136,7 @@ function htmlBody(html: string, attachments: MailAttachment[], ctx: Ctx): { para
   }
   const byUrl = new Map<string, MailAttachment>()
   const resolved = html.replace(/(<img\b[^>]*?\bsrc\s*=\s*)(["']?)([^"'\s>]+)\2/gi, (all, pre: string, _q: string, src: string) => {
-    if (/^(?:data:|https?:|\/\/)/i.test(src)) return all
+    if (ctx.pictures === false || /^(?:data:|https?:|\/\/)/i.test(src)) return all
     let a: MailAttachment | undefined
     try {
       a = find(src)
@@ -244,7 +246,8 @@ export async function mailToDocx(msg: MailMessage, texts: MailTexts, locale?: st
   const only = msg.body.length === 1 ? msg.body[0] : null
   if (only && 'rtf' in only) {
     // Outlook rich text: the RTF converted, the header and the attached messages around it (direct formatting only)
-    const rest = msg.attachments.flatMap((a) => (a.message ? [{ runs: [], after: 12 } as ImportPara, ...messageParas(a.message, ctx, 1)] : []))
+    const around: Ctx = { ...ctx, pictures: false }
+    const rest = msg.attachments.flatMap((a) => (a.message ? [{ runs: [], after: 12 } as ImportPara, ...messageParas(a.message, around, 1)] : []))
     const before = parasXml(headParas(msg, ctx, 0, 0))
     try {
       const docx = await rtfToDocx(only.rtf, { before, after: parasXml(rest) })

@@ -610,6 +610,8 @@ class BodyWriter {
   readonly nums: ('bullet' | 'number')[] = []
   /** code paragraph styles by language: their ids */
   readonly codeIds = new Map<string, string>()
+  /** an equation was written (the document declares Office Math) */
+  math = false
 
   /** `areaW` × `areaH`: the text area in px; `rels`: false for a body put in another document (no links, pictures or lists, which need its parts) */
   constructor(private areaW: number, private areaH: number, private rels = true) {}
@@ -631,12 +633,18 @@ class BodyWriter {
   blocks(paras: ImportPara[], width = this.areaW): string {
     let prevList: 'bullet' | 'number' | undefined
     let body = ''
+    let table = false
     for (const p of paras) {
       if (p.table) {
+        // (a table of no rows is none: Word refuses one; two tables in a row are kept apart, or Word makes them one)
+        if (!p.table.rows.length) continue
+        if (table) body += '<w:p><w:pPr><w:spacing w:after="0" w:line="120" w:lineRule="exact"/></w:pPr></w:p>'
         body += this.table(p.table, width)
         prevList = undefined
+        table = true
         continue
       }
+      table = false
       let pPr = ''
       const list = this.rels ? p.list : undefined
       if (p.code !== undefined) pPr += `<w:pStyle w:val="${this.codeId(p.code)}"/>`
@@ -675,6 +683,11 @@ class BodyWriter {
   }
 
   private run(r: ImportRun, width: number): string {
+    if (r.math) {
+      // (a body for another document has no Office Math namespace: its TeX as text)
+      if (!this.rels) return runXml({ text: r.math.delim + r.math.tex + r.math.delim, set: r.set })
+      this.math = true
+    }
     const pic = r.picture
     if (!pic) return runXml(r)
     if (!this.rels || !PICTURE_TYPES[pic.ext] || !(pic.w > 0) || !(pic.h > 0)) return ''
@@ -766,7 +779,8 @@ export function parasToDocx(paras: ImportPara[], opts: DocxOptions = {}): Promis
   const body = out.blocks(paras) || '<w:p/>'
   const { links, media, nums, codeIds } = out
   // equations (TeX math): Office Math, with the TeX in attributes Word is told it may ignore
-  const math = paras.some((p) => p.runs.some((r) => r.math)) ? ` xmlns:m="${M_NS}" xmlns:mc="${MC_NS}" xmlns:oe="${OE_NS}" mc:Ignorable="oe"` : ''
+  // (wherever one is: a table cell too)
+  const math = out.math ? ` xmlns:m="${M_NS}" xmlns:mc="${MC_NS}" xmlns:oe="${OE_NS}" mc:Ignorable="oe"` : ''
   const sect = `<w:sectPr>${opts.landscape ? '<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>' : '<w:pgSz w:w="12240" w:h="15840"/>'}<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>`
   const styles =
     `${XML}<w:styles xmlns:w="${W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault>` +

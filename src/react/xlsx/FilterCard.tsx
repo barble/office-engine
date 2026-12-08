@@ -80,6 +80,8 @@ export function FilterCard(props: {
       onPaste={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         e.stopPropagation()
+        // (a key of a composition, the Enter that ends it, is the input method's: it neither filters nor closes)
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return
         if (e.key === 'Escape') {
           e.preventDefault()
           props.onClose()
