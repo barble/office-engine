@@ -353,13 +353,15 @@ import { IconsProvider, XlsxView } from '@p10node/office-engine'
 
 ### UI texts
 
-Viewer UI texts (titles, labels, menu entries, placeholders, dialogs, toasts, status lines such as "Page 1 of 5") come from one typed table, `Strings`, with the exceptions listed below. Only English UI texts with US spelling are included in the default viewer and standalone embed bundle. German is a separate optional import with standard German spelling and `de-DE` number/date formatting (for example `1.234.567,89`):
+Viewer UI texts (titles, labels, menu entries, placeholders, dialogs, toasts, status lines such as "Page 1 of 5") come from one typed table, `Strings`, with the exceptions listed below. Only English UI texts with US spelling are included in the default viewer and standalone embed bundle. German and Simplified Chinese are separate optional imports: German uses standard German spelling with `de-DE` number/date formatting (for example `1.234.567,89`):
 
 ```tsx
 import { DocViewer } from '@p10node/office-engine'
 import { de } from '@p10node/office-engine/locales/de'
+import { zhCn } from '@p10node/office-engine/locales/zh-cn'
 
-<DocViewer src={file} strings={de} />
+<DocViewer src={file} strings={de} />     // German
+<DocViewer src={file} strings={zhCn} />   // Simplified Chinese
 ```
 
 The locale module is included only when your app imports it. The German table uses standard German spelling and `de-DE` formatting and numeric input. `locale="de-DE"` alone changes number/date formatting and numeric input while keeping English UI texts; it does not load German. With no table or formatting override, dates and grouped counts retain the browser's locale. Page/slide numbers, measurements, file sizes and zoom labels retain ASCII digits and a decimal point, as before. An explicit formatting tag applies to all of these displays. The English labels now use singular forms for counts of one. Sheet counts and paste limits use the active formatting locale or the browser default. Zoom percentages use Intl rounding, which can differ at exact halves.
@@ -414,7 +416,7 @@ const britishOverrides: StringsOverride = {
 
 The same overrides work with `StringsProvider`, `mount()` and the web component's `strings` property. The example changes only those two labels; other text keeps the US English defaults. Override any other regional differences you need.
 
-For a complete language of your own, pass a `Strings` table as `strings`. Starting from `en` (or `de`) keeps untranslated entries as fallbacks; the following example only translates Cancel. Replace the remaining entries to complete the translation:
+For a complete language of your own, pass a `Strings` table as `strings`. Starting from `en` (or `de` / `zhCn`) keeps untranslated entries as fallbacks; the following example only translates Cancel. Replace the remaining entries to complete the translation:
 
 ```ts
 import { en, type Strings } from '@p10node/office-engine'
@@ -423,7 +425,7 @@ export const fr: Strings = { ...en, locale: 'fr-FR', common: { ...en.common, can
 // <DocViewer src={file} strings={fr} />
 ```
 
-A host can keep its own language tables in its app and pass them through `strings`; no engine registration is needed. A new optional package locale follows the German entry: add its typed table, a `src/locales/<code>.ts` entry and the corresponding build/package export. Locale parity tests check complete keys and nonempty texts.
+A host can keep its own language tables in its app and pass them through `strings`; no engine registration is needed. A new optional package locale follows the German and Chinese entries: add its typed table, a `src/locales/<code>.ts` entry and the corresponding build/package export. Locale parity tests check complete keys and nonempty texts.
 
 For vanilla embeds, pass the same optional table to `mount(el, { src, strings: de })` or assign it to the web component:
 
@@ -583,6 +585,13 @@ await doc.call('xlsx.set', 0, [{ r: 5, c: 1, input: '1.234,5' }], { locale: 'de-
 const clip = await doc.call('xlsx.copy', 0, { r0: 0, c0: 0, r1: 9, c1: 2 })   // cells as they are (values, formats, formulas) + `text` for the clipboard
 await doc.call('xlsx.sheetOp', 0, { op: 'paste', range: { r0: 20, c0: 0, r1: 29, c1: 2 }, cells: clip.cells, from: { sheet: clip.sheet, r0: 0, c0: 0 } })
 await doc.call('xlsx.sheetOp', 0, { op: 'clear', range: { r0: 0, c0: 3, r1: 1048575, c1: 3 } })   // a whole column, every row of it
+await doc.call('xlsx.sheetOp', 0, { op: 'validate', range: { r0: 1, c0: 1, r1: 99, c1: 1 }, rule: { values: ['Red', 'Green'] } }) // B2:B100 take a value of a list (`rule: { source: 'Lists!$A$1:$A$9' }`: held by cells; `strict: false`: others too; `rule: null` takes the validation off)
+await doc.call('xlsx.listValues', 0, 1, 1) // { values, inputs, capped? }: the list of B2 as shown, and what `xlsx.set` takes for each
+await doc.call('xlsx.set', 0, [{ r: 1, c: 1, input: 'Pink' }], { validate: true }) // as typed by a person: fails with the message of the list that does not take it (without `validate` every value goes in)
+await doc.call('xlsx.sheetOp', 0, { op: 'filter', range: { r0: 0, c0: 0, r1: 99, c1: 3 } })       // the sheet's filter over A1:D100 (row 1 is its header); `range: null` takes it off
+await doc.call('xlsx.sheetOp', 0, { op: 'filterBy', col: 1, shown: ['Red', ''] })               // column B shows the rows of "Red" and of blank cells; `shown: null` clears it
+const list = await doc.call('xlsx.filterValues', 0, 1) // { values, shown, capped?, other? }: what column B shows in the rows the other columns let through, and what is checked
+// the filter of a sheet comes with `xlsx:progress` once it is read, and with `layout` of every edit result: `filter: { range, cols } | null`
 await doc.call('xlsx.import', 0, csvFile, { name: 'cities' }) // a new sheet after sheet 0 with the rows of a CSV / TSV, streamed in when loaded
 await doc.call('xlsx.text', 0, ',') // the sheet as CSV (a Blob; '\t' for TSV), the values as shown
 // open(src, { residentCells: 12_000_000 }): cells of a CSV / TSV kept in memory; the other rows are read from the file as they are shown

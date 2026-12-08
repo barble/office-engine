@@ -14,8 +14,8 @@ export type PBookOp =
   | { op: 'duplicate'; path: string }
 
 export type XOp =
-  /** `locale`: the tag numbers were typed in, for every replica to read them alike (left out: a decimal point) */
-  | { t: 'set'; id: string; sheet: string; cells: CellInput[]; locale?: string }
+  /** `locale`: the tag numbers were typed in, for every replica to read them alike (left out: a decimal point); `validate`: to be checked here before it is shared, never sent */
+  | { t: 'set'; id: string; sheet: string; cells: CellInput[]; locale?: string; validate?: boolean }
   | { t: 'fmt'; id: string; sheet: string; range: Range; patch: FmtPatch }
   /** `name`: the sheet's name where the operation was made, for rows / columns inserted or deleted (formulas typed meanwhile elsewhere read it by that name) */
   | { t: 'sheet'; id: string; sheet: string; op: SheetOp; name?: string }
@@ -75,7 +75,8 @@ function shiftSheetOp(op: SheetOp, axis: 'row' | 'col', at: number, n: number): 
     case 'merge':
     case 'unmerge':
     case 'clear':
-    case 'fill': {
+    case 'fill':
+    case 'validate': {
       const range = shiftRange(op.range, axis, at, n)
       return range ? { ...op, range } : null
     }
@@ -95,6 +96,20 @@ function shiftSheetOp(op: SheetOp, axis: 'row' | 'col', at: number, n: number): 
       // the order it carries is of the rows it had: with rows added or taken inside the range it is sorted again
       const order = op.order && range.r1 - range.r0 === op.range.r1 - op.range.r0 ? op.order : undefined
       return { ...op, range, col, order }
+    }
+    case 'filter': {
+      if (!op.range) return op
+      const range = shiftRange(op.range, axis, at, n)
+      // (without its header row it is no filter)
+      if (!range || (axis === 'row' && n < 0 && op.range.r0 >= at && op.range.r0 < at - n)) return null
+      return { ...op, range }
+    }
+    case 'filterBy': {
+      const col = axis === 'col' ? shiftIdx(op.col, at, n) : op.col
+      if (col === null) return null
+      // the rows it says to hide are counted in the filter as it was: with rows added or taken, the cells say which
+      const { hidden: _h, ...rest } = op
+      return axis === 'row' ? { ...rest, col } : { ...op, col }
     }
     case 'hideRows':
     case 'hideCols': {
@@ -143,6 +158,11 @@ function mapFormulas(op: XOp, fn: (f: string) => string): XOp {
     )
     return changed ? { ...op, op: { ...op.op, cells } } : op
   }
+  // the cells a list names
+  if (op.t === 'sheet' && op.op.op === 'validate' && op.op.rule?.source !== undefined) {
+    const source = fn(op.op.rule.source.replace(/^\s*=/, ''))
+    return source === op.op.rule.source ? op : { ...op, op: { ...op.op, rule: { ...op.op.rule, source } } }
+  }
   return op
 }
 
@@ -184,9 +204,17 @@ function overSort(op: XOp, range: Range, order: number[]): XOp {
   return op
 }
 
+const refilters = (o: SheetOp) => o.op === 'filter' || o.op === 'filterBy' || o.op === 'sort'
+
 /** `op` adjusted to apply after `prior` (deterministic) */
 export function transformX(op: XOp, prior: XOp): XOp | null {
   if (op.t === 'comment') return transformComment(op, prior)
+  // The rows a filter hid where it was made are not those of both filters, nor of the rows sorted: every replica works them
+  // out from the cells.
+  if (prior.t === 'sheet' && refilters(prior.op) && op.t === 'sheet' && op.sheet === prior.sheet && op.op.op === 'filterBy' && op.op.hidden) {
+    const { hidden: _h, ...rest } = op.op
+    op = { ...op, op: rest }
+  }
   if (prior.t === 'sheet' && prior.op.op === 'sort' && prior.op.order && 'sheet' in op && op.sheet === prior.sheet) return overSort(op, prior.op.range, prior.op.order)
   if (prior.t === 'book') {
     if (prior.op.op === 'delete' && 'sheet' in op && op.sheet === prior.op.path) return null
@@ -285,7 +313,8 @@ export function footprint(op: XOp): { sheet: string; range: Range } | null {
       return { sheet: op.sheet, range: op.at ? { r0: op.at.r, c0: op.at.c, r1: op.at.r, c1: op.at.c } : ALL }
     case 'sheet': {
       const o = op.op
-      if ('range' in o) return { sheet: op.sheet, range: o.range }
+      // (a filter operation shows and hides rows of the sheet's filter, wherever it is: the whole sheet)
+      if ('range' in o && o.range && o.op !== 'filter') return { sheet: op.sheet, range: o.range }
       if (o.op === 'hideRows') return { sheet: op.sheet, range: { ...ALL, r0: o.a, r1: o.b } }
       if (o.op === 'hideCols') return { sheet: op.sheet, range: { ...ALL, c0: o.a, c1: o.b } }
       if (o.op === 'colWidth') return { sheet: op.sheet, range: { ...ALL, c0: o.c0, c1: o.c1 } }
@@ -299,9 +328,17 @@ export function footprint(op: XOp): { sheet: string; range: Range } | null {
 
 const overlap = (a: Range, b: Range) => a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1
 
+/**
+ * A filter or a sort that does not say its rows (there are too many to say): they are worked out from the cells where
+ * it is applied, also from those of other sheets its formulas read.
+ */
+const fromCells = (o: XOp) => o.t === 'sheet' && ((o.op.op === 'filterBy' && !o.op.hidden) || (o.op.op === 'sort' && !o.op.order))
+
 /** whether remote ops interact with pending local ones (→ rebase) */
 export function conflictsX(pending: XOp[], remote: XOp[]): boolean {
   if (remote.some((o) => isStructural(o) || o.t === 'revert')) return true
+  // the same cells everywhere: those the room has, without what is typed here and not sequenced yet
+  if (pending.some(fromCells) || remote.some(fromCells)) return true
   // the same comment set on both sides: the one sequenced first is applied first everywhere
   const cids = new Set(pending.flatMap((o) => (o.t === 'comment' ? [o.cid] : [])))
   if (remote.some((o) => o.t === 'comment' && cids.has(o.cid))) return true

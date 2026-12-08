@@ -103,6 +103,7 @@ const P = {
   rotDown90: <path d="M19 5v14M7 6l8 3-8 3M9.5 11V7M13 17l-2 2-2-2M11 19v-6" />,
   sortAZ: <path d="M7 4v16M4 17l3 3 3-3M13 11l2.5-7 2.5 7M13.7 9h3.6M13 14h5l-5 6h5" />,
   sortZA: <path d="M7 4v16M4 17l3 3 3-3M13 4h5l-5 6h5M13 20l2.5-7 2.5 7M13.7 18h3.6" />,
+  filter: <path d="M4 5h16l-6.5 7.5V19l-3-1.5v-5z" />,
   gridlines: <path d="M4 4h16v16H4zM4 9.3h16M4 14.6h16M9.3 4v16M14.6 4v16" />,
   lineStyle: <path d="M4 6h16M4 12h16M4 18h3M10 18h4M17 18h3" strokeWidth={2} />,
   paint: <path d="M5 4h11v5H5zM16 6.5h3v5l-7 1.5v3M11 16h2v5h-2z" />,
@@ -162,6 +163,7 @@ const P = {
   present: <path d="M7 4l13 8-13 8z" />,
   sheetAdd: <path d="M12 5v14M5 12h14" />,
   replace: <path d="M4 8h15l-3.5-3.5M20 16H5l3.5 3.5" />,
+  validation: <path d="M4 6h10M4 12h6M4 18h6M13.5 15.5l2.5 2.5 4.5-5.5" />,
 } satisfies Record<string, ReactNode>
 
 /** the name of one of the viewer's icons */

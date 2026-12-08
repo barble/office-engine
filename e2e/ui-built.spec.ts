@@ -51,7 +51,7 @@ test('built UI inherits German through formatting-only locales and defined compo
 test('built entries can be imported where there is no DOM (a server rendering the page): nothing throws, no element is registered', async () => {
   // (this process has no DOM: what a server importing the package sees)
   expect(typeof HTMLElement).toBe('undefined')
-  for (const entry of ['index.js', 'core.js', 'collab.js', 'locales/de.js', 'embed.js']) {
+  for (const entry of ['index.js', 'core.js', 'collab.js', 'locales/de.js', 'locales/zh-cn.js', 'embed.js']) {
     const m = await import(`${packageRoot}/dist/${entry}`)
     expect([entry, Object.keys(m).length > 0]).toEqual([entry, true])
   }

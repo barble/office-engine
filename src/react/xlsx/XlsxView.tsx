@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MutableRefObject, type ReactNode } from 'react'
-import type { BookOp, CellDetail, CellLink, ClipCell, CellInput, CellOut, FindMatch, FindOptions, FmtPatch, Merge, Range, SheetOp, SheetProgress, TextRun, WorkbookMeta, XlsxClip, XlsxEditResult } from '../../core/xlsx/types'
+import type { BookOp, CellDetail, CellLink, CellValidation, ClipCell, CellInput, CellOut, FilterValues, FindMatch, FindOptions, FmtPatch, ListValues, Merge, Range, SheetFilter, SheetOp, SheetProgress, TextRun, WorkbookMeta, XlsxClip, XlsxEditResult } from '../../core/xlsx/types'
+import { TABLE_FILTER } from '../../core/xlsx/types'
 import { parseTsv, shiftedClip, tsvCell } from '../../core/xlsx/clip'
 import { colName, MAX_ROWS } from '../../core/xlsx/workbook'
 import { detectSeparator, parseCsv } from '../../core/convert'
@@ -18,11 +19,14 @@ import { ContextMenu, MOD, type MenuItem } from '../common/ContextMenu'
 import { ConfirmDialog, Toast } from '../common/Dialog'
 import { FindBar } from '../docx/FindBar'
 import { XlsxToolbar, type MergeMode } from './XlsxToolbar'
+import { FilterCard, FILTER_CARD_W } from './FilterCard'
 import { Btn, Icon } from '../edit/Toolbar'
 import { findLinks, safeHref, type TextLink } from '../../core/url'
 import { useLocale } from '../common/locale'
 import { numberText } from '../../core/number-input'
 import { Axis } from './axis'
+import { ListCard, ValidationDialog } from './Validation'
+import { LIST_REFUSED } from '../../core/xlsx/validation'
 import { drawingBox, drawingEl, drawingExtent, useSheetDrawings } from './drawings'
 import { fitNumber, fontPx, forgetWidths } from './fit'
 import { useDocFonts } from '../common/fonts'
@@ -71,6 +75,8 @@ class SheetState {
   rowAxis = new Axis(20)
   colAxis = new Axis(64)
   merges: Merge[] = []
+  /** the sheet's filter: its cells, the columns with a criterion */
+  filter: SheetFilter | null = null
   /** the columns that have a format of their own: [first, last, style index] */
   colStyles: [number, number, number][] = []
   frozen = { rows: 0, cols: 0 }
@@ -216,6 +222,7 @@ class XlsxStore {
     s.rows = Math.max(s.rows, p.rows)
     s.cols = Math.max(s.cols, p.cols)
     if (p.merges) s.merges = p.merges
+    if (p.filter !== undefined) s.filter = p.filter
     if (p.error) s.error = p.error
     s.done = p.done
     this.emit()
@@ -300,6 +307,7 @@ class XlsxStore {
       s.colStyles = colStylesOf(l.colInfo)
       for (const [r, px] of l.rowSizes) s.rowAxis.set(r, px)
       s.merges = l.merges ?? []
+      if (l.filter !== undefined) s.filter = l.filter
       s.frozen = l.frozen ?? s.frozen
       if (l.gridLines !== undefined) s.gridLines = l.gridLines
       s.rows = l.rows
@@ -732,6 +740,9 @@ function openable(l: CellLink): string | undefined {
 /** the width of the card of a cell's links */
 const LINK_CARD_W = 340
 
+/** height the list of a cell's values takes at most (px): past it, it scrolls */
+const LIST_CARD_H = 240
+
 /**
  * The links of the selected cell, under it (as in Google Sheets): each opens (a web page in a new tab, a mail to
  * write, a place in the workbook), and is copied; a link of the text or of a formula is edited with the cell. No icon
@@ -820,6 +831,8 @@ interface EditState {
   bar: boolean
   /** 'enter': started by typing (arrows point / commit), 'edit': F2, double click, formula bar */
   mode: 'enter' | 'edit'
+  /** what the cell's list did not take, put back to be put right: entered again as it is, it is let go */
+  refused?: string
   caret: number
   caretEnd: number
   /** bump to push caret/focus into the input */
@@ -902,6 +915,15 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   const [ctx, setCtx] = useState<{ x: number; y: number } | null>(null)
   /** paint format: style index copied from the active cell, applied to the next selection */
   const [painter, setPainter] = useState<number | null>(null)
+  /** the list of the selected cell (its data validation) is open: its values once they are read, the one the keys are on */
+  const [listAt, setListAt] = useState<{ r: number; c: number; data?: ListValues; idx: number } | null>(null)
+  const list = listAt && listAt.r === act.r && listAt.c === act.c && !edit && !ctx ? listAt : null
+  useEffect(() => {
+    // (only when one is open: setting it draws the grid again, at every cell selected)
+    if (listAt) setListAt(null)
+  }, [sheet, act.r, act.c, !!edit]) // eslint-disable-line react-hooks/exhaustive-deps
+  /** the Data validation dialog: the cells it is for, the validation their first cell has */
+  const [ruleFor, setRuleFor] = useState<{ range: Range; had?: CellValidation } | null>(null)
   const afterDrag = useRef<(() => void) | null>(null)
   /** the fill handle being dragged: the cells it started from, and the cell it is over */
   const fillRef = useRef<{ src: Range; to?: { r: number; c: number } } | null>(null)
@@ -914,10 +936,14 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   const [findOpts, setFindOpts] = useState<FindOptions>({})
   const [matches, setMatches] = useState<FindMatch[]>([])
   const [toast, setToast] = useState<string | null>(null)
+  /** the filter column whose list is open, and its values once they are read */
+  const [filterAt, setFilterAt] = useState<{ col: number; data?: FilterValues } | null>(null)
   // A collaborator inserted or deleted rows / columns, or sorted rows: the selection and the cell being typed in stay
   // with their cells (typed on in its old place, the text would go to another record).
   const editNow = useRef(edit)
   editNow.current = edit
+  const sheetNow = useRef(sheet)
+  sheetNow.current = sheet
   const cellGone = str.xlsx.cellGone
   useEffect(
     () =>
@@ -1265,6 +1291,41 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       const right = colAxis.pos((m ? m.c1 : c) + 1)
       out.push(<div key={'cm' + id} className={'de-cm-mark' + (cmState.active === id ? ' on' : '')} style={{ left: right - ox - 8, top: rowAxis.pos(r) - oy }} />)
     }
+    // the sheet's filter: a button in each cell of its header row, marked where the column has a criterion
+    const flt = s.filter
+    if (flt && flt.range.r0 >= rr0 && flt.range.r0 <= rr1 && rowAxis.size(flt.range.r0) > 0) {
+      const fr0 = flt.range.r0
+      for (let c = Math.max(cc0, flt.range.c0); c <= Math.min(cc1, flt.range.c1); c++) {
+        const sz = Math.min(18, rowAxis.size(fr0) - 2, colAxis.size(c) - 2)
+        if (sz < 8) continue
+        const on = flt.cols.includes(c)
+        out.push(
+          <button
+            key={'flt' + c}
+            type="button"
+            tabIndex={-1}
+            data-filter-col={c}
+            className={'de-filter-btn' + (on ? ' on' : '') + (filterAt?.col === c ? ' open' : '')}
+            title={(on ? str.xlsx.filterColumnOn : str.xlsx.filterColumn)(colName(c))}
+            aria-label={(on ? str.xlsx.filterColumnOn : str.xlsx.filterColumn)(colName(c))}
+            aria-haspopup="dialog"
+            aria-expanded={filterAt?.col === c}
+            // (a view that cannot edit shows which columns are filtered: the filter is not its to set)
+            disabled={!editable}
+            style={{ left: colAxis.pos(c + 1) - ox - sz - 2, top: rowAxis.pos(fr0 + 1) - oy - sz - 2, width: sz, height: sz }}
+            // the button is not the cell under it: a click on it selects none, the keyboard stays with the grid
+            onMouseDown={(e) => {
+              e.stopPropagation()
+              e.preventDefault()
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onClick={() => (filterAt?.col === c ? closeFilter() : openFilter(c))}
+          >
+            <Icon name={on ? 'filter' : 'chevron'} size={Math.min(14, sz)} />
+          </button>,
+        )
+      }
+    }
     // collaborators' selections
     for (const p of peerSels) {
       const b = p.range
@@ -1462,9 +1523,13 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       if (res) store.edited()
       else store.emit()
       setDetailTick((t) => t + 1)
+      return true
     } catch (e) {
       console.error('[office-engine]', e)
-      setToast((e as Error).message)
+      const said = (e as Error).message
+      // (the file's own message is said as it is)
+      setToast(said === TABLE_FILTER ? str.xlsx.filterTable : said.endsWith(LIST_REFUSED) ? said.slice(0, -LIST_REFUSED.length) + str.xlsx.listRefused : said)
+      return false
     }
   }
 
@@ -1492,6 +1557,17 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     begin(current, current, 'edit')
   }
 
+  /** what was typed, written; a value the cell's list does not take is back in its cell, to be put right (Escape lets it go) */
+  const write = async (e: EditState, cells: CellInput[], range: Range) => {
+    if (await run(client.call('xlsx.set', e.sheet, cells, { ...typed, validate: true }))) return widen(range, e.sheet)
+    const no = await client.call('xlsx.refused', e.sheet, cells, typed).catch(() => null)
+    // (typing elsewhere by now, or gone to another sheet or out of the grid: not called back)
+    const at = (scrollRef.current?.getRootNode() as Document | ShadowRoot | undefined)?.activeElement
+    if (!no || e.refused === e.value || editNow.current || sheetNow.current !== e.sheet || !at || !scrollRef.current!.contains(at)) return
+    if (cells.length === 1) setSel({ ar: e.r, ac: e.c, fr: e.r, fc: e.c })
+    setEdit({ ...e, refused: e.value, caret: e.value.length, caretEnd: e.value.length, sync: e.sync + 1 })
+  }
+
   // Enter / Escape and the editor's blur all run before React re-renders: the first
   // one closes the edit, the blur that follows must neither write nor write twice
   const closed = useRef<EditState | null>(null)
@@ -1501,7 +1577,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     closed.current = e
     setEdit(null)
     const value = closeFormula(e.value)
-    if (value !== e.initial) lastRun.current = run(client.call('xlsx.set', e.sheet, [{ r: e.r, c: e.c, input: value }], typed)).then(() => widen({ r0: e.r, c0: e.c, r1: e.r, c1: e.c }, e.sheet))
+    if (value !== e.initial) lastRun.current = write(e, [{ r: e.r, c: e.c, input: value }], { r0: e.r, c0: e.c, r1: e.r, c1: e.c })
     if (e.sheet !== sheet) return backTo(e, move)
     if (move) moveBy(move[0], move[1], false)
     focusGrid()
@@ -1547,7 +1623,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
         cells.push({ r, c, input })
       }
     }
-    lastRun.current = run(client.call('xlsx.set', e.sheet, cells, typed)).then(() => widen(R, e.sheet))
+    lastRun.current = write(e, cells, R)
     if (e.sheet !== sheet) return backTo(e)
     focusGrid()
   }
@@ -1976,7 +2052,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       .then(async (data) => {
         if (local === null) await navigator.clipboard.writeText(data.text)
         store.clip = { text: local ?? data.text, data, cut }
-        if (cut) await sheetOp({ op: 'clear', range })
+        if (cut) await sheetOp({ op: 'clear', range, hidden: true })
       })
       .catch((err: Error) => setToast(local === null && err.name === 'NotAllowedError' ? str.xlsx.clipboardCopyBlocked : err.message))
   }
@@ -1985,6 +2061,29 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     if (edit) return
     const mod = e.metaKey || e.ctrlKey
     const k = e.key.toLowerCase()
+    if (list) {
+      // the list of the cell is open: the arrows walk it, Enter takes the value, Escape closes it
+      const n = list.data?.values.length ?? 0
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        if (n) setListAt({ ...list, idx: e.key === 'ArrowDown' ? Math.min(n - 1, list.idx + 1) : Math.max(0, list.idx - 1) })
+        return
+      }
+      if (e.key === 'Enter' || e.key === 'Escape') {
+        e.preventDefault()
+        if (e.key === 'Enter' && list.idx >= 0) pickList(list.idx)
+        else closeList()
+        return
+      }
+      // (any other key is the grid's; a modifier pressed alone is the start of one, as Alt of Alt+Down)
+      if (e.key !== 'Shift' && e.key !== 'Alt' && e.key !== 'Control' && e.key !== 'Meta') setListAt(null)
+    }
+    // Alt+Down on a cell that takes a value of a list opens the list (as in Excel)
+    if (editable && e.altKey && !mod && e.key === 'ArrowDown' && detail?.validation?.type === 'list') {
+      e.preventDefault()
+      openList()
+      return
+    }
     if (mod && k === 's') {
       e.preventDefault()
       void viewer.save()
@@ -2042,6 +2141,17 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     }
     if (e.key === 'Escape' && painter !== null) {
       setPainter(null)
+      return
+    }
+    if (editable && mod && e.shiftKey && !e.altKey && k === 'l') {
+      e.preventDefault()
+      void toggleFilter()
+      return
+    }
+    // Alt+Down on a header cell of the sheet's filter opens the list of its column (as in Excel)
+    if (editable && e.altKey && !mod && e.key === 'ArrowDown' && s.filter && act.r === s.filter.range.r0 && act.c >= s.filter.range.c0 && act.c <= s.filter.range.c1) {
+      e.preventDefault()
+      openFilter(act.c)
       return
     }
     if (e.key === 'Escape' && linkCard) setLinkOff(true)
@@ -2162,6 +2272,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
 
   const onMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return
+    if (listAt) setListAt(null)
     if ((e.target as HTMLElement).closest('[data-fill]') && !edit) {
       e.preventDefault()
       fillRef.current = { src: { ...rect } }
@@ -2278,6 +2389,37 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   })
 
   const sheetOp = (op: SheetOp) => run(client.call('xlsx.sheetOp', sheet, op))
+  /** opens the list of the selected cell: its values are read from the worker (the cells that hold them may be on another sheet) */
+  const openList = () => {
+    const { r, c } = act
+    setListAt({ r, c, idx: -1 })
+    setLinkOff(true)
+    client.call('xlsx.listValues', sheet, r, c).then(
+      // (the keys start on the value the cell holds)
+      (data) => setListAt((p) => (p && p.r === r && p.c === c && !p.data ? { ...p, data, idx: data.values.indexOf(String(store.row(sheet, r)?.find((x) => x[0] === c)?.[1] ?? '')) } : p)),
+      (e: Error) => {
+        setListAt(null)
+        setToast(e.message)
+      },
+    )
+  }
+  const closeList = () => {
+    setListAt(null)
+    focusGrid()
+  }
+  /** a value of the list goes into the cell as one typed there would (the list refuses none of its own) */
+  const pickList = (i: number) => {
+    const l = listAt
+    if (!l?.data || i < 0 || i >= l.data.inputs.length) return
+    closeList()
+    lastRun.current = run(client.call('xlsx.set', sheet, [{ r: l.r, c: l.c, input: l.data.inputs[i] }])).then(() => widen({ r0: l.r, c0: l.c, r1: l.r, c1: l.c }, sheet))
+  }
+  // (whole columns are given the list down to the last row; what it starts from is the rule of their first cell)
+  const openRules = async () => {
+    const range = fmtRange()
+    const first = await client.call('xlsx.cell', sheet, range.r0, range.c0).catch(() => undefined)
+    setRuleFor({ range, had: first?.validation })
+  }
   // the selection holds merged cells (it always covers them whole): Unmerge / toggle unmerges them all
   const merged = s.merges.some((m) => m.r0 >= rect.r0 && m.r1 <= rect.r1 && m.c0 >= rect.c0 && m.c1 <= rect.c1)
   const toggleMerge = () => merge(merged ? 'unmerge' : 'all')
@@ -2340,7 +2482,53 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     if (r1 <= r0) return
     void sheetOp({ op: 'sort', range: { r0, c0: R.c0, r1, c1: R.c1 }, col, desc })
   }
+  /** the sheet's filter: taken off when it has one, else put on the table around the selection (on the selection, when it is several rows) */
+  const toggleFilter = async () => {
+    closeFilter()
+    if (s.filter) return void sheetOp({ op: 'filter', range: null })
+    let range: Range = { ...rect }
+    if (range.r0 === range.r1) {
+      try {
+        const table = await client.call('xlsx.region', sheet, range)
+        range = oneCell ? table.range : { ...range, r1: Math.max(range.r1, table.range.r1) }
+      } catch (e) {
+        return setToast((e as Error).message)
+      }
+    }
+    void sheetOp({ op: 'filter', range })
+  }
+  const closeFilter = () => {
+    if (!filterAt) return
+    setFilterAt(null)
+    focusGrid()
+  }
+  /** opens the list of a filter column: the values are read from the worker (the rows not shown yet included) */
+  const openFilter = (col: number) => {
+    setFilterAt({ col })
+    setLinkOff(true)
+    client.call('xlsx.filterValues', sheet, col).then(
+      (data) => setFilterAt((p) => (p && p.col === col && !p.data ? { col, data } : p)),
+      (e: Error) => {
+        setFilterAt(null)
+        setToast(e.message)
+      },
+    )
+  }
+  /** the selected rows deleted: the ones the filter hides among them stay */
+  const deleteShown = async (f: Range) => {
+    const runs: [number, number][] = []
+    for (let r = rect.r0; r <= rect.r1; r++) {
+      if (r > f.r0 && r <= f.r1 && rowAxis.size(r) === 0) continue
+      const last = runs[runs.length - 1]
+      if (last && last[1] === r - 1) last[1] = r
+      else runs.push([r, r])
+    }
+    // (each is a step of Undo, which keeps 200)
+    if (runs.length > 100) return setToast(str.xlsx.filterDelete)
+    for (const [a, b] of runs.reverse()) await sheetOp({ op: 'deleteRows', at: a, n: b - a + 1 })
+  }
   const rowsOp = (k: string) => {
+    if (k === 'delRow' && s.filter) return void deleteShown(s.filter.range)
     const nr = rect.r1 - rect.r0 + 1
     const nc = rect.c1 - rect.c0 + 1
     const ops: Record<string, SheetOp> = {
@@ -2457,12 +2645,14 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       { label: merged ? str.table.unmerge : str.table.merge, icon: 'merge', sep: true, run: toggleMerge, disabled: single && !merged },
       { label: (single ? str.xlsx.sortSheetAsc : str.xlsx.sortRangeAsc)(colName(sel.ac)), icon: 'sortAZ', run: () => sortBy(false) },
       { label: (single ? str.xlsx.sortSheetDesc : str.xlsx.sortRangeDesc)(colName(sel.ac)), icon: 'sortZA', run: () => sortBy(true) },
+      { label: s.filter ? str.xlsx.filterOff : str.xlsx.filterOn, icon: 'filter', run: () => void toggleFilter() },
       { label: str.xlsx.fillDown, icon: 'down', hint: `${MOD}D`, run: () => void sheetOp({ op: 'fill', range: rect, dir: 'down' }), disabled: nr === 1 },
       { label: str.xlsx.fillRight, hint: `${MOD}R`, run: () => void sheetOp({ op: 'fill', range: rect, dir: 'right' }), disabled: nc === 1 },
       { label: str.xlsx.clearContents, icon: 'trash', hint: str.edit.delKey, sep: true, run: clearRange },
       { label: str.edit.clearFormat, icon: 'clear', hint: `${MOD}\\`, run: () => fmt({ clear: true }) },
       { label: str.xlsx.freezeAt(`${colName(sel.ac)}${sel.ar + 1}`), icon: 'freeze', sep: true, run: () => freeze('sel') },
       { label: str.xlsx.unfreeze, run: () => freeze('none'), disabled: !s.frozen.rows && !s.frozen.cols },
+      { label: str.xlsx.validation, icon: 'validation', sep: true, run: () => void openRules() },
     ]
     return items.filter((x): x is MenuItem => !!x)
   }
@@ -2696,6 +2886,77 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     }
   }
 
+  // the list the selected cell takes (its data validation): a button at the cell, the values under it
+  let listUi: ReactNode = null
+  const listRule = editable && !edit && !resizing && !fillTo && detail?.validation?.type === 'list' ? detail.validation : undefined
+  if (listRule) {
+    const b = cellBox(act.r, act.c)
+    const shown = b.x + b.w > HW + (act.c >= fc ? fw : 0) && b.x < size.w && b.y + b.h > HH + (act.r >= fr ? fh : 0) && b.y < size.h
+    if (shown) {
+      const sz = Math.max(14, Math.min(20, b.h))
+      // right of the cell, as Excel has it; inside its right edge where the view ends there
+      const bx = b.x + b.w + 3 + sz <= size.w ? b.x + b.w + 3 : b.x + b.w - sz - 1
+      const w = Math.max(120, Math.min(320, b.w + sz + 3, size.w - HW - 8))
+      const left = Math.max(HW, Math.min(b.x, size.w - w - 8))
+      const tall = Math.min(LIST_CARD_H, 10 + Math.max(1, list?.data?.values.length ?? 1) * 26)
+      const pos: CSSProperties = b.y + b.h + 2 + tall > size.h && b.y - HH > tall ? { left, bottom: size.h - b.y + 2 } : { left, top: b.y + b.h + 2 }
+      listUi = (
+        <>
+          {/* (a file can say to hide the button: the list still opens from the keyboard) */}
+          {listRule.dropdown !== false && (
+            <button
+              type="button"
+              tabIndex={-1}
+              className={'de-list-btn' + (list ? ' open' : '')}
+              title={`${str.xlsx.listOpen} (${MOD === '⌘' ? '⌥' : 'Alt+'}↓)`}
+              aria-label={str.xlsx.listOpen}
+              aria-haspopup="listbox"
+              aria-expanded={!!list}
+              style={{ left: bx, top: b.y + b.h - sz, width: sz, height: sz }}
+              // the button is not a cell: a click on it selects none, the keyboard stays with the grid
+              onMouseDown={(e) => {
+                e.stopPropagation()
+                e.preventDefault()
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onClick={() => (list ? closeList() : openList())}
+            >
+              <Icon name="chevron" size={Math.min(14, sz - 2)} />
+            </button>
+          )}
+          {list && <ListCard style={{ ...pos, width: w, maxHeight: LIST_CARD_H }} data={list.data} index={list.idx} onPick={pickList} />}
+        </>
+      )
+    }
+  }
+
+  // the list of a filter column: a card under its header cell
+  let filterCard: ReactNode = null
+  const fcol = filterAt && s.filter && filterAt.col >= s.filter.range.c0 && filterAt.col <= s.filter.range.c1 ? filterAt.col : undefined
+  // (the filter taken off, or its column deleted, by someone else: the list goes with it)
+  useEffect(() => {
+    if (filterAt && fcol === undefined) setFilterAt(null)
+  }, [filterAt, fcol])
+  if (fcol !== undefined && s.filter) {
+    const b = cellBox(s.filter.range.r0, fcol)
+    const w = Math.max(160, Math.min(FILTER_CARD_W, size.w - HW - 8))
+    const left = Math.max(HW, Math.min(b.x, size.w - w - 8))
+    const top = Math.max(HH, Math.min(b.y + b.h + 2, size.h - 120))
+    filterCard = (
+      <FilterCard
+        key={fcol}
+        style={{ left, top, width: w, maxHeight: Math.max(160, size.h - top - 8) }}
+        data={filterAt!.data}
+        onClose={closeFilter}
+        onApply={(shown) => {
+          setFilterAt(null)
+          focusGrid()
+          void sheetOp({ op: 'filterBy', col: fcol, shown })
+        }}
+      />
+    )
+  }
+
   return (
     <>
       <div className="de-fx">
@@ -2831,12 +3092,14 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
                 }}
               />
             )}
+            {listUi}
             {editing && assist && assistPos && (
               <div className="de-fassist-at" style={assistPos}>
                 {assist}
               </div>
             )}
             {linkCard}
+            {filterCard}
           </div>
         </div>
       </div>
@@ -2864,8 +3127,11 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
           onGridlines={() => void sheetOp({ op: 'gridlines', show: !s.gridLines })}
           onFunc={(fn) => (fn ? autoFn(fn) : void startEdit('='))}
           onSort={sortBy}
+          filtered={!!s.filter}
+          onFilter={() => void toggleFilter()}
           onRows={rowsOp}
           onFind={() => setFind((f) => ({ ...f, open: true, tick: f.tick + 1 }))}
+          onValidation={() => void openRules()}
         />
       )}
       {find.open && (
@@ -2903,6 +3169,17 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
               ))}
             </>
           }
+        />
+      )}
+      {ruleFor && (
+        <ValidationDialog
+          cells={`${colName(ruleFor.range.c0)}${ruleFor.range.r0 + 1}${ruleFor.range.r0 === ruleFor.range.r1 && ruleFor.range.c0 === ruleFor.range.c1 ? '' : `:${colName(ruleFor.range.c1)}${ruleFor.range.r1 + 1}`}`}
+          had={ruleFor.had}
+          onClose={() => {
+            setRuleFor(null)
+            focusGrid()
+          }}
+          onApply={(rule) => void sheetOp({ op: 'validate', range: ruleFor.range, rule })}
         />
       )}
       {toast && <Toast text={toast} onDone={() => setToast(null)} />}
