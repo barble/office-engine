@@ -260,11 +260,12 @@ class MsgReader {
     if (/^IPM\.Note\.(?:SMIME|Secure)(?!\.MultipartSigned)/i.test(itemClass)) {
       const p7m = msg.attachments.find((a) => a.data && (PKCS7.test(a.type.split(';')[0].trim()) || /\.p7m$/i.test(a.name)))
       const inside = p7m?.data ? signedContent(p7m.data) : null
-      if (inside) {
-        const signed = readEml(inside)
+      const signed = inside ? readEml(inside) : null
+      // (signed, but nothing in it to show: the item as it is, smime.p7m to be saved)
+      if (signed && (signed.body.length || signed.attachments.length)) {
         msg.body = signed.body
         msg.attachments = signed.attachments
-      } else msg.encrypted = true
+      } else if (!inside) msg.encrypted = true
     }
     return msg
   }
@@ -304,7 +305,7 @@ class MsgReader {
     if (this.cfb.has(inner)) {
       if (method === ATTACH_EMBEDDED_MSG && depth < MAX_DEPTH) {
         const message = this.read(inner + '/', depth + 1)
-        return { name: name || `${message.subject || 'message'}.msg`, type: 'application/vnd.ms-outlook', message, ...common }
+        return { name: name || fileName(`${message.subject || 'message'}.msg`), type: 'application/vnd.ms-outlook', message, ...common }
       }
       // an OLE object (a document Outlook shows as an object): not read
       return null

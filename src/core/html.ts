@@ -224,8 +224,10 @@ const BOXES = new Set([...BLOCK, 'TD', 'TH', 'TFOOT', 'CENTER', 'BODY', 'HTML', 
 /** the style of an element; with `layout`, the background of a box is left to the box */
 function styleIn(el: HElement, base: Ctx, layout: boolean): Ctx {
   const s = styleOf(el, base)
-  if (layout && BOXES.has(el.tagName) && s.hl !== base.hl) {
-    s.box = s.hl ?? s.box
+  if (layout && BOXES.has(el.tagName)) {
+    // (as `background-color`, or the `bgcolor` newsletters still write)
+    const own = s.hl !== base.hl ? s.hl : hex(el.getAttribute('bgcolor'))
+    if (own) s.box = own
     s.hl = base.hl
   }
   return s

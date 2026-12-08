@@ -117,6 +117,38 @@ describe('xlsx: filter', () => {
 
   const FILE = `<autoFilter ref="A1:C7"><filterColumn colId="1"><filters><filter val="Red"/></filters></filterColumn></autoFilter>`
 
+  test('the button of the open column closes its list; keys of an input method neither filter nor close it; a click on the formula bar keeps the keyboard there', async () => {
+    const v = await open()
+    await v.clickCell('A1')
+    await v.page.keyboard.press('ControlOrMeta+Shift+l')
+    await button(v, 1).waitFor()
+    // the same button twice: the list, then none (not closed and opened again)
+    await button(v, 1).click()
+    await card(v).locator('.de-filtercard-item').first().waitFor()
+    await button(v, 1).click()
+    await card(v).waitFor({ state: 'detached' })
+    await v.page.waitForTimeout(300)
+    expect(await card(v).count()).toBe(0)
+    // Enter and Escape that end a composition (Telex, pinyin) are the input method's
+    await button(v, 1).click()
+    await card(v).locator('.de-filtercard-item').first().waitFor()
+    await check(v, 'Red').click()
+    const search = card(v).locator('.de-filtercard-search')
+    await search.focus()
+    for (const key of ['Enter', 'Escape']) {
+      await search.evaluate((el, key) => el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, isComposing: true })), key)
+    }
+    await v.page.waitForTimeout(200)
+    expect(await card(v).count()).toBe(1)
+    expect(await rowsShown(v)).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    // a click on the formula bar closes the list, and the keyboard stays where it was put
+    await v.page.locator('.de-fx-input').click()
+    await card(v).waitFor({ state: 'detached' })
+    await v.page.waitForTimeout(200)
+    expect(await v.page.evaluate(() => document.activeElement?.classList.contains('de-fx-input'))).toBe(true)
+    expect(v.errors).toEqual([])
+  })
+
   test('a view that cannot edit shows the filter of the file, and which column is filtered, without a list to set it', async () => {
     const v = await open({ tail: FILE, editable: false, hidden: [3, 5, 6, 7] })
     await button(v, 1).waitFor()

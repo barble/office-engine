@@ -179,7 +179,8 @@ export class Cfb {
       sectors.push(s)
       if (size !== undefined && sectors.length * ss >= size) break
     }
-    const out = new Uint8Array(size ?? sectors.length * ss)
+    // (a size the file says, and cannot hold: no larger than the file, not a buffer of gigabytes)
+    const out = new Uint8Array(size === undefined ? sectors.length * ss : Math.min(size, this.bytes.length))
     sectors.forEach((s, k) => {
       const off = this.offset(s)
       const n = Math.min(ss, out.length - k * ss, this.bytes.length - off)

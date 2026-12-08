@@ -84,6 +84,18 @@ describe('mail: Internet message headers', () => {
     expect(parseParams('attachment; filename="=?UTF-8?B?w7xiZXIucGRm?="').params.filename).toBe('über.pdf')
   })
 
+  test('text and headers a hostile or Unicode file has: text/enriched read in a time that grows with its length; Unicode names kept', () => {
+    const t0 = performance.now()
+    expect(unenrich('<param>'.repeat(200_000) + 'x')).toBe('x')
+    expect(performance.now() - t0).toBeLessThan(2000)
+    expect(unenrich('a<param>p</param>b<PARAM>no end')).toBe('abno end')
+    // (an Outlook item's headers are text already, not bytes)
+    expect(parseAddresses('田中 太郎 <t@x.jp>, Ελένη <e@x.gr>')).toEqual([
+      { name: '田中 太郎', addr: 't@x.jp' },
+      { name: 'Ελένη', addr: 'e@x.gr' },
+    ])
+  })
+
   test('format=flowed: soft breaks joined, quotes kept apart, space-stuffing undone', () => {
     expect(unflow('A line that \r\ngoes on.\r\n> quoted \r\n> more\r\n plain', false)).toBe('A line that goes on.\n> quoted more\nplain')
     expect(unflow('one \r\ntwo', true)).toBe('onetwo')
@@ -329,6 +341,24 @@ describe('mail: Outlook items', () => {
     expect(secret.attachments.map((a) => a.name)).toEqual(['smime.p7m'])
   })
 
+  test('hostile or odd items: a stream that says it is larger than the file, an attached item named by its subject, S/MIME with nothing inside', () => {
+    // the plain-text body's stream says 4 GB: read as far as the file goes
+    const big = msgFile({ subject: 'Big', body: 'x'.repeat(5000) })
+    const name = Uint8Array.from('__substg1.0_1000001F', (c) => c.charCodeAt(0)).reduce((a: number[], b) => (a.push(b, 0), a), [])
+    let at = -1
+    for (let i = 0; at < 0 && i + name.length <= big.length; i++) if (name.every((b, k) => big[i + k] === b)) at = i
+    expect(at).toBeGreaterThan(0)
+    new DataView(big.buffer).setUint32(at + 120, 0xfffffff0, true)
+    expect(readMsg(big).body).toEqual([{ text: 'x'.repeat(5000) }])
+    // an attached item with no name: its subject, as a file name
+    const unnamed = readMsg(msgFile({ subject: 'Fwd', attachments: [{ name: '', message: { subject: 'Re: a/b\tc' } }] }))
+    expect(unnamed.attachments[0].name).toBe('Re: a_b c.msg')
+    // signed, and nothing in it to show: the item as Outlook has it, smime.p7m to be saved
+    const empty = latin1('Content-Type: multipart/mixed; boundary=x\r\n\r\n')
+    const shown = readMsg(msgFile({ subject: 'Signed', messageClass: 'IPM.Note.SMIME', body: 'Shown by Outlook', attachments: [{ name: 'smime.p7m', mime: 'application/pkcs7-mime', data: signedData(empty) }] }))
+    expect([shown.body, shown.attachments.map((a) => a.name), shown.encrypted]).toEqual([[{ text: 'Shown by Outlook' }], ['smime.p7m'], undefined])
+  })
+
   test('an item signed in clear: its attachments are those of the message it carries whole (multipart/signed)', () => {
     const whole = latin1(
       [
@@ -524,6 +554,7 @@ describe('mail: the document', () => {
     const html = [
       '<table width="100%" bgcolor="#eeeeee"><tr><td></td><td>',
       '<table bgcolor="#ffffff"><tr><td style="background:#1c1d1f;color:#ffffff">Your order</td></tr>',
+      '<tr><td bgcolor="#333333"><span style="color:#ffffff">Sale</span></td></tr>',
       '<tr><td><p>Hello there</p>',
       '<table><tr><th>Item</th><th>Price</th></tr><tr><td>Course<table><tr><td>Start</td></tr></table></td><td>10.99</td></tr></table>',
       '</td></tr></table>',
@@ -532,11 +563,34 @@ describe('mail: the document', () => {
     const { blocks } = await open(eml(['From: a@x.org', 'Subject: News', 'Content-Type: text/html'], html), 'news.eml')
     const body = blocks.slice(blocks.findIndex((b) => b.t === 'p' && textOf(b) === 'Your order'))
     // the layout tables are gone: the banner and the greeting are paragraphs; the table of two columns is a table
-    expect(body.map((b) => (b.t === 'tbl' ? `table ${b.rows.length}x${b.rows[0].cells.length}` : textOf(b)))).toEqual(['Your order', 'Hello there', 'table 2x2'])
+    expect(body.map((b) => (b.t === 'tbl' ? `table ${b.rows.length}x${b.rows[0].cells.length}` : textOf(b)))).toEqual(['Your order', 'Sale', 'Hello there', 'table 2x2'])
     // light text keeps its box's dark background; dark text has none of the grey page or the white box
     const runs = paras(body).flatMap((p) => p.runs).filter((r) => r.t === 'text')
     expect(runs.find((r) => r.text === 'Your order')).toMatchObject({ s: { color: '#ffffff', shd: '#1c1d1f' } })
+    // (a box's `bgcolor` as its style)
+    expect(runs.find((r) => r.text === 'Sale')).toMatchObject({ s: { color: '#ffffff', shd: '#333333' } })
     expect(runs.find((r) => r.text === 'Hello there')!.s.shd).toBeUndefined()
+  })
+
+  test('tables of a body as Word reads them: two in a row kept apart, one of no rows left out, an equation in a cell declared', async () => {
+    const html = '<table border=1><tr><td>a</td></tr></table><table></table><table border=1><tr><td>b <math><annotation encoding="application/x-tex">x^2</annotation></math></td></tr></table>'
+    const { docx } = await openMail(eml(['From: a@x.org', 'Subject: Tables', 'Content-Type: text/html'], html), 'eml')
+    const xml = await (await ZipArchive.open(new BlobSource(docx))).text('word/document.xml')
+    expect(xml).toContain('xmlns:m=')
+    expect(xml).toContain('<m:oMath')
+    // (the first table is the header's)
+    const body = xml.slice(xml.indexOf('</w:tbl>') + 8)
+    expect(body.match(/<w:tbl>/g)!.length).toBe(2)
+    expect(body).toMatch(/<\/w:tbl><w:p><w:pPr>[^]*?<\/w:p><w:tbl>/)
+  })
+
+  test('an RTF body: the pictures of a message attached to it, which its document cannot hold, stay listed', async () => {
+    const inner = { subject: 'Inner', html: '<p>Logo <img src="cid:logo"></p>', attachments: [{ name: 'logo.png', mime: 'image/png', cid: 'logo', data: png(4, 4) }] }
+    const item = msgFile({ subject: 'Rich', body: 'fallback', rtf: compressRtf(latin1(String.raw`{\rtf1\ansi Some words\par}`)), attachments: [{ name: 'Inner.msg', message: inner }] })
+    const { docx } = await openMail(item, 'msg')
+    const xml = await (await ZipArchive.open(new BlobSource(docx))).text('word/document.xml')
+    expect(xml).toContain('Some words')
+    expect(xml).toContain('logo.png')
   })
 
   test('found by its content (no name, a MIME type), not mistaken: web pages saved as MHTML, other text', () => {

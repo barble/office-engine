@@ -104,6 +104,8 @@ const header = (e: Entity, name: string) => e.headers.find((h) => h[0] === name)
 
 /** 8-bit header text: UTF-8 (RFC 6532), else Windows-1252 */
 function eightBit(raw: string): string {
+  // (text already, not bytes: an Outlook item's headers, read in its own code page or as Unicode)
+  if (/[^\x00-\xff]/.test(raw)) return raw
   // eslint-disable-next-line no-control-regex
   return /[^\x00-\x7f]/.test(raw) ? decodeCharset(bytesOf(raw), undefined) : raw
 }
@@ -407,7 +409,22 @@ export function unflow(text: string, delsp: boolean): string {
 
 /** RFC 1896 text/enriched as plain text: its formatting commands left out, "<<" a "<", a lone line break a space */
 export function unenrich(text: string): string {
-  return text.replace(/<<|<param>[\s\S]*?<\/param>|<\/?[A-Za-z0-9-]{1,60}>|(?:\r?\n)+/gi, (m) => {
+  // the parameters of commands first, by a scan: one expression would look for the end of every "<param>" that has
+  // none to the end of the text (a time that grows with the square of its length)
+  const open = /<param>/gi
+  const close = /<\/param>/gi
+  let kept = ''
+  let at = 0
+  for (let m = open.exec(text); m; m = open.exec(text)) {
+    close.lastIndex = open.lastIndex
+    const end = close.exec(text)
+    // (one with no end: neither has any after it)
+    if (!end) break
+    kept += text.slice(at, m.index)
+    at = open.lastIndex = close.lastIndex
+  }
+  kept += text.slice(at)
+  return kept.replace(/<<|<\/?[A-Za-z0-9-]{1,60}>|(?:\r?\n)+/g, (m) => {
     if (m === '<<') return '<'
     if (m[0] === '<') return ''
     const breaks = m.split('\n').length - 1
