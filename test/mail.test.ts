@@ -1,14 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 import type { Block, Paragraph, Table } from '../src/core/docx/types'
 import { isMsg, mailTextFormat, openMail, readEml, readEmlx, readMsg } from '../src/core/mail'
-import { decodeWords, parseAddresses, parseParams, unflow } from '../src/core/mail/mime'
+import { binary, decodeWords, parseAddresses, parseParams, signedContent, unenrich, unflow } from '../src/core/mail/mime'
 import { pictureSize } from '../src/core/mail/picture'
 import { decompressRtf, unwrapRtf } from '../src/core/mail/rtf'
 import { BlobSource } from '../src/core/source'
 import { Engine } from '../src/core/worker/engine'
 import { ZipArchive } from '../src/core/zip'
 import { writeCfb } from './cfb-writer'
-import { b64, compressRtf, latin1, msgFile, png, sampleEml, sampleMsg, utf8 } from './mail-builder'
+import { b64, compressRtf, concat, latin1, msgFile, png, sampleEml, sampleMsg, utf8 } from './mail-builder'
 
 async function open(bytes: Uint8Array, name: string, params: Record<string, unknown> = {}) {
   const events: { event: string; data: any }[] = []
@@ -29,6 +29,24 @@ const paras = (blocks: Block[]) => blocks.filter((b): b is Paragraph => b.t === 
 
 /** an Internet message of header lines and a body */
 const eml = (headers: string[], body: string) => latin1([...headers, '', body].join('\r\n'))
+
+/** a DER element: its tag, its length, its content */
+const der = (tag: number, ...content: Uint8Array[]) => {
+  const body = concat(content)
+  const len = body.length < 0x80 ? [body.length] : body.length < 0x100 ? [0x81, body.length] : [0x82, body.length >> 8, body.length & 0xff]
+  return concat([Uint8Array.of(tag, ...len), body])
+}
+/** a BER element of no stated length: its content, then the end-of-contents mark */
+const ber = (tag: number, ...content: Uint8Array[]) => concat([Uint8Array.of(tag, 0x80), ...content, Uint8Array.of(0, 0)])
+const OID_DATA = Uint8Array.of(0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01)
+const OID_SIGNED = Uint8Array.of(0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02)
+const OID_ENVELOPED = Uint8Array.of(0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x03)
+const VERSION = Uint8Array.of(0x02, 0x01, 0x01)
+/** a CMS SignedData around `content` (no signers: the signature is not what is read) */
+const signedData = (content: Uint8Array) => der(0x30, OID_SIGNED, der(0xa0, der(0x30, VERSION, der(0x31), der(0x30, OID_DATA, der(0xa0, der(0x04, content))), der(0x31))))
+/** the same as mail programs stream it: lengths left out, the content in pieces */
+const signedDataStreamed = (...pieces: Uint8Array[]) =>
+  ber(0x30, OID_SIGNED, ber(0xa0, ber(0x30, VERSION, der(0x31), ber(0x30, OID_DATA, ber(0xa0, ber(0x24, ...pieces.map((p) => der(0x04, p))))), der(0x31))))
 
 describe('mail: Internet message headers', () => {
   test('encoded words: B and Q, charsets, a character split between two words, spaces between words dropped', () => {
@@ -144,6 +162,74 @@ describe('mail: Internet message structure', () => {
     expect(odd.dateText).toBe('sometime soon')
   })
 
+  test('a boundary that starts another one: a delimiter is a line of its own, blanks after it are padding', () => {
+    const m = readEml(
+      eml(
+        ['Subject: Nested', 'Content-Type: multipart/mixed; boundary=b1'],
+        [
+          '--b1 \t',
+          'Content-Type: multipart/alternative; boundary=b11',
+          '',
+          '--b11',
+          'Content-Type: text/plain',
+          '',
+          'Plain.',
+          '--b1 is not a delimiter in the middle of a line, nor is the next line one',
+          '--b1x',
+          '--b11',
+          'Content-Type: text/html',
+          '',
+          '<p>Rich.</p>',
+          '--b11--',
+          '--b1',
+          'Content-Type: text/plain; name=note.txt',
+          'Content-Disposition: attachment',
+          '',
+          'Attached.',
+          '--b1--',
+          'An epilogue: not shown.',
+        ].join('\r\n'),
+      ),
+    )
+    expect(m.body).toEqual([{ html: '<p>Rich.</p>' }])
+    expect(m.attachments.map((a) => [a.name, binary(a.data!)])).toEqual([['note.txt', 'Attached.']])
+    // the plain alternative keeps the lines that only look like delimiters
+    const plain = readEml(eml(['Content-Type: multipart/mixed; boundary=b1'], ['--b1', 'Content-Type: text/plain', '', 'One', '--b1x', '--b11', 'Two', '--b1--'].join('\r\n')))
+    expect(plain.body).toEqual([{ text: 'One\r\n--b1x\r\n--b11\r\nTwo' }])
+  })
+
+  test('S/MIME signed only: the message inside is read and is not encrypted; one that cannot be read is an attachment', () => {
+    const inner = latin1('Content-Type: text/plain\r\n\r\nSigned, not secret.')
+    const p7m = ['Content-Type: application/pkcs7-mime; smime-type=signed-data; name=smime.p7m', 'Content-Transfer-Encoding: base64']
+    const signed = readEml(eml(['Subject: Signed', ...p7m], b64(signedData(inner))))
+    expect(signed.encrypted).toBeUndefined()
+    expect(signed.body).toEqual([{ text: 'Signed, not secret.' }])
+    expect(signed.attachments).toEqual([])
+    // streamed (no lengths, the content in pieces), and not said to be signed: its bytes say so
+    const streamed = readEml(eml(['Subject: Signed', 'Content-Type: application/x-pkcs7-mime; name=smime.p7m', 'Content-Transfer-Encoding: base64'], b64(signedDataStreamed(inner.subarray(0, 30), inner.subarray(30)))))
+    expect(streamed.encrypted).toBeUndefined()
+    expect(streamed.body).toEqual([{ text: 'Signed, not secret.' }])
+    expect(signedContent(signedData(inner))).toEqual(inner)
+    // damaged: not encrypted, and what is there can be saved
+    const damaged = readEml(eml(['Subject: Signed', ...p7m], b64(signedData(inner).subarray(0, 40))))
+    expect(damaged.encrypted).toBeUndefined()
+    expect(damaged.body).toEqual([])
+    expect(damaged.attachments.map((a) => a.name)).toEqual(['smime.p7m'])
+    // encrypted content is not read as signed, whatever it is called
+    const enveloped = der(0x30, OID_ENVELOPED, der(0xa0, der(0x30, VERSION, der(0x31), der(0x30, OID_DATA, der(0xa0, der(0x04, inner))))))
+    expect(signedContent(enveloped)).toBeNull()
+    expect(readEml(eml(['Subject: Secret', 'Content-Type: application/pkcs7-mime; name=smime.p7m', 'Content-Transfer-Encoding: base64'], b64(enveloped))).encrypted).toBe(true)
+    // bytes that end early, or nest without end, are not read
+    expect(signedContent(Uint8Array.of(0x30, 0x80, 0x30, 0x80, 0x30))).toBeNull()
+    expect(signedContent(new Uint8Array(200).fill(0x30).map((b, k) => (k % 2 ? 0x80 : b)))).toBeNull()
+  })
+
+  test('text/enriched: its commands are left out, "<<" is a "<", a lone line break a space', () => {
+    expect(unenrich('<bold>Now</bold> is the time for <italic>all</italic>\r\ngood <<men>\r\n\r\n<color><param>red</param>to come</color>')).toBe('Now is the time for all good <men>\nto come')
+    const m = readEml(eml(['Subject: Old', 'Content-Type: text/enriched'], '<bold>Hi</bold> there'))
+    expect(m.body).toEqual([{ text: 'Hi there' }])
+  })
+
   test('emlx: the length line and the property list after the message are left out', () => {
     const msg = 'From: a@x.org\nSubject: Apple\n\nBody.\n'
     const m = readEmlx(latin1(`${msg.length}\n${msg}<?xml version="1.0"?><plist><dict/></plist>`))
@@ -185,6 +271,35 @@ describe('mail: Outlook items', () => {
     expect(isMsg(sampleMsg())).toBe(true)
     expect(isMsg(writeCfb({ WordDocument: new Uint8Array(512) }))).toBe(false)
     expect(isMsg(latin1('not a compound file'))).toBe(false)
+  })
+
+  test('recipients by kind: the sender’s own row is none of them; how it was delivered does not change the kind', () => {
+    const m = readMsg(
+      msgFile({
+        subject: 'Kinds',
+        recipients: [
+          { name: 'Me', smtp: 'me@x.org', type: 0 },
+          { name: 'To', smtp: 'to@x.org' },
+          { name: 'Cc', smtp: 'cc@x.org', type: 0x10000002 },
+          { name: 'Bcc', smtp: 'bcc@x.org', type: 3 },
+          { name: 'Odd', smtp: 'odd@x.org', type: 7 },
+        ],
+      }),
+    )
+    expect(m.to).toEqual([{ name: 'To', addr: 'to@x.org' }])
+    expect(m.cc).toEqual([{ name: 'Cc', addr: 'cc@x.org' }])
+    expect(m.bcc).toEqual([{ name: 'Bcc', addr: 'bcc@x.org' }])
+  })
+
+  test('an S/MIME item: signed only, its message is read from smime.p7m; encrypted, it says so', () => {
+    const inner = latin1('Content-Type: text/html\r\n\r\n<p>Signed in Outlook.</p>')
+    const signed = readMsg(msgFile({ subject: 'Signed', messageClass: 'IPM.Note.SMIME', attachments: [{ name: 'smime.p7m', mime: 'application/pkcs7-mime', data: signedData(inner) }] }))
+    expect(signed.encrypted).toBeUndefined()
+    expect(signed.body).toEqual([{ html: '<p>Signed in Outlook.</p>' }])
+    expect(signed.attachments).toEqual([])
+    const secret = readMsg(msgFile({ subject: 'Secret', messageClass: 'IPM.Note.SMIME', attachments: [{ name: 'smime.p7m', mime: 'application/pkcs7-mime', data: Uint8Array.of(0x30, 0x80, 1, 2, 3) }] }))
+    expect(secret.encrypted).toBe(true)
+    expect(secret.attachments.map((a) => a.name)).toEqual(['smime.p7m'])
   })
 })
 
@@ -275,6 +390,61 @@ describe('mail: the document', () => {
     expect(body.map(textOf)).toEqual(['See https://example.org/a.', '> earlier', 'End'])
     expect(body[0].runs.find((r) => r.t === 'text' && r.href)).toMatchObject({ text: 'https://example.org/a' })
     expect(body[1].runs[0]).toMatchObject({ s: { color: '#595959' } })
+  })
+
+  test('a picture the body names: drawn by what its bytes are, whatever type it is given; one that cannot be drawn stays an attachment', async () => {
+    // (a JPEG too short to say its size, and no size in the HTML)
+    const odd = Uint8Array.of(0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0)
+    const m = eml(
+      ['From: a@x.org', 'Subject: Pictures', 'Content-Type: multipart/related; boundary=r'],
+      [
+        '--r',
+        'Content-Type: text/html',
+        '',
+        '<p>A<img src="cid:ok">B<img src="cid:odd">C</p>',
+        '--r',
+        'Content-Type: application/octet-stream"onerror="x; name=ok.dat',
+        'Content-ID: <ok>',
+        'Content-Transfer-Encoding: base64',
+        '',
+        b64(png(12, 8)),
+        '--r',
+        'Content-Type: image/jpeg; name=odd.jpg',
+        'Content-ID: <odd>',
+        'Content-Transfer-Encoding: base64',
+        '',
+        b64(odd),
+        '--r--',
+      ].join('\r\n'),
+    )
+    const { info, blocks } = await open(m, 'pictures.eml')
+    const pictures = paras(blocks).flatMap((p) => p.runs).filter((r) => r.t === 'img')
+    // (12 × 8 px, its own size, in points)
+    expect(pictures).toMatchObject([{ t: 'img', w: 9, h: 6 }])
+    // the one drawn is not listed; the one that is not can still be saved
+    expect((info as any).mail.attachments.map((a: { name: string }) => a.name)).toEqual(['odd.jpg'])
+    expect(allText(blocks)).toContain('Attachments | odd.jpg')
+  })
+
+  test('tables of an HTML body: no lines for a border of no width; a cell merged both ways goes on below as wide as it is', async () => {
+    const html = [
+      '<table style="border:0px"><tr><td colspan=2 rowspan=2>A</td><td>B</td></tr><tr><td>C</td></tr><tr><td>D</td><td>E</td><td>F</td></tr></table>',
+      '<table style="border: 0 none"><tr><td>none</td></tr></table>',
+      '<table style="border: 0.5pt solid #000"><tr><td>thin</td></tr></table>',
+    ].join('')
+    const { docx } = await openMail(eml(['From: a@x.org', 'Subject: Tables', 'Content-Type: text/html'], html), 'eml')
+    const xml = await (await ZipArchive.open(new BlobSource(docx))).text('word/document.xml')
+    // (the first table of the document is the header's)
+    const [, , layout, none, thin] = xml.split('<w:tbl>')
+    expect(layout).toContain('<w:top w:val="nil"/>')
+    expect(none).toContain('<w:top w:val="nil"/>')
+    expect(thin).toContain('<w:top w:val="single"')
+    // the second row: one cell under the merged one, of its two columns, then "C"
+    const rows = layout.split('<w:tr>').slice(1)
+    expect(rows[0]).toContain('<w:gridSpan w:val="2"/><w:vMerge w:val="restart"/>')
+    expect(rows[1].match(/<w:tc>/g)!.length).toBe(2)
+    expect(rows[1]).toMatch(/<w:tcPr><w:tcW w:w="\d+" w:type="dxa"\/><w:gridSpan w:val="2"\/><w:vMerge\/><\/w:tcPr>/)
+    expect(layout.match(/<w:vMerge\/>/g)!.length).toBe(1)
   })
 
   test('found by its content (no name, a MIME type), not mistaken: web pages saved as MHTML, other text', () => {

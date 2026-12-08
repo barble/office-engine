@@ -5,7 +5,7 @@
  */
 import { Cfb } from '../legacy/cfb'
 import { decode } from '../legacy/rtf/codepage'
-import { parseAddresses, parseDate, parseEntity, binary } from './mime'
+import { parseAddresses, parseDate, parseEntity, binary, PKCS7, readEml, signedContent } from './mime'
 import { decompressRtf, unwrapRtf } from './rtf'
 import type { MailAddress, MailAttachment, MailBody, MailMessage } from './types'
 
@@ -164,12 +164,14 @@ class MsgReader {
     for (const e of this.storages(dir, /^__recip_version1\.0_#/i)) {
       const r = new Props(this.cfb, e.path + '/', 8)
       r.setCodepage(p.cp)
-      const type = r.long(RECIPIENT_TYPE) ?? 1
+      // (1 To, 2 Cc, 3 Bcc; 0 is the sender's own row; the high bits say how it was delivered)
+      const type = (r.long(RECIPIENT_TYPE) ?? 1) & 0xf
       const smtp = r.str(SMTP_ADDRESS)
       const email = r.str(EMAIL_ADDRESS)
       const a = address(r.str(DISPLAY_NAME), smtp || (r.str(ADDRTYPE).toUpperCase() !== 'EX' ? email : ''))
       if (!a.name && !a.addr) continue
-      ;(type === 3 ? recipients.bcc : type === 2 ? recipients.cc : recipients.to).push(a)
+      const list = type === 1 ? recipients.to : type === 2 ? recipients.cc : type === 3 ? recipients.bcc : null
+      if (list) list.push(a)
     }
     // no recipient storages (some writers): the transport headers, else Outlook's display strings
     const fallback = (list: MailAddress[], name: string, display: number) =>
@@ -199,10 +201,19 @@ class MsgReader {
       ...(importance === 2 ? { importance: 'high' as const } : importance === 0 ? { importance: 'low' as const } : {}),
       ...(itemClass && !/^IPM\.Note$/i.test(itemClass) ? { itemClass } : {}),
     }
-    if (/^IPM\.Note\.(?:SMIME|Secure)(?!\.MultipartSigned)/i.test(itemClass)) msg.encrypted = true
     for (const e of this.storages(dir, /^__attach_version1\.0_#/i)) {
       const a = this.attachment(e.path + '/', p.cp, depth)
       if (a) msg.attachments.push(a)
+    }
+    // S/MIME: the message is the item's one attachment (smime.p7m). Signed only, it is read from there; else it is encrypted
+    if (/^IPM\.Note\.(?:SMIME|Secure)(?!\.MultipartSigned)/i.test(itemClass)) {
+      const p7m = msg.attachments.find((a) => a.data && (PKCS7.test(a.type.split(';')[0].trim()) || /\.p7m$/i.test(a.name)))
+      const inside = p7m?.data ? signedContent(p7m.data) : null
+      if (inside) {
+        const signed = readEml(inside)
+        msg.body = signed.body
+        msg.attachments = signed.attachments
+      } else msg.encrypted = true
     }
     return msg
   }

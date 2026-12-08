@@ -148,17 +148,17 @@ Mail messages open read-only as a document: the worker reads the message and bui
 
 | Format                       | Read                                                                                                                                                                                                         |
 |------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `.eml` (RFC 5322 / MIME)     | headers (encoded words, RFC 2231 parameters, 8-bit UTF-8), nested multiparts (`alternative`: the HTML, `related`: its pictures, `mixed`, `signed`, `report`), base64 / quoted-printable, any charset the browser decodes, `format=flowed`, forwarded messages (`message/rfc822`) |
+| `.eml` (RFC 5322 / MIME)     | headers (encoded words, RFC 2231 parameters, 8-bit UTF-8), nested multiparts (`alternative`: the HTML, `related`: its pictures, `mixed`, `signed`, `report`), base64 / quoted-printable, any charset the browser decodes, `format=flowed`, `text/enriched` as plain text, forwarded messages (`message/rfc822`), S/MIME messages that are signed only (the message inside `smime.p7m`; the signature is not checked) |
 | `.emlx` (Apple Mail)         | the message inside it (the length line and the property list after it are left out)                                                                                                                         |
 | `.msg` / `.oft` (Outlook)    | MAPI properties (MS-OXMSG): sender, recipients (To / Cc / Bcc), sent time, importance, message class; the HTML body, else the HTML or text Outlook wraps in compressed RTF (MS-OXRTFCP, MS-OXRTFEX), else the RTF itself (converted as `.rtf` files are), else the plain text; attachments and attached Outlook items |
 
 The document holds, in order: the subject, the item's kind when it is not a plain message (meeting request, appointment, contact, task, delivery report) and its importance, a table of *From*, *Sent*, *To*, *Cc*, *Bcc* and *Attachments* (names and sizes), then the body, then each attached message the same way. An HTML body keeps its headings, lists, links, text formatting, tables (spans, borders, cell colors) and the pictures the message carries (`cid:` pictures and `data:` URLs, PNG / JPEG / GIF / BMP / WebP); a plain-text body has a paragraph per line, its web addresses as links and quoted lines (`>`) in grey. Addresses are `mailto:` links.
 
-- **Attachments**: listed in the header and in the File menu under **Attachments**, each saved as it is from there (`mail.attachment` in the core API). Pictures the body shows and Outlook's hidden attachments are not listed
+- **Attachments**: listed in the header and in the File menu under **Attachments**, each saved as it is from there (`mail.attachment` in the core API). Pictures the body shows and Outlook's hidden attachments are not listed; a picture the body names and cannot draw stays listed
 - **Privacy**: nothing is downloaded. Pictures an HTML body loads from the web (tracking pixels included) are left out, and the document says so; scripts, styles and forms of the HTML are not read, and links that would run script are not links
 - **Language**: the header's words are the viewer's (`strings.mail`, German in the optional `de` table); dates are written in the viewer's locale and the browser's time zone
 - **Not yet**: Outlook archives (`.pst`, `.ost`, `.olm`) and mailboxes (`.mbox`), the calendar details of meeting items (time, place: shown as a message), contact and task fields, `winmail.dat` (TNEF) unpacked, attachments opened in the viewer, CSS of the HTML body (layout from `<style>`, background images), nested tables in an HTML body (their text is kept, as lines)
-- **Not supported**: encrypted messages (S/MIME, PGP), which say so in place of their body
+- **Not supported**: encrypted messages (S/MIME, PGP), which say so in place of their body; signatures are not checked
 
 ### CSV, text, Markdown, HTML and SVG
 

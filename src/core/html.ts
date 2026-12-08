@@ -188,6 +188,14 @@ function lengthPt(v: string | null | undefined): number {
   return m ? Math.round(Number(m[1]) * (m[2]?.toLowerCase() === 'pt' ? 1 : 0.75) * 10) / 10 : 0
 }
 
+/** whether a style gives its element a border: a `border` that is not none, hidden or of no width ("0", "0px") */
+function styledBorder(style: string): boolean {
+  // (the last one said is the one that holds)
+  const value = [...style.matchAll(/(?:^|;)\s*border\s*:\s*([^;]*)/gi)].at(-1)?.[1].trim()
+  if (!value) return false
+  return !value.split(/\s+/).some((part) => /^(?:none|hidden|(?:0+(?:\.0*)?|\.0+)[a-z%]*)$/i.test(part))
+}
+
 /**
  * Converts HTML (clipboard from Word, Google Docs, web pages; .html files) into paragraphs of formatted runs (`dom`: false reads it with the light parser also where DOMParser exists, as the worker does).
  * `rich` (the clipboard): data: pictures come out as picture runs and, with `tables`, tables as `table` paragraphs; else a table is flattened to tab-separated lines and pictures are left out.
@@ -246,7 +254,7 @@ function convert(root: HNode, base: Ctx, rich: boolean, tables: boolean): Pasted
       }
       if (el.tagName === 'TABLE' && tables) {
         cur = null
-        const border = /^\s*[1-9]/.test(el.getAttribute('border') ?? '') || /(?:^|;)\s*border\s*:\s*(?!none|0\b)/i.test(el.getAttribute('style') ?? '')
+        const border = /^\s*[1-9]/.test(el.getAttribute('border') ?? '') || styledBorder(el.getAttribute('style') ?? '')
         out.push({ runs: [], table: tableOf(el, c, rich), ...(border ? { border } : {}) })
         continue
       }

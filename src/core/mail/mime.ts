@@ -243,6 +243,9 @@ export function parseDate(raw: string): Date | undefined {
 
 // ---------------------------------------------------------------- parts
 
+/** what follows the boundary on a delimiter line: "--" on the last one, blanks, the end of the line */
+const DELIM_END = /(--)?[ \t]*(?:\r?\n|$)/y
+
 /** the parts of a multipart body: between the boundary's delimiter lines, the preamble and epilogue left out */
 function splitMultipart(body: string, boundary: string): string[] {
   const parts: string[] = []
@@ -250,20 +253,23 @@ function splitMultipart(body: string, boundary: string): string[] {
   let at = -1
   let from = 0
   for (;;) {
+    // a delimiter is a line of its own (RFC 2046, 5.1.1): "--b1" is not the line "--b11" of a multipart inside
     let k = body.indexOf(delim, from)
-    // a delimiter starts a line
-    while (k > 0 && body[k - 1] !== '\n') k = body.indexOf(delim, k + 1)
-    if (k < 0) {
+    let end: RegExpExecArray | null = null
+    for (; k >= 0; k = body.indexOf(delim, k + 1)) {
+      if (k > 0 && body[k - 1] !== '\n') continue
+      DELIM_END.lastIndex = k + delim.length
+      if ((end = DELIM_END.exec(body))) break
+    }
+    if (k < 0 || !end) {
       // a message cut short: what came after the last delimiter is its last part
       if (at >= 0) parts.push(body.slice(at))
       break
     }
     if (at >= 0) parts.push(body.slice(at, k).replace(/\r?\n$/, ''))
-    const close = body.startsWith('--', k + delim.length)
-    const eol = body.indexOf('\n', k)
-    if (close) break
-    if (eol < 0) break
-    at = eol + 1
+    // the last delimiter, or one the body ends in
+    if (end[1] || !end[0].endsWith('\n')) break
+    at = k + delim.length + end[0].length
     from = at
   }
   return parts
@@ -278,7 +284,84 @@ function partBytes(e: Entity): Uint8Array {
 }
 
 const SIGNATURE = /^application\/(?:x-)?(?:pkcs7-signature|pgp-signature)$/
-const ENCRYPTED = /^application\/(?:x-)?pkcs7-mime$|^multipart\/encrypted$/
+/** S/MIME's one part (RFC 8551): a message encrypted, or signed with the message inside ("opaque"), or certificates */
+export const PKCS7 = /^application\/(?:x-)?pkcs7-mime$/
+
+/** one BER element at `at`: its tag, where its content is, where the next element starts; null when it does not fit in `limit` */
+function berElement(d: Uint8Array, at: number, limit: number, depth: number): { tag: number; start: number; end: number; next: number } | null {
+  if (depth > 32 || at + 2 > limit) return null
+  const tag = d[at]
+  // (tag numbers above 30 take more bytes: none here)
+  if ((tag & 0x1f) === 0x1f) return null
+  let len = d[at + 1]
+  let start = at + 2
+  if (len === 0x80) {
+    // no length given: its elements, up to the end-of-contents mark (00 00)
+    if (!(tag & 0x20)) return null
+    for (let p = start; p + 2 <= limit; ) {
+      if (d[p] === 0 && d[p + 1] === 0) return { tag, start, end: p, next: p + 2 }
+      const e = berElement(d, p, limit, depth + 1)
+      if (!e) return null
+      p = e.next
+    }
+    return null
+  }
+  if (len > 0x80) {
+    const n = len & 0x7f
+    if (n > 4 || start + n > limit) return null
+    len = 0
+    for (let k = 0; k < n; k++) len = len * 256 + d[start + k]
+    start += n
+  }
+  return start + len <= limit ? { tag, start, end: start + len, next: start + len } : null
+}
+
+/** the bytes of an OCTET STRING, whole or in pieces (a constructed one, as mail programs write long content) */
+function berOctets(d: Uint8Array, e: { tag: number; start: number; end: number }, depth: number, out: Uint8Array[]): boolean {
+  if (e.tag === 0x04) return out.push(d.subarray(e.start, e.end)) > 0
+  if (e.tag !== 0x24) return false
+  for (let p = e.start; p < e.end; ) {
+    const piece = berElement(d, p, e.end, depth + 1)
+    if (!piece || !berOctets(d, piece, depth + 1, out)) return false
+    p = piece.next
+  }
+  return true
+}
+
+const OID_SIGNED_DATA = '2a864886f70d010702'
+
+/**
+ * The content a CMS SignedData carries (RFC 5652): the message of an S/MIME message signed "opaque", which is not
+ * encrypted. Null for anything else: encrypted content, a signature kept apart from its content, damaged bytes.
+ * The signature is not checked.
+ */
+export function signedContent(d: Uint8Array): Uint8Array | null {
+  // ContentInfo { contentType, [0] SignedData { version, digestAlgorithms, encapContentInfo { eContentType, [0] eContent } … } }
+  const info = berElement(d, 0, d.length, 0)
+  if (!info || info.tag !== 0x30) return null
+  const oid = berElement(d, info.start, info.end, 1)
+  if (!oid || oid.tag !== 0x06 || Array.from(d.subarray(oid.start, oid.end), (b) => b.toString(16).padStart(2, '0')).join('') !== OID_SIGNED_DATA) return null
+  const wrap = berElement(d, oid.next, info.end, 1)
+  const signed = wrap && wrap.tag === 0xa0 ? berElement(d, wrap.start, wrap.end, 2) : null
+  if (!signed || signed.tag !== 0x30) return null
+  const version = berElement(d, signed.start, signed.end, 3)
+  const algorithms = version && berElement(d, version.next, signed.end, 3)
+  const encap = algorithms && berElement(d, algorithms.next, signed.end, 3)
+  if (!encap || encap.tag !== 0x30) return null
+  const type = berElement(d, encap.start, encap.end, 4)
+  const content = type && type.next < encap.end ? berElement(d, type.next, encap.end, 4) : null
+  const octets = content && content.tag === 0xa0 ? berElement(d, content.start, content.end, 5) : null
+  const out: Uint8Array[] = []
+  if (!octets || !berOctets(d, octets, 5, out)) return null
+  const all = new Uint8Array(out.reduce((n, b) => n + b.length, 0))
+  let at = 0
+  for (const b of out) {
+    all.set(b, at)
+    at += b.length
+  }
+  return all
+}
+
 /** text parts shown as text (a delivery report's details) */
 const SHOWN_TEXT = /^(?:text\/plain|text\/rfc822-headers|message\/delivery-status|message\/disposition-notification|message\/feedback-report)$/
 
@@ -301,9 +384,20 @@ export function unflow(text: string, delsp: boolean): string {
   return out.join('\n')
 }
 
+/** RFC 1896 text/enriched as plain text: its formatting commands left out, "<<" a "<", a lone line break a space */
+export function unenrich(text: string): string {
+  return text.replace(/<<|<param>[\s\S]*?<\/param>|<\/?[A-Za-z0-9-]{1,60}>|(?:\r?\n)+/gi, (m) => {
+    if (m === '<<') return '<'
+    if (m[0] === '<') return ''
+    const breaks = m.split('\n').length - 1
+    return breaks === 1 ? ' ' : '\n'.repeat(breaks - 1)
+  })
+}
+
 function textOf(e: Entity, ct: { value: string; params: Record<string, string> }): string {
   let text = decodeCharset(partBytes(e), ct.params.charset)
   if (ct.value === 'text/plain' && ct.params.format?.toLowerCase() === 'flowed') text = unflow(text, ct.params.delsp?.toLowerCase() === 'yes')
+  if (ct.value === 'text/enriched') text = unenrich(text)
   return text
 }
 
@@ -337,7 +431,14 @@ class Reader {
     const ct = parseParams(header(e, 'content-type') ?? 'text/plain')
     const type = ct.value || 'text/plain'
     if (depth > MAX_DEPTH) return
-    if (ENCRYPTED.test(type)) this.msg.encrypted = true
+    if (type === 'multipart/encrypted') this.msg.encrypted = true
+    if (PKCS7.test(type)) {
+      const kind = (ct.params['smime-type'] ?? '').toLowerCase()
+      // signed only: the message is inside, as it is
+      const inside = kind === 'signed-data' || !kind ? signedContent(partBytes(e)) : null
+      if (inside) return this.entity(parseEntity(binary(inside)), depth + 1)
+      if (kind !== 'signed-data' && kind !== 'certs-only') this.msg.encrypted = true
+    }
     if (type.startsWith('multipart/')) return this.multipart(e, type, ct.params, depth)
     const disp = parseParams(header(e, 'content-disposition'))
     const name = disp.params.filename ?? ct.params.name ?? ''

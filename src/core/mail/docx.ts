@@ -98,14 +98,14 @@ function dataPicture(url: string, wPt: number, hPt: number, alt?: string): Impor
   return { data, ext, w, h, ...(alt ? { alt } : {}) }
 }
 
-/** clipboard-style paragraphs (the HTML reader's) as document paragraphs */
-function fromPasted(paras: PastedPara[]): ImportPara[] {
+/** clipboard-style paragraphs (the HTML reader's) as document paragraphs; `drawn` is told the address of each picture put in them */
+function fromPasted(paras: PastedPara[], drawn?: (url: string) => void): ImportPara[] {
   return paras.map((p): ImportPara => {
     if (p.table) {
       return {
         runs: [],
         table: {
-          rows: p.table.map((r) => r.map((c) => ({ paras: fromPasted(c.paras), colSpan: c.colSpan, rowSpan: c.rowSpan, ...(c.fill ? { fill: c.fill } : {}) }))),
+          rows: p.table.map((r) => r.map((c) => ({ paras: fromPasted(c.paras, drawn), colSpan: c.colSpan, rowSpan: c.rowSpan, ...(c.fill ? { fill: c.fill } : {}) }))),
           borders: !!p.border,
         },
       }
@@ -114,6 +114,7 @@ function fromPasted(paras: PastedPara[]): ImportPara[] {
       if (r.t === 'text') return [{ text: r.text, set: r.d, href: r.href }]
       if (r.t === 'img') {
         const picture = dataPicture(r.target, r.w, r.h, r.alt)
+        if (picture) drawn?.(r.target)
         return picture ? [{ text: '', picture }] : []
       }
       if (r.t === 'ref' && r.math) return [{ text: '', math: r.math }]
@@ -131,6 +132,7 @@ function htmlBody(html: string, attachments: MailAttachment[], ctx: Ctx): { para
     const r = decodeURIComponent(ref.replace(/^cid:/i, '')).trim().toLowerCase()
     return attachments.find((a) => a.data && ((a.cid && a.cid.toLowerCase() === r) || (a.location && a.location.toLowerCase() === r) || a.name.toLowerCase() === r))
   }
+  const byUrl = new Map<string, MailAttachment>()
   const resolved = html.replace(/(<img\b[^>]*?\bsrc\s*=\s*)(["']?)([^"'\s>]+)\2/gi, (all, pre: string, _q: string, src: string) => {
     if (/^(?:data:|https?:|\/\/)/i.test(src)) return all
     let a: MailAttachment | undefined
@@ -139,14 +141,22 @@ function htmlBody(html: string, attachments: MailAttachment[], ctx: Ctx): { para
     } catch {
       return all
     }
-    if (!a?.data || !pictureExt(a.data)) return all
-    ctx.shown.add(a)
+    const ext = a?.data && pictureExt(a.data)
+    if (!a?.data || !ext) return all
     let bin = ''
     for (let k = 0; k < a.data.length; k += 0x8000) bin += String.fromCharCode(...a.data.subarray(k, k + 0x8000))
-    return `${pre}"data:${a.type || 'image/png'};base64,${btoa(bin)}"`
+    // (the type its bytes say, not the one the message gives it: that text is the sender's)
+    const url = `data:image/${ext};base64,${btoa(bin)}`
+    byUrl.set(url, a)
+    return `${pre}"${url}"`
   })
   const remote = [...resolved.matchAll(REMOTE_IMG)].length
-  return { paras: fromPasted(htmlToParas(resolved, false, { tables: true })), remote }
+  // a picture the body shows is not listed with the attachments; one it names and cannot draw (no size to be read) stays listed
+  const drawn = (url: string) => {
+    const a = byUrl.get(url)
+    if (a) ctx.shown.add(a)
+  }
+  return { paras: fromPasted(htmlToParas(resolved, false, { tables: true }), drawn), remote }
 }
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"]+[^\s<>".,;:!?)\]'}]/g
