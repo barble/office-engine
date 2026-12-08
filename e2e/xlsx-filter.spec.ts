@@ -99,7 +99,7 @@ describe('xlsx: filter', () => {
     // what is typed next goes to the cell: the keyboard is back with the grid
     await v.page.keyboard.type('Colour')
     await v.page.keyboard.press('Enter')
-    expect(await v.shown('B1')).toBe('Colour')
+    await v.waitShown('B1', 'Colour')
     const saved = await v.save()
     const zip = await ZipArchive.open(new BlobSource(new Blob([new Uint8Array(saved.bytes)])))
     const xml = await zip.text('xl/worksheets/sheet1.xml')
