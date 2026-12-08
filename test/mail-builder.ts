@@ -83,7 +83,8 @@ export function compressRtf(rtf: Uint8Array, kind: 'LZFu' | 'MELA' = 'LZFu'): Ui
 
 // ---------------------------------------------------------------- .msg
 
-type Value = { str: string } | { bin: Uint8Array } | { long: number } | { bool: boolean } | { time: Date }
+/** `ansi`: an 8-bit string (PT_STRING8), its bytes as they are */
+type Value = { str: string } | { ansi: Uint8Array } | { bin: Uint8Array } | { long: number } | { bool: boolean } | { time: Date }
 
 const hex4 = (n: number) => n.toString(16).toUpperCase().padStart(4, '0')
 
@@ -102,6 +103,12 @@ function props(dir: string, values: Record<number, Value | undefined>, headerSiz
       type = 0x001f
       const s = new Uint8Array((v.str.length + 1) * 2)
       for (let i = 0; i < v.str.length; i++) new DataView(s.buffer).setUint16(i * 2, v.str.charCodeAt(i), true)
+      out[`${dir}__substg1.0_${hex4(id)}${hex4(type)}`] = s
+      dv.setUint32(at + 8, s.length, true)
+    } else if ('ansi' in v) {
+      type = 0x001e
+      const s = new Uint8Array(v.ansi.length + 1)
+      s.set(v.ansi)
       out[`${dir}__substg1.0_${hex4(id)}${hex4(type)}`] = s
       dv.setUint32(at + 8, s.length, true)
     } else if ('bin' in v) {

@@ -72,8 +72,23 @@ export function parseEntity(raw: string): Entity {
   const m = /\r?\n\r?\n/.exec(raw)
   // a part with no header ends its first line at the blank line
   const blank = /^\r?\n/.exec(raw)
-  const cut = blank ? 0 : m ? m.index : raw.length
-  const after = blank ? blank[0].length : m ? m.index + m[0].length : raw.length
+  let cut = blank ? 0 : m ? m.index : raw.length
+  let after = blank ? blank[0].length : m ? m.index + m[0].length : raw.length
+  // a message, or a part, that leaves out the blank line (as RFC 5322 does not allow, and some programs do): the body is
+  // where the lines that are no header (no colon, not the continuation of one) start, and no header comes after them.
+  // (one with headers after it is a header folded without its blank: left out, as before; an mbox "From " line is not it)
+  let first = -1
+  for (let p = 0; p < cut; ) {
+    const nl = raw.indexOf('\n', p)
+    const end = nl < 0 || nl > cut ? cut : nl
+    const line = raw.slice(p, end).replace(/\r$/, '')
+    if (line && !/^[ \t]/.test(line)) {
+      if (/^[!-9;-~]+:/.test(line)) first = -1
+      else if (first < 0 && !line.includes(':') && !(p === 0 && line.startsWith('From '))) first = p
+    }
+    p = end + 1
+  }
+  if (first >= 0) cut = after = first
   const headers: [string, string][] = []
   for (const line of raw.slice(0, cut).split(/\r?\n(?![ \t])/)) {
     const colon = line.indexOf(':')
@@ -275,6 +290,12 @@ function splitMultipart(body: string, boundary: string): string[] {
   return parts
 }
 
+/** a file name as it can be shown and saved: no folders, no line breaks or other control characters */
+export function fileName(name: string): string {
+  // eslint-disable-next-line no-control-regex
+  return name.replace(/[\\/]+/g, '_').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim()
+}
+
 /** a part's body bytes, its transfer encoding undone */
 function partBytes(e: Entity): Uint8Array {
   const how = (header(e, 'content-transfer-encoding') ?? '').trim().toLowerCase()
@@ -429,7 +450,10 @@ class Reader {
   /** a part: shown (body), or attached */
   private entity(e: Entity, depth: number): void {
     const ct = parseParams(header(e, 'content-type') ?? 'text/plain')
-    const type = ct.value || 'text/plain'
+    const disp = parseParams(header(e, 'content-disposition'))
+    const name = disp.params.filename ?? ct.params.name ?? ''
+    // (a type that is not one, "text" with no subtype: plain text as RFC 2045 says, or a file of unknown type when it has a name)
+    const type = !ct.value ? 'text/plain' : ct.value.includes('/') ? ct.value : name ? 'application/octet-stream' : 'text/plain'
     if (depth > MAX_DEPTH) return
     if (type === 'multipart/encrypted') this.msg.encrypted = true
     if (PKCS7.test(type)) {
@@ -440,8 +464,6 @@ class Reader {
       if (kind !== 'signed-data' && kind !== 'certs-only') this.msg.encrypted = true
     }
     if (type.startsWith('multipart/')) return this.multipart(e, type, ct.params, depth)
-    const disp = parseParams(header(e, 'content-disposition'))
-    const name = disp.params.filename ?? ct.params.name ?? ''
     const attached = disp.value === 'attachment' || (!!name && disp.value !== 'inline')
     if (!attached && (type === 'text/html' || type === 'text/enriched' || SHOWN_TEXT.test(type) || (type === 'text/plain' && !name))) {
       if (type === 'text/html') this.body.push({ html: textOf(e, ct) })
@@ -456,7 +478,7 @@ class Reader {
     const data = partBytes(e)
     const cid = header(e, 'content-id')?.trim().replace(/^<|>$/g, '')
     const location = header(e, 'content-location')?.trim()
-    const a: MailAttachment = { name: name.replace(/[\\/]+/g, '_'), type, data, ...(cid ? { cid } : {}), ...(location ? { location } : {}) }
+    const a: MailAttachment = { name: fileName(name), type, data, ...(cid ? { cid } : {}), ...(location ? { location } : {}) }
     if (type === 'message/rfc822' || type === 'message/global') {
       const inner = parseEntity(type === 'message/global' ? decodeCharset(data, 'utf-8') : binary(data))
       if (depth < MAX_DEPTH && this.depth < MAX_DEPTH) a.message = new Reader(inner, this.depth + 1).msg
@@ -481,8 +503,14 @@ class Reader {
     }
     if (type === 'multipart/related') {
       // the root (named by `start`, else the first part) is shown, the others are what it shows
+      // (else the first of the type the message says, else the first that can be shown: some programs put the pictures first)
       const start = params.start?.replace(/^<|>$/g, '')
-      const root = (start && parts.find((p) => header(p, 'content-id')?.trim().replace(/^<|>$/g, '') === start)) || parts[0]
+      const typeOf = (p: Entity) => parseParams(header(p, 'content-type') ?? 'text/plain').value || 'text/plain'
+      const root =
+        (start && parts.find((p) => header(p, 'content-id')?.trim().replace(/^<|>$/g, '') === start)) ||
+        (params.type && parts.find((p) => typeOf(p) === params.type.toLowerCase())) ||
+        parts.find((p) => /^(?:text|multipart)\//.test(typeOf(p))) ||
+        parts[0]
       this.entity(root, depth + 1)
       for (const p of parts) if (p !== root) this.related(p, depth + 1)
       return

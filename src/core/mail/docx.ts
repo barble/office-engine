@@ -156,7 +156,7 @@ function htmlBody(html: string, attachments: MailAttachment[], ctx: Ctx): { para
     const a = byUrl.get(url)
     if (a) ctx.shown.add(a)
   }
-  return { paras: fromPasted(htmlToParas(resolved, false, { tables: true }), drawn), remote }
+  return { paras: fromPasted(htmlToParas(resolved, false, { tables: true, layout: true }), drawn), remote }
 }
 
 const URL_RE = /\bhttps?:\/\/[^\s<>"]+[^\s<>".,;:!?)\]'}]/g

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { Block, Paragraph, Table } from '../src/core/docx/types'
 import { isMsg, mailTextFormat, openMail, readEml, readEmlx, readMsg } from '../src/core/mail'
+import { lcidCodepage } from '../src/core/mail/msg'
 import { binary, decodeWords, parseAddresses, parseParams, signedContent, unenrich, unflow } from '../src/core/mail/mime'
 import { pictureSize } from '../src/core/mail/picture'
 import { decompressRtf, unwrapRtf } from '../src/core/mail/rtf'
@@ -230,6 +231,32 @@ describe('mail: Internet message structure', () => {
     expect(m.body).toEqual([{ text: 'Hi there' }])
   })
 
+  test('odd messages as mail programs read them: a type with no subtype, no blank line after the headers, a related root that is not first', () => {
+    // "text" alone is plain text (RFC 2045); a file of no known type is an attachment
+    expect(readEml(eml(['Subject: x', 'Content-Type: text; charset=us-ascii'], 'Hi')).body).toEqual([{ text: 'Hi' }])
+    const odd = readEml(eml(['Subject: x', 'Content-Type: application-x-gzip; name="a.gz"'], 'zz'))
+    expect([odd.body, odd.attachments.map((a) => [a.name, a.type])]).toEqual([[], [['a.gz', 'application/octet-stream']]])
+    // no blank line: the body is where the lines that are no header start, also in a part
+    expect(readEml(latin1('From: a@x.org\r\nSubject: s\r\nno blank line here\r\nnor here')).body).toEqual([{ text: 'no blank line here\r\nnor here' }])
+    const parts = readEml(eml(['Content-Type: multipart/mixed; boundary=f'], ['--f', 'Content-Type: text/plain', 'bar', '--f--'].join('\r\n')))
+    expect(parts.body).toEqual([{ text: 'bar' }])
+    // a header folded without its blank, and Exchange's first line, are not the body
+    const folded = readEml(latin1('Microsoft Mail Internet Headers Version 2.0\r\nFrom: a@x.org\r\nX-Long: one\r\ntwo\r\nSubject: kept\r\n\r\nBody'))
+    expect([folded.subject, folded.from[0].addr, folded.body]).toEqual(['kept', 'a@x.org', [{ text: 'Body' }]])
+    // the root of a related message: the part of the type it says, not a picture before it
+    const related = readEml(
+      eml(
+        ['Content-Type: multipart/related; type="text/html"; boundary=r'],
+        ['--r', 'Content-Type: image/png', 'Content-Location: image1', 'Content-Transfer-Encoding: base64', '', b64(png(2, 2)), '--r', 'Content-Type: text/html', '', '<p>def<img src="image1"></p>', '--r--'].join('\r\n'),
+      ),
+    )
+    expect(related.body).toEqual([{ html: '<p>def<img src="image1"></p>' }])
+    expect(related.attachments.map((a) => a.location)).toEqual(['image1'])
+    // a name with a line break in it
+    const named = readEml(eml(['Content-Type: application/pdf', 'Content-Disposition: attachment; filename="=?UTF-8?B?' + Buffer.from('Konto\nauszug.pdf').toString('base64') + '?="'], 'x'))
+    expect(named.attachments[0].name).toBe('Konto auszug.pdf')
+  })
+
   test('emlx: the length line and the property list after the message are left out', () => {
     const msg = 'From: a@x.org\nSubject: Apple\n\nBody.\n'
     const m = readEmlx(latin1(`${msg.length}\n${msg}<?xml version="1.0"?><plist><dict/></plist>`))
@@ -300,6 +327,52 @@ describe('mail: Outlook items', () => {
     const secret = readMsg(msgFile({ subject: 'Secret', messageClass: 'IPM.Note.SMIME', attachments: [{ name: 'smime.p7m', mime: 'application/pkcs7-mime', data: Uint8Array.of(0x30, 0x80, 1, 2, 3) }] }))
     expect(secret.encrypted).toBe(true)
     expect(secret.attachments.map((a) => a.name)).toEqual(['smime.p7m'])
+  })
+
+  test('an item signed in clear: its attachments are those of the message it carries whole (multipart/signed)', () => {
+    const whole = latin1(
+      [
+        'Content-Type: multipart/signed; protocol="application/x-pkcs7-signature"; boundary=s',
+        '',
+        '--s',
+        'Content-Type: multipart/mixed; boundary=m',
+        '',
+        '--m',
+        'Content-Type: text/plain',
+        '',
+        'Body.',
+        '--m',
+        'Content-Type: application/pdf; name="report.pdf"',
+        'Content-Disposition: attachment; filename="report.pdf"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        b64(latin1('%PDF-1.4 x')),
+        '--m--',
+        '--s',
+        'Content-Type: application/x-pkcs7-signature; name=smime.p7s',
+        '',
+        'MIAG',
+        '--s--',
+      ].join('\r\n'),
+    )
+    const m = readMsg(msgFile({ subject: 'Signed', messageClass: 'IPM.Note.SMIME.MultipartSigned', html: '<p>Body.</p>', attachments: [{ name: 'smime.p7m', mime: 'multipart/signed', data: whole }] }))
+    expect(m.body).toEqual([{ html: '<p>Body.</p>' }])
+    expect(m.attachments.map((a) => [a.name, a.type, binary(a.data!)])).toEqual([['report.pdf', 'application/pdf', '%PDF-1.4 x']])
+    expect(m.encrypted).toBeUndefined()
+  })
+
+  test('8-bit strings in the message code page, else its language’s; the HTML in the Internet code page (Apache POI reads them so)', () => {
+    const cp1252 = latin1('Subject \xf6\xe4\xfc Subject')
+    // the Internet code page says UTF-8: the strings are still the message's (Outlook's way)
+    const utf8Internet = readMsg(msgFile({ extra: { 0x0037: { ansi: cp1252 }, 0x1000: { ansi: latin1('Body \xf6\xe4\xfc') }, 0x3ffd: { long: 1252 }, 0x3fde: { long: 65001 } } }))
+    expect([utf8Internet.subject, utf8Internet.body]).toEqual(['Subject öäü Subject', [{ text: 'Body öäü' }]])
+    // HTML bytes in the Internet code page, the subject in the message's
+    const html = readMsg(msgFile({ extra: { 0x0037: { ansi: cp1252 }, 0x1013: { bin: latin1('<p>\xe0\xe2\xf2</p>') }, 0x3ffd: { long: 1252 }, 0x3fde: { long: 1251 } } }))
+    expect([html.subject, html.body]).toEqual(['Subject öäü Subject', [{ html: '<p>авт</p>' }]])
+    // no code page: the language's (Russian: Windows-1251)
+    const russian = readMsg(msgFile({ extra: { 0x0037: { ansi: latin1('\xe0\xe2\xf2') }, 0x3ff1: { long: 1049 } } }))
+    expect(russian.subject).toBe('авт')
+    expect([lcidCodepage(0x0804), lcidCodepage(0x0404), lcidCodepage(1041), lcidCodepage(1045), lcidCodepage(0x0c1a), lcidCodepage(1033)]).toEqual([936, 950, 932, 1250, 1251, 1252])
   })
 })
 
@@ -445,6 +518,25 @@ describe('mail: the document', () => {
     expect(rows[1].match(/<w:tc>/g)!.length).toBe(2)
     expect(rows[1]).toMatch(/<w:tcPr><w:tcW w:w="\d+" w:type="dxa"\/><w:gridSpan w:val="2"\/><w:vMerge\/><\/w:tcPr>/)
     expect(layout.match(/<w:vMerge\/>/g)!.length).toBe(1)
+  })
+
+  test('a newsletter: its one-column layout tables are read as their content, the tables inside as tables; box colors stay off dark text', async () => {
+    const html = [
+      '<table width="100%" bgcolor="#eeeeee"><tr><td></td><td>',
+      '<table bgcolor="#ffffff"><tr><td style="background:#1c1d1f;color:#ffffff">Your order</td></tr>',
+      '<tr><td><p>Hello there</p>',
+      '<table><tr><th>Item</th><th>Price</th></tr><tr><td>Course<table><tr><td>Start</td></tr></table></td><td>10.99</td></tr></table>',
+      '</td></tr></table>',
+      '</td><td></td></tr></table>',
+    ].join('')
+    const { blocks } = await open(eml(['From: a@x.org', 'Subject: News', 'Content-Type: text/html'], html), 'news.eml')
+    const body = blocks.slice(blocks.findIndex((b) => b.t === 'p' && textOf(b) === 'Your order'))
+    // the layout tables are gone: the banner and the greeting are paragraphs; the table of two columns is a table
+    expect(body.map((b) => (b.t === 'tbl' ? `table ${b.rows.length}x${b.rows[0].cells.length}` : textOf(b)))).toEqual(['Your order', 'Hello there', 'table 2x2'])
+    // light text keeps its box's dark background; dark text has none of the grey page or the white box
+    const runs = paras(body).flatMap((p) => p.runs).filter((r) => r.t === 'text')
+    expect(runs.find((r) => r.text === 'Your order')).toMatchObject({ s: { color: '#ffffff', shd: '#1c1d1f' } })
+    expect(runs.find((r) => r.text === 'Hello there')!.s.shd).toBeUndefined()
   })
 
   test('found by its content (no name, a MIME type), not mistaken: web pages saved as MHTML, other text', () => {

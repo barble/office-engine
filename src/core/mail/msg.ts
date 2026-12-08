@@ -5,7 +5,7 @@
  */
 import { Cfb } from '../legacy/cfb'
 import { decode } from '../legacy/rtf/codepage'
-import { parseAddresses, parseDate, parseEntity, binary, PKCS7, readEml, signedContent } from './mime'
+import { fileName, parseAddresses, parseDate, parseEntity, binary, PKCS7, readEml, signedContent } from './mime'
 import { decompressRtf, unwrapRtf } from './rtf'
 import type { MailAddress, MailAttachment, MailBody, MailMessage } from './types'
 
@@ -42,6 +42,7 @@ const RTF_COMPRESSED = 0x1009
 const HTML = 0x1013
 const INTERNET_CPID = 0x3fde
 const MESSAGE_CODEPAGE = 0x3ffd
+const MESSAGE_LOCALE_ID = 0x3ff1
 const RECIPIENT_TYPE = 0x0c15
 const DISPLAY_NAME = 0x3001
 const ADDRTYPE = 0x3002
@@ -63,11 +64,33 @@ const MAX_DEPTH = 16
 
 const hex4 = (n: number) => n.toString(16).toUpperCase().padStart(4, '0')
 
+const UTF8 = 65001
+
+/** the Windows code page of a language (its LCID), for 8-bit text: Western (1252) for the languages not named */
+export function lcidCodepage(lcid: number): number {
+  const lang = lcid & 0x3ff
+  if (lang === 0x04) return [0x0804, 0x1004].includes(lcid & 0xffff) ? 936 : 950
+  if (lang === 0x1a) return [0x0c1a, 0x1c1a, 0x301a].includes(lcid & 0xffff) ? 1251 : 1250
+  const by: Record<number, number> = {
+    // Cyrillic
+    0x19: 1251, 0x22: 1251, 0x02: 1251, 0x23: 1251, 0x2f: 1251, 0x3f: 1251, 0x40: 1251, 0x44: 1251, 0x50: 1251,
+    // Central European
+    0x15: 1250, 0x05: 1250, 0x0e: 1250, 0x1b: 1250, 0x24: 1250, 0x18: 1250, 0x1c: 1250,
+    // Baltic
+    0x27: 1257, 0x26: 1257, 0x25: 1257,
+    0x08: 1253, 0x1f: 1254, 0x2c: 1254, 0x0d: 1255, 0x01: 1256, 0x29: 1256, 0x20: 1256, 0x2a: 1258, 0x1e: 874, 0x11: 932, 0x12: 949,
+  }
+  return by[lang] ?? 1252
+}
+
 /** the MAPI properties of one object (the message, a recipient, an attachment): a storage of the compound file */
 class Props {
   private fixed = new Map<number, { type: number; at: number }>()
   private dv: DataView
+  /** the code page of 8-bit strings */
   private codepage = 1252
+  /** the code page of the body (its HTML bytes, its 8-bit text), when the item says one */
+  private internet?: number
 
   /** `dir`: the storage's path with a trailing "/" ('' for the root); `skip`: the size of the property stream's header */
   constructor(private cfb: Cfb, private dir: string, skip: number) {
@@ -77,12 +100,28 @@ class Props {
       const tag = this.dv.getUint32(p, true)
       this.fixed.set(tag >>> 16, { type: tag & 0xffff, at: p + 8 })
     }
-    this.codepage = this.long(INTERNET_CPID) ?? this.long(MESSAGE_CODEPAGE) ?? 1252
+    // (as Outlook writes them, and Apache POI reads them: the strings in the message's code page, else its language's;
+    // the Internet code page is the body's, and may say UTF-8 while the strings are not)
+    const lcid = this.long(MESSAGE_LOCALE_ID)
+    const internet = this.long(INTERNET_CPID)
+    this.internet = internet || undefined
+    this.codepage = this.long(MESSAGE_CODEPAGE) || (lcid ? lcidCodepage(lcid) : undefined) || (internet && internet !== UTF8 ? internet : undefined) || 1252
   }
 
   /** text in the code page of the message (also of an attachment or recipient, which have none of their own) */
   setCodepage(cp: number) {
-    if (!this.fixed.has(INTERNET_CPID) && !this.fixed.has(MESSAGE_CODEPAGE)) this.codepage = cp
+    if (!this.fixed.has(MESSAGE_CODEPAGE) && !this.fixed.has(MESSAGE_LOCALE_ID) && !this.fixed.has(INTERNET_CPID)) this.codepage = cp
+  }
+
+  /** the code page of the HTML body's bytes */
+  get htmlCp(): number {
+    return this.internet ?? this.codepage
+  }
+
+  /** the plain-text body: an 8-bit one is in the Internet code page, unless that says UTF-8 (Outlook writes it in the message's) */
+  body(id: number): string {
+    const ansi = this.internet && this.internet !== UTF8 && !this.cfb.has(`${this.dir}__substg1.0_${hex4(id)}${hex4(PT_UNICODE)}`) ? this.cfb.stream(`${this.dir}__substg1.0_${hex4(id)}${hex4(PT_STRING8)}`) : undefined
+    return ansi ? decode(ansi, this.internet!).replace(/\0+$/, '') : this.str(id)
   }
 
   get cp(): number {
@@ -205,6 +244,18 @@ class MsgReader {
       const a = this.attachment(e.path + '/', p.cp, depth)
       if (a) msg.attachments.push(a)
     }
+    // S/MIME signed in clear: the item has the body, and one attachment (smime.p7m) is the whole message as it was sent,
+    // its attachments with it: those are the ones the item has
+    if (/^IPM\.Note\.(?:SMIME|Secure)\.MultipartSigned/i.test(itemClass)) {
+      const whole = msg.attachments.find((a) => a.data && /^multipart\/signed\b/i.test(a.type))
+      if (whole?.data) {
+        const signed = readEml(whole.data)
+        if (signed.body.length || signed.attachments.length) {
+          if (!msg.body.length) msg.body = signed.body
+          msg.attachments = [...msg.attachments.filter((a) => a !== whole), ...signed.attachments]
+        }
+      }
+    }
     // S/MIME: the message is the item's one attachment (smime.p7m). Signed only, it is read from there; else it is encrypted
     if (/^IPM\.Note\.(?:SMIME|Secure)(?!\.MultipartSigned)/i.test(itemClass)) {
       const p7m = msg.attachments.find((a) => a.data && (PKCS7.test(a.type.split(';')[0].trim()) || /\.p7m$/i.test(a.name)))
@@ -221,10 +272,10 @@ class MsgReader {
   /** the body: HTML (PR_HTML, else the HTML the RTF body wraps), else the RTF itself, else the plain text */
   private body(p: Props): MailBody[] {
     const html = p.bytes(HTML)
-    if (html?.length) return [{ html: htmlText(html, p.cp) }]
+    if (html?.length) return [{ html: htmlText(html, p.htmlCp) }]
     const htmlStr = p.str(HTML)
     if (htmlStr) return [{ html: htmlStr }]
-    const text = p.str(BODY)
+    const text = p.body(BODY)
     const compressed = p.bytes(RTF_COMPRESSED)
     if (compressed?.length) {
       try {
@@ -244,7 +295,7 @@ class MsgReader {
     const a = new Props(this.cfb, dir, 8)
     a.setCodepage(cp)
     const method = a.long(ATTACH_METHOD)
-    const name = (a.str(ATTACH_LONG_FILENAME) || a.str(ATTACH_FILENAME) || a.str(DISPLAY_NAME)).replace(/[\\/]+/g, '_')
+    const name = fileName(a.str(ATTACH_LONG_FILENAME) || a.str(ATTACH_FILENAME) || a.str(DISPLAY_NAME))
     const cid = a.str(ATTACH_CONTENT_ID).replace(/^<|>$/g, '')
     const location = a.str(ATTACH_CONTENT_LOCATION)
     const type = a.str(ATTACH_MIME_TAG).toLowerCase()
