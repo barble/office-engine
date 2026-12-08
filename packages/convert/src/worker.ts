@@ -1,6 +1,7 @@
 /** A conversion thread of the pool (pool.ts): one file at a time, the bytes moved in and out, never copied. */
-import { parentPort } from 'node:worker_threads'
+import { parentPort, workerData } from 'node:worker_threads'
 import { convert, ConvertError, type ConvertOptions } from './convert'
+import { shareFontCache } from './fonts'
 
 export interface Job {
   id: number
@@ -17,6 +18,14 @@ export interface FontsMessage {
 export type JobResult =
   | { id: number; ok: true; result: Awaited<ReturnType<typeof convert>> }
   | { id: number; ok: false; error: string; code?: ConvertError['code'] }
+
+/** what the pool tells a thread when it starts it */
+export interface ThreadData {
+  /** the threads of the pool: each keeps its share of the font files read */
+  threads: number
+}
+
+shareFontCache((workerData as ThreadData | undefined)?.threads ?? 1)
 
 let shared: ConvertOptions['fonts']
 

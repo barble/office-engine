@@ -180,9 +180,30 @@ export function systemFonts(): Promise<FontFile[]> {
 
 /** bytes of font files read lately, by path, up to this many bytes: a server reads the same few for every file */
 const CACHE_BYTES = 256 * 1024 * 1024
+/** what this thread keeps of them: all of it, or its share (see `shareFontCache`) */
+let cacheMax = CACHE_BYTES
 /** files read and kept, the most recently used last */
 const cache = new Map<string, Uint8Array>()
 let cached = 0
+
+/** the files used longest ago are let go of, down to what is kept */
+function trimCache(): void {
+  for (const [k, v] of cache) {
+    if (cached <= cacheMax) break
+    cache.delete(k)
+    cached -= v.byteLength
+  }
+}
+
+/**
+ * Each conversion thread reads and keeps font files of its own (their bytes are not part of its heap, so not of the
+ * `memory` it may use): a thread of a pool of `threads` keeps its share of the cache, and the pool as a whole no more
+ * than one thread alone would. A file larger than the share is read for each conversion that needs it.
+ */
+export function shareFontCache(threads: number): void {
+  cacheMax = Math.floor(CACHE_BYTES / Math.max(1, Math.floor(threads) || 1))
+  trimCache()
+}
 /** files being read: one read for every conversion that asks at the same time */
 const reading = new Map<string, Promise<Uint8Array>>()
 
@@ -200,14 +221,10 @@ export function readFontFile(path: string): Promise<Uint8Array> {
     (bytes) => {
       reading.delete(path)
       // (a file larger than the whole cache is not kept)
-      if (bytes.byteLength <= CACHE_BYTES) {
+      if (bytes.byteLength <= cacheMax) {
         cache.set(path, bytes)
         cached += bytes.byteLength
-        for (const [k, v] of cache) {
-          if (cached <= CACHE_BYTES) break
-          cache.delete(k)
-          cached -= v.byteLength
-        }
+        trimCache()
       }
       return bytes
     },

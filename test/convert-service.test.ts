@@ -918,3 +918,48 @@ describe('PDF: final check', () => {
     }
   })
 })
+
+describe('PDF: second review', () => {
+  const dir = mkdtempSync(`${tmpdir()}/office-convert-pdf7-`)
+  afterAll(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(`${dir}/calibri.ttf`, testFont({ family: 'Calibri', advance: 500 }))
+  const fonts = [{ family: 'Calibri', src: `${dir}/calibri.ttf` }]
+
+  test('the font files kept in memory: a thread of a pool keeps its share, so the pool keeps no more than one thread alone', async () => {
+    const { readFontFile, shareFontCache } = await import('../packages/convert/src/fonts')
+    const [a, b, c] = ['a', 'b', 'c'].map((n) => `${dir}/${n}.bin`)
+    writeFileSync(a, new Uint8Array(200))
+    writeFileSync(b, new Uint8Array(200))
+    writeFileSync(c, new Uint8Array(300))
+    try {
+      // alone: both files are kept, a second read is the first one's bytes
+      shareFontCache(1)
+      const first = await readFontFile(a)
+      const second = await readFontFile(b)
+      expect(await readFontFile(a)).toBe(first)
+      // one of 2^20 threads: a share of 256 bytes. The file used longest ago is let go of at once
+      shareFontCache(2 ** 20)
+      expect(await readFontFile(a)).toBe(first)
+      expect(await readFontFile(b)).not.toBe(second)
+      // (which let go of the other, in its turn)
+      expect(await readFontFile(a)).not.toBe(first)
+      // a file larger than the share is read each time
+      expect(await readFontFile(c)).not.toBe(await readFontFile(c))
+    } finally {
+      shareFontCache(1)
+    }
+  })
+
+  test('nothing to write is the request’s: every slide hidden, none asked for, only hidden ones asked for', async () => {
+    const engine = new Engine(() => {})
+    const info = await engine.open(S('sample.pptx'), { name: 'sample.pptx' })
+    for (const s of info.pptx!.slides) await engine.call('pptx.slides', [{ op: 'hide', index: s.index, hidden: true }])
+    const hidden = new Uint8Array(await ((await engine.call('save', [])) as Blob).arrayBuffer())
+    const failure = (data: Uint8Array, opts: Parameters<typeof convert>[1]) => convert(data, { to: 'pdf', fonts, ...opts }).catch((e) => [e instanceof ConvertError && e.code, e.message])
+    expect(await failure(hidden, {})).toEqual(['unsupported', 'Every slide is hidden: ask for them with `hidden: true`'])
+    expect(await failure(hidden, { slides: [0, 1] })).toEqual(['unsupported', 'Every slide asked for is hidden: ask for them with `hidden: true`'])
+    expect(await failure(S('sample.pptx'), { slides: [] })).toEqual(['unsupported', 'No slides were asked for'])
+    // asked for, they are written
+    expect((await convert(hidden, { to: 'pdf', fonts, hidden: true, slides: [0, 1] })).ext).toBe('pdf')
+  })
+})

@@ -270,11 +270,16 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
         })
         await call('fonts.set', opts.fonts ?? (await systemFonts()))
         aborted(opts.signal)
-        if (opts.slides) for (const i of opts.slides) if (!Number.isInteger(i) || i < 0 || i >= info.pptx!.slides.length) throw new ConvertError(`No slide ${i + 1}: the presentation has ${info.pptx!.slides.length}`, 'unsupported')
-        out = (await call('pdf', { ...(opts.slides ? { slides: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) }).catch((e: Error) => {
-          // (every slide hidden, or none asked for: the request, not the file)
-          throw /hidden|No slides/.test(e.message) ? new ConvertError(e.message, 'unsupported') : e
-        })) as Blob
+        const all = info.pptx!.slides
+        if (opts.slides) for (const i of opts.slides) if (!Number.isInteger(i) || i < 0 || i >= all.length) throw new ConvertError(`No slide ${i + 1}: the presentation has ${all.length}`, 'unsupported')
+        // every slide hidden, or none asked for: the request, not the file. Seen here, in the slides the file has, not
+        // read back from the words of an error of the engine (any other failure of it is the file's, or ours)
+        const written = (opts.slides ?? all.map((s) => s.index)).filter((i) => opts.hidden || !all[i].hidden)
+        if (!written.length) {
+          const what = opts.slides?.length ? 'Every slide asked for is hidden: ask for them with `hidden: true`' : opts.slides ? 'No slides were asked for' : 'Every slide is hidden: ask for them with `hidden: true`'
+          throw new ConvertError(what, 'unsupported')
+        }
+        out = (await call('pdf', { ...(opts.slides ? { slides: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) })) as Blob
       } else {
         const slides: SlideModel[] = []
         for (const s of info.pptx!.slides) {

@@ -6,7 +6,7 @@ import { availableParallelism } from 'node:os'
 import { Worker } from 'node:worker_threads'
 import { convert, ConvertError, pdfRefused, refusedBytes, type ConvertOptions, type Converted } from './convert'
 import { systemFonts, type FontFile } from './fonts'
-import type { FontsMessage, Job, JobResult } from './worker'
+import type { FontsMessage, Job, JobResult, ThreadData } from './worker'
 
 export interface ConverterOptions {
   /** threads converting at once (default: the number of CPUs); 0 converts on this thread, without time limits */
@@ -316,7 +316,7 @@ export class Converter {
   }
 
   private spawn(): Thread {
-    const worker = new Worker(WORKER_URL, this.memory ? { resourceLimits: { maxOldGenerationSizeMb: this.memory } } : {})
+    const worker = new Worker(WORKER_URL, { workerData: { threads: this.workers } satisfies ThreadData, ...(this.memory ? { resourceLimits: { maxOldGenerationSizeMb: this.memory } } : {}) })
     const thread: Thread = { worker }
     worker.on('message', (msg: JobResult) => {
       const task = thread.task
