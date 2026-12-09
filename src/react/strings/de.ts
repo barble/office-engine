@@ -559,6 +559,8 @@ export const de: Strings = {
   pdf: {
     status: (page: number, count: number, locale: string | undefined = undefined) => `Seite ${page.toLocaleString(locale)} von ${count.toLocaleString(locale)}`,
     noReader: 'Dieser Viewer kann keine PDF-Dateien anzeigen: pdf.js wurde ihm nicht übergeben. Laden Sie die Datei herunter, um sie zu öffnen.',
+    /** the pdf.js the viewer was given could not even be parsed: its build needs `class … static {}` and `Promise.withResolvers` */
+    engineTooOld: 'Dieser Browser ist zu alt für das hier übergebene pdf.js: PDF-Dateien brauchen Chrome oder Edge 119, Firefox 121 oder Safari 17.4. Laden Sie die Datei herunter, oder geben Sie dem Viewer ein älteres pdf.js.',
     notShown: 'Die PDF-Datei wird nicht angezeigt.',
     password: 'Diese PDF-Datei ist durch ein Kennwort geschützt.',
     wrongPassword: 'Das Kennwort ist falsch. Versuchen Sie es erneut.',

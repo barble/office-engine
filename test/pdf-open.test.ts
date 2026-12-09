@@ -3,6 +3,10 @@ import { Engine } from '../src/core/worker/engine'
 import { isPdf, namedPdf } from '../src/core/filetype'
 import { importFile, OPEN_ACCEPT } from '../src/react/file/importFile'
 import { pdfAssets, workerBeside } from '../src/react/pdf/pdfjs'
+import { failure } from '../src/react/pdf/PdfView'
+import { de } from '../src/react/strings/de'
+import { en } from '../src/react/strings/en'
+import { zhCn } from '../src/react/strings/zh-cn'
 import { convert } from '../packages/convert/src/convert'
 import { longPdf, samplePdf } from './pdf-builder'
 
@@ -84,6 +88,23 @@ describe('pdf.js given by its address', () => {
     expect(pdfAssets({ module: () => Promise.resolve({}), assets: 'https://files.example/pdfjs' }).cMapUrl).toBe('https://files.example/pdfjs/cmaps/')
     // imported by the host's bundler: where its files are is not known
     expect(pdfAssets(() => Promise.resolve({}))).toEqual({})
+  })
+})
+
+describe('a PDF that does not open says what went wrong', () => {
+  const raised = (name: string, message: string) => Object.assign(new Error(message), { name })
+  test('a pdf.js the engine cannot parse is told apart from a damaged file', () => {
+    // an engine without `class … static {}` (Chrome before 94) throws this on the pdf.js build itself
+    expect(failure(raised('SyntaxError', "Unexpected token '{'"), en)).toBe(en.pdf.engineTooOld)
+    // also when the failure is wrapped in another error type, only the wording left
+    expect(failure(raised('TypeError', "Unexpected token '{'"), en)).toBe(en.pdf.engineTooOld)
+    expect(failure(raised('InvalidPDFException', 'Invalid PDF structure'), en)).toBe(en.pdf.damaged)
+    expect(failure(raised('PasswordException', 'No password given'), en)).toBe(en.pdf.password)
+    // anything else is shown as it was raised
+    expect(failure(new Error('Range: bad request'), en)).toBe('Range: bad request')
+    // every table has the wording, not only English
+    expect(failure(raised('SyntaxError', 'x'), zhCn)).toBe(zhCn.pdf.engineTooOld)
+    expect(failure(raised('SyntaxError', 'x'), de)).toBe(de.pdf.engineTooOld)
   })
 })
 

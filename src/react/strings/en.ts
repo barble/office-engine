@@ -577,6 +577,8 @@ export const en = {
     status: (page: number, count: number, locale: string | undefined = undefined) => `Page ${locale ? page.toLocaleString(locale) : page} of ${locale ? count.toLocaleString(locale) : count}`,
     /** the viewer was given no pdf.js (`pdfjs`) */
     noReader: 'This viewer cannot show PDF files: it was not given pdf.js. Download the file to open it.',
+    /** the pdf.js the viewer was given could not even be parsed: its build needs `class … static {}` and `Promise.withResolvers` */
+    engineTooOld: 'This browser is too old for the pdf.js given here: PDF files need Chrome or Edge 119, Firefox 121 or Safari 17.4. Download the file to open it, or give the viewer an older pdf.js.',
     notShown: 'PDF not shown.',
     password: 'This PDF is protected by a password.',
     wrongPassword: 'That password is not this PDF’s: try again.',

@@ -74,12 +74,15 @@ export interface PdfViewProps {
   onStatus?: (s: string) => void
 }
 
-/** the message for a file pdf.js does not open */
-function failure(e: unknown, t: Strings): string {
-  const name = (e as { name?: string })?.name
+/** the text a failed opening is shown with: what pdf.js raised, named where the viewer has a wording for it */
+export function failure(e: unknown, t: Strings): string {
+  const { name, message } = (e ?? {}) as { name?: string; message?: string }
   if (name === 'PasswordException') return t.pdf.password
   if (name === 'InvalidPDFException') return t.pdf.damaged
-  return (e as Error)?.message || String(e)
+  // the pdf.js a host gave cannot be parsed at all: current builds use `class … static {}` and
+  // `Promise.withResolvers`, and the engine says "Unexpected token '{'", which tells a reader nothing
+  if (name === 'SyntaxError' || /^Unexpected (?:token|end of input)/.test(message ?? '')) return t.pdf.engineTooOld
+  return message || String(e)
 }
 
 const SAFE_URL = /^(?:https?|mailto|tel):/i

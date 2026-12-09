@@ -575,6 +575,8 @@ export const zhCn: Strings = {
     status: (page: number, count: number, locale: string | undefined = undefined) => `第 ${locale ? page.toLocaleString(locale) : page} 页，共 ${locale ? count.toLocaleString(locale) : count} 页`,
     /** the viewer was given no pdf.js (`pdfjs`) */
     noReader: '此查看器无法显示 PDF 文件：未提供 pdf.js。请下载文件后打开。',
+    /** the pdf.js the viewer was given could not even be parsed: its build needs `class … static {}` and `Promise.withResolvers` */
+    engineTooOld: '当前浏览器版本过低，无法运行此处提供的 pdf.js：查看 PDF 需要 Chrome / Edge 119、Firefox 121 或 Safari 17.4。请下载文件后打开，或为查看器提供更早版本的 pdf.js。',
     notShown: 'PDF 未显示。',
     password: '此 PDF 受密码保护。',
     wrongPassword: '密码与此 PDF 不符，请重试。',
