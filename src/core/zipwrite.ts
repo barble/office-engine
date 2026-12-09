@@ -1,5 +1,6 @@
 import { normalize, type ZipArchive } from './zip'
-import { hasRawDeflate } from './streams'
+import { hasDeflate, hasRawDeflate } from './streams'
+import { deflateRaw } from './zlib'
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256)
@@ -28,12 +29,41 @@ interface Deflated {
   csize: number
 }
 
+/** A stream collected into one buffer, with the CRC32 and size of it. */
+async function gather(input: ReadableStream<Uint8Array>): Promise<{ data: Uint8Array; crc: number; size: number }> {
+  const reader = input.getReader()
+  const chunks: Uint8Array[] = []
+  let crc = 0
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    crc = crc32(value, crc)
+    chunks.push(value)
+    size += value.length
+  }
+  const data = new Uint8Array(size)
+  let p = 0
+  for (const c of chunks) {
+    data.set(c, p)
+    p += c.length
+  }
+  return { data, crc, size }
+}
+
 /**
  * Deflates (raw) a stream while computing CRC32 and sizes. Runtimes without `deflate-raw`
  * use `deflate` instead; its zlib envelope (2-byte header, 4-byte Adler-32) is stripped
- * from the result, leaving the raw DEFLATE bytes a ZIP part needs.
+ * from the result, leaving the raw DEFLATE bytes a ZIP part needs. A runtime with no
+ * `CompressionStream` at all (Chrome / Edge before 80) deflates in `core/zlib.ts`.
  */
 async function deflate(input: ReadableStream<Uint8Array>): Promise<Deflated> {
+  if (!hasRawDeflate() && !hasDeflate('deflate')) {
+    // the JavaScript deflater needs the bytes at once, and the sizes come with them
+    const all = await gather(input)
+    const packed = deflateRaw(all.data)
+    return { chunks: [packed], crc: all.crc, size: all.size, csize: packed.length }
+  }
   let crc = 0
   let size = 0
   const counted = input.pipeThrough(

@@ -2,7 +2,8 @@ import { decodeXml } from './xml'
 import { notOffice, PASSWORD_MESSAGE } from './filetype'
 import type { ByteSource } from './source'
 import { crc32 } from './zipwrite'
-import { hasRawInflate } from './streams'
+import { hasInflate } from './streams'
+import { DeflateError, inflateRaw } from './zlib'
 
 export interface ZipEntry {
   name: string
@@ -125,13 +126,64 @@ function gzipTail(crc: number, size: number): Uint8Array {
 }
 
 /**
+ * A part inflated in JavaScript, for a runtime with no compression streams at all (Chrome / Edge before 80).
+ * The compressed bytes are gathered and unpacked in one pass — DEFLATE decodes a whole block's bits together —
+ * so a part is held unpacked while it is read. Only engines old enough to lack the native path pay for it, and
+ * `limit` still caps what a file may ask for.
+ */
+function jsInflated(raw: ReadableStream<Uint8Array>, e: ZipEntry, limit: number): ReadableStream<Uint8Array> {
+  const reader = raw.getReader()
+  const out: Uint8Array[] = []
+  let next = 0
+  let unpacked = false
+  return new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      try {
+        if (!unpacked) {
+          unpacked = true
+          const packed: Uint8Array[] = []
+          let size = 0
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            packed.push(value)
+            size += value.length
+          }
+          const all = new Uint8Array(size)
+          let p = 0
+          for (const c of packed) {
+            all.set(c, p)
+            p += c.length
+          }
+          try {
+            inflateRaw(all, (b) => out.push(b), limit)
+          } catch (err) {
+            throw err instanceof DeflateError && err.message === 'too large' ? tooLarge(e.name, limit) : err
+          }
+        }
+        if (next === out.length) {
+          ctrl.close()
+          return
+        }
+        ctrl.enqueue(out[next++])
+      } catch (err) {
+        ctrl.error(err)
+      }
+    },
+    cancel: (reason) => reader.cancel(reason),
+  })
+}
+
+/**
  * A ZIP part packed with raw DEFLATE, inflated on every runtime. `deflate-raw` is the direct
  * format; where it is missing, the bytes are wrapped in a gzip envelope and the older `gzip`
- * format is used. The checksums come from the ZIP directory, or — when a writer left the CRC
- * at zero — from the bytes as they are unpacked.
+ * format is used; where there is no `DecompressionStream` at all, `core/zlib.ts` unpacks it.
+ * The checksums come from the ZIP directory, or — when a writer left the CRC at zero — from the
+ * bytes as they are unpacked.
  */
-function inflateDeflated(raw: ReadableStream<Uint8Array>, e: ZipEntry): ReadableStream<Uint8Array> {
-  if (hasRawInflate()) return raw.pipeThrough(new DecompressionStream('deflate-raw') as unknown as TransformStream<Uint8Array, Uint8Array>)
+function inflateDeflated(raw: ReadableStream<Uint8Array>, e: ZipEntry, limit: number): ReadableStream<Uint8Array> {
+  if (hasInflate('deflate-raw')) return raw.pipeThrough(new DecompressionStream('deflate-raw') as unknown as TransformStream<Uint8Array, Uint8Array>)
+  if (!hasInflate('gzip')) return jsInflated(raw, e, limit)
 
   // A writer that leaves CRC at 0 gives nothing to check against; the gzip envelope still needs
   // a real one, so compute it from the inflated chunks and release the trailer once the part's
@@ -345,7 +397,7 @@ export class ZipArchive {
       return e.compSize > limit ? capped(stored, limit, e.name) : stored
     }
     if (e.method === 8) {
-      const inflated = inflateDeflated(tracked(raw, source), e)
+      const inflated = inflateDeflated(tracked(raw, source), e, limit)
       return capped(guarded(inflated, e, source), limit, e.name)
     }
     throw new Error(`Unsupported ZIP compression method ${e.method} for ${e.name}`)
