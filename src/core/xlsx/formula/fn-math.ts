@@ -363,7 +363,8 @@ function precise(x: number, sig: number, up: boolean): number {
 function combin(n: number, k: number): number {
   k = Math.min(k, n - k)
   let r = 1
-  for (let i = 1; i <= k; i++) r = (r * (n - k + i)) / i
+  // (each factor is 2 or more: past what a number holds within 1024 of them, whatever k is)
+  for (let i = 1; i <= k && r !== Infinity; i++) r = (r * (n - k + i)) / i
   return r < 2 ** 53 ? Math.round(r) : r
 }
 

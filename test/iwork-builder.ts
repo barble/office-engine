@@ -332,9 +332,9 @@ export function tableInfo(
     merges?: [number, number, number, number][]
     bodyStyle?: number
     headerStyle?: number
-    /** table style with banded rows of this fill; `sidecar`: an empty stroke sidecar (a table without lines) */
+    /** table style with banded rows of this fill; `sidecar`: an empty stroke sidecar (a table without lines), or the fields of one */
     band?: string
-    sidecar?: boolean
+    sidecar?: boolean | Record<number, V>
     frame?: [number, number]
     name?: string
     /** header rows stay in view */
@@ -443,7 +443,7 @@ export function tableInfo(
       24: opts.bodyStyle === undefined ? undefined : ref(opts.bodyStyle),
       25: opts.headerStyle === undefined ? undefined : ref(opts.headerStyle),
       3: opts.band ? ref(b.add(6003, msg({ 1: styleInfo('Table Style'), 11: msg({ 1: true, 2: msg({ 1: color(opts.band) }) }) }))) : undefined,
-      49: opts.sidecar ? ref(b.add(6305, msg({ 1: 0, 2: nc, 3: nr }))) : undefined,
+      49: opts.sidecar ? ref(b.add(6305, msg({ 1: 0, 2: nc, 3: nr, ...(opts.sidecar === true ? {} : opts.sidecar) }))) : undefined,
     }),
   )
   return b.add(T.TABLE_INFO, msg({ 1: drawable(widths.reduce((x, y) => x + y, 0), nr * (opts.frame ? 50 : 22), opts.frame?.[0], opts.frame?.[1]), 2: ref(model) }))

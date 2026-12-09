@@ -527,8 +527,10 @@ function groupBy(a: Val[], ev: Ev): Val {
     for (const top of groups(gs.map((g) => [g.key[0]]), gs.map((_, i) => i))) {
       const body = top.rows.map((i) => gs[i].out)
       const sub = total('', [top.key[0]], top.rows.flatMap((i) => gs[i].rows))
-      if (depth < 0) res.push(sub, ...body)
-      else res.push(...body, sub)
+      // (one by one: a call does not take a row for each of 200 000 groups as its arguments)
+      if (depth < 0) res.push(sub)
+      for (const row of body) res.push(row)
+      if (depth >= 0) res.push(sub)
     }
   } else for (const g of gs) res.push(g.out)
   if (depth !== 0 && rows.length) {
@@ -583,7 +585,7 @@ function pivotBy(a: Val[], ev: Ev): Val {
     if (rowDepth < 0) body.unshift(grand)
     else body.push(grand)
   }
-  res.push(...body)
+  for (const row of body) res.push(row)
   return out(res)
 }
 

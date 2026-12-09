@@ -30,6 +30,19 @@ const CHART = 5021
 const TABLE_INFO = 6000
 
 const MAX_DEPTH = 8
+/**
+ * What a document may draw in all. A group may list the same drawables again and again, and they others: without a
+ * limit, a file of a few kilobytes draws 100^8 of them, or one long text a million times.
+ */
+const LIMITS = {
+  /** drawables drawn, and listed by the groups drawn */
+  drawn: 250_000,
+  /** cells of the tables drawn */
+  cells: 2_000_000,
+  /** characters written for them */
+  output: 256 * 1024 * 1024,
+}
+const tooLarge = () => new Error('The document is too large to show')
 
 const emu = (pt: number) => Math.round(pt * 12700)
 const AUTONUM = [
@@ -301,6 +314,11 @@ export class KeynoteConverter {
   private part!: Part
   private ids = 1
   private depth = 0
+  private drawn = 0
+  private cells = 0
+  private written = 0
+  /** the drawables being drawn, one inside the other: one of them inside itself is not drawn again */
+  private open = new Set<number>()
   private slideIndex = 0
 
   constructor(private pkg: IworkPackage) {
@@ -405,42 +423,53 @@ export class KeynoteConverter {
   drawable(id: number | undefined, offset = { x: 0, y: 0 }): string {
     const type = this.pkg.type(id)
     const m = this.pkg.get(id)
-    if (!m || this.depth > MAX_DEPTH) return ''
+    if (!m || id === undefined || this.depth > MAX_DEPTH || this.open.has(id)) return ''
+    if (++this.drawn > LIMITS.drawn) throw tooLarge()
     this.depth++
+    this.open.add(id)
     try {
-      switch (type) {
-        case PLACEHOLDER:
-          return this.shape(m.msg(1), true, offset, true)
-        case SHAPE_INFO:
-          return this.shape(m, true, offset)
-        case SHAPE:
-        case CONNECTION_LINE:
-          return this.shape(type === CONNECTION_LINE ? m.msg(1) : m, false, offset)
-        case IMAGE:
-          return this.picture(m, offset)
-        case MOVIE:
-          return this.picture(m, offset, 15)
-        case GROUP:
-          return this.group(m, offset)
-        case TABLE_INFO: {
-          const t = readTable(this.pkg, m.ref(2)!)
-          const f = frameOf(m.msg(1))
-          return t && f ? this.table(t, { ...f, x: f.x + offset.x, y: f.y + offset.y }) : ''
-        }
-        case CHART: {
-          const f = frameOf(m.msg(1))
-          if (!f) return ''
-          const box = { ...f, x: f.x + offset.x, y: f.y + offset.y }
-          return (
-            `<p:sp>${this.nv('Sp', 'Chart', '<p:cNvSpPr/>')}<p:spPr>${xfrm(box)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${solid('F3F4F6')}<a:ln w="9525">${solid('9CA3AF')}<a:prstDash val="dash"/></a:ln></p:spPr>` +
-            `<p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="1400">${solid('6B7280')}</a:rPr><a:t>Chart</a:t></a:r></a:p></p:txBody></p:sp>`
-          )
-        }
-        default:
-          return ''
-      }
+      const xml = this.draw(type, m, offset)
+      // (what a group holds was counted as it was written)
+      if (type !== GROUP && (this.written += xml.length) > LIMITS.output) throw tooLarge()
+      return xml
     } finally {
       this.depth--
+      this.open.delete(id)
+    }
+  }
+
+  private draw(type: number | undefined, m: Msg, offset: { x: number; y: number }): string {
+    switch (type) {
+      case PLACEHOLDER:
+        return this.shape(m.msg(1), true, offset, true)
+      case SHAPE_INFO:
+        return this.shape(m, true, offset)
+      case SHAPE:
+      case CONNECTION_LINE:
+        return this.shape(type === CONNECTION_LINE ? m.msg(1) : m, false, offset)
+      case IMAGE:
+        return this.picture(m, offset)
+      case MOVIE:
+        return this.picture(m, offset, 15)
+      case GROUP:
+        return this.group(m, offset)
+      case TABLE_INFO: {
+        const t = readTable(this.pkg, m.ref(2)!)
+        const f = frameOf(m.msg(1))
+        if (t && (this.cells += t.rows * t.cols) > LIMITS.cells) throw tooLarge()
+        return t && f ? this.table(t, { ...f, x: f.x + offset.x, y: f.y + offset.y }) : ''
+      }
+      case CHART: {
+        const f = frameOf(m.msg(1))
+        if (!f) return ''
+        const box = { ...f, x: f.x + offset.x, y: f.y + offset.y }
+        return (
+          `<p:sp>${this.nv('Sp', 'Chart', '<p:cNvSpPr/>')}<p:spPr>${xfrm(box)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${solid('F3F4F6')}<a:ln w="9525">${solid('9CA3AF')}<a:prstDash val="dash"/></a:ln></p:spPr>` +
+          `<p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="1400">${solid('6B7280')}</a:rPr><a:t>Chart</a:t></a:r></a:p></p:txBody></p:sp>`
+        )
+      }
+      default:
+        return ''
     }
   }
 
@@ -544,6 +573,7 @@ export class KeynoteConverter {
   private group(m: Msg, offset: { x: number; y: number }): string {
     const f = frameOf(m.msg(1))
     const kids = m.refs(2)
+    if ((this.drawn += kids.length) > LIMITS.drawn) throw tooLarge()
     if (!f) return kids.map((k) => this.drawable(k, offset)).join('')
     const frames = kids.map((k) => frameOf(this.drawableArchive(k)))
     const inside = (ox: number, oy: number) => frames.every((c) => !c || (c.x >= ox - 1 && c.y >= oy - 1 && c.x + c.w <= ox + f.w + 1 && c.y + c.h <= oy + f.h + 1))

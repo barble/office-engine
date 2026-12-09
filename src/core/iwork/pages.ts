@@ -30,6 +30,19 @@ const WP_TABLE_INFO = 6007
 const PAGES_DOCUMENT = 10000
 
 const MAX_DEPTH = 6
+/**
+ * What a document may draw in all. A group may list the same drawables again and again, and they others: without a
+ * limit, a file of a few kilobytes draws 100^6 of them, or one long text a million times.
+ */
+const LIMITS = {
+  /** drawables drawn, and listed by the groups drawn */
+  drawn: 250_000,
+  /** cells of the tables drawn */
+  cells: 2_000_000,
+  /** characters written for them */
+  output: 256 * 1024 * 1024,
+}
+const tooLarge = () => new Error('The document is too large to show')
 
 const NUM_FMT = ['decimal', 'upperRoman', 'lowerRoman', 'upperLetter', 'lowerLetter']
 const PAGE_SWITCH = ['', ' \\* ROMAN', ' \\* roman', ' \\* ALPHABETIC', ' \\* alphabetic']
@@ -188,6 +201,11 @@ export class PagesConverter {
   private noteFormat = 0
   private docPr = 0
   private depth = 0
+  private drawn = 0
+  private cells = 0
+  private written = 0
+  /** the drawables being drawn, one inside the other: one of them inside itself is not drawn again */
+  private open = new Set<number>()
   private part = new Part('word/document.xml')
   private contentWidth = 468
   /** header / footer parts and their XML */
@@ -424,30 +442,44 @@ export class PagesConverter {
   drawable(id: number | undefined): Out[] {
     const type = this.pkg.type(id)
     const m = this.pkg.get(id)
-    if (!m || this.depth > MAX_DEPTH) return []
+    if (!m || id === undefined || this.depth > MAX_DEPTH || this.open.has(id)) return []
+    if (++this.drawn > LIMITS.drawn) throw tooLarge()
     this.depth++
+    this.open.add(id)
     try {
-      switch (type) {
-        case IMAGE: {
-          const img = this.image(m)
-          return img ? [{ run: img }] : []
-        }
-        case SHAPE_INFO:
-        case SHAPE:
-          return this.shape(m, type === SHAPE_INFO)
-        case TABLE_INFO:
-        case WP_TABLE_INFO: {
-          const info = type === WP_TABLE_INFO ? m.msg(1) : m
-          const t = info && readTable(this.pkg, info.ref(2)!)
-          return t ? [{ block: this.table(t) }] : []
-        }
-        case GROUP:
-          return m.refs(2).flatMap((c) => this.drawable(c))
-        default:
-          return []
-      }
+      const out = this.draw(type, m)
+      // (what a group holds was counted as it was written)
+      if (type !== GROUP) for (const o of out) if ((this.written += ('block' in o ? o.block : o.run).length) > LIMITS.output) throw tooLarge()
+      return out
     } finally {
       this.depth--
+      this.open.delete(id)
+    }
+  }
+
+  private draw(type: number | undefined, m: Msg): Out[] {
+    switch (type) {
+      case IMAGE: {
+        const img = this.image(m)
+        return img ? [{ run: img }] : []
+      }
+      case SHAPE_INFO:
+      case SHAPE:
+        return this.shape(m, type === SHAPE_INFO)
+      case TABLE_INFO:
+      case WP_TABLE_INFO: {
+        const info = type === WP_TABLE_INFO ? m.msg(1) : m
+        const t = info && readTable(this.pkg, info.ref(2)!)
+        if (t && (this.cells += t.rows * t.cols) > LIMITS.cells) throw tooLarge()
+        return t ? [{ block: this.table(t) }] : []
+      }
+      case GROUP: {
+        const kids = m.refs(2)
+        if ((this.drawn += kids.length) > LIMITS.drawn) throw tooLarge()
+        return kids.flatMap((c) => this.drawable(c))
+      }
+      default:
+        return []
     }
   }
 

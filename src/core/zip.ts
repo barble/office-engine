@@ -282,8 +282,9 @@ export class ZipArchive {
     const e = this.get(path)
     if (!e) throw new Error(`Missing part: ${path}`)
     const reader = (await this.stream(path, undefined, ZIP_LIMITS.whole)).getReader()
-    // the announced size saves a copy, when it can be true for the packed size; else the bytes are gathered as they come
-    const out = new Uint8Array(e.size <= e.compSize * MAX_RATIO + 65536 ? e.size : 0)
+    // the announced size saves a copy, when it can be true for the packed size (a stored entry is as long as it is
+    // packed); else the bytes are gathered as they come
+    const out = new Uint8Array(e.size <= (e.method === 0 ? e.compSize : e.compSize * MAX_RATIO + 65536) ? e.size : 0)
     /** bytes read, and how many of them are in `out` (the rest, past the announced size, in `extra`) */
     let pos = 0
     let filled = 0

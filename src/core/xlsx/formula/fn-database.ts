@@ -1,7 +1,7 @@
 /** Database functions (DSUM, DGET, …): a list with a header row, a field, a range of criteria. */
 import { A, type Ev, type FnDef } from './fn'
 import { ERR, FormulaError, type Value } from './types'
-import { criteria, parseNumberText, toStr, UnionV, wildcardRe, type Matcher, type Val } from './values'
+import { criteria, maxOf, minOf, parseNumberText, toStr, UnionV, wildcard, type Matcher, type Val } from './values'
 
 function grid(v: Val, ev: Ev): Value[][] {
   if (v instanceof UnionV) throw ERR.VALUE
@@ -21,7 +21,7 @@ const blank = (v: Value) => v === null || v === ''
  */
 function condition(c: Value): Matcher {
   if (typeof c === 'string' && !/^(<=|>=|<>|<|>|=)/.test(c) && parseNumberText(c) === null) {
-    const re = wildcardRe(`${c}*`)
+    const re = wildcard(`${c}*`)
     return (v) => typeof v === 'string' && re.test(v)
   }
   return criteria(c)
@@ -91,8 +91,8 @@ export const DATABASE: Record<string, FnDef> = {
     if (!xs.length) throw ERR.DIV0
     return sum(xs) / xs.length
   }),
-  DMAX: D((xs) => (xs.length ? Math.max(...xs) : 0)),
-  DMIN: D((xs) => (xs.length ? Math.min(...xs) : 0)),
+  DMAX: D((xs) => (xs.length ? maxOf(xs) : 0)),
+  DMIN: D((xs) => (xs.length ? minOf(xs) : 0)),
   DPRODUCT: D((xs) => (xs.length ? xs.reduce((p, x) => p * x, 1) : 0)),
   DSTDEV: D((xs) => Math.sqrt(variance(xs, true))),
   DSTDEVP: D((xs) => Math.sqrt(variance(xs, false))),

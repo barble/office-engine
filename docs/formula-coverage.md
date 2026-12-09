@@ -96,6 +96,8 @@ Functions the engine computes, and what it does not do as their application does
 | `GETPIVOTDATA`                                                                       | reads the values a pivot table of the file shows (the engine does not compute pivot tables)                                                                                                   |
 | `SUBTOTAL` `AGGREGATE`                                                               | a row hidden inside a filter or a table counts as filtered out; hiding rows does not by itself compute the formulas again                                                                     |
 | `BESSELI` `BESSELJ` `BESSELK` `BESSELY`                                              | computed to full precision: the examples of the help center show the fewer digits of older versions of Excel                                                                                  |
+| `DB` `DDB` `VDB` `CUMIPMT` `CUMPRINC` `AMORDEGRC` `HYPGEOM.DIST` `BESSELK` `BESSELY` | walk through periods, terms or orders one by one: `#NUM!` past 1,000,000 periods or terms (a cumulative `HYPGEOM.DIST`), and past an order of 4,000,000, where Excel goes on                  |
+| every formula                                                                        | up to 256 expressions inside one another and 4,096 operators (Excel: 64 functions inside one another, 8,192 characters); a longer one is not computed and shows the value the file has for it |
 
 The engine opens the formats of Excel, and Google Sheets saves a function Excel does not have as `IFERROR(__xludf.DUMMYFUNCTION("…"), value)`: such a file opens with its values. The functions of Google Sheets count for formulas typed in the editor.
 

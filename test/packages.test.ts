@@ -108,6 +108,49 @@ describe('@p10node/markdown', () => {
     expect(html).toContain('<a href="https://example.org/a_b">e</a>')
   })
 
+  test('marks that nothing closes: a megabyte of them is read once (each was read to the end of the text from the last)', () => {
+    const cases: [string, string][] = [
+      ['**a ', '**a '.repeat(250_000)],
+      ['***a ', '***a '.repeat(200_000)],
+      ['__a ', '__a '.repeat(250_000)],
+      ['*a _a ~~a ', '*a _a ~~a '.repeat(100_000)],
+      ['[', '['.repeat(1_000_000)],
+      ['[ then [x]', '['.repeat(300_000) + '[x]'.repeat(200_000)],
+      ['[a](<', '[a](<'.repeat(200_000)],
+      ['[a](u (', '[a](u ('.repeat(150_000) + ')'],
+      ['[a](u "', '[a](u "'.repeat(150_000)],
+      ['![a](', '![a]('.repeat(200_000)],
+      ['backticks, then text', '`'.repeat(500_000) + 'a'.repeat(500_000)],
+      ['runs of backticks of every length', Array.from({ length: 1400 }, (_, k) => '`'.repeat(k + 1) + 'a').join('')],
+      ['# a, spaces, b', '# a' + ' '.repeat(1_000_000) + 'b'],
+      ['a, spaces, b', 'a' + ' '.repeat(1_000_000) + 'b\nc'],
+      ['```, spaces, `', '```' + ' '.repeat(1_000_000) + '`'],
+      ['a|b, then -, spaces, x', 'a|b\n-' + ' '.repeat(1_000_000) + 'x'],
+    ]
+    for (const [name, text] of cases) {
+      const t = performance.now()
+      md(text, { diagrams: false })
+      // (each took minutes; well under a second now, in the slow VM too)
+      expect([name, performance.now() - t < 5000]).toEqual([name, true])
+    }
+  }, 120_000)
+
+  test('code spans, links and emphasis read in one pass are what they were', () => {
+    // a run of backticks that no other closes is tried without its first one
+    expect(md('``a` and `b` and ``c`d`` and ``` e ``` and `f')).toBe('<p><code>a` and `b` and </code>c<code>d`` and ``` e ``` and </code>f</p>')
+    expect(md('[a [b] c](u "t") [d](<u v> \'t\') [e](u(v)w) ![alt](src (t)) [f]( u ) [g](u')).toBe(
+      '<p><a href="u" title="t">a [b] c</a> <a href="u v" title="t">d</a> <a href="u(v)w">e</a> <img src="src" alt="alt" title="t"> <a href="u">f</a> [g](u</p>',
+    )
+    expect(md('[a](<u>x) [b](u "t" x) [c](u\n"t") [[d]](u) [e [f](u)')).toBe('<p><a href="u&gt;x">a</a> [b](u &quot;t&quot; x) <a href="u" title="t">c</a> <a href="u">[d]</a> [e <a href="u">f</a></p>')
+    expect(md('***a*** **b** __c__ *d* _e_ ~~f~~ a_b_c a__b__c 2*3*4 **x *y* z** _𝐀_ 𝐀_b_')).toBe(
+      '<p><strong><em>a</em></strong> <strong>b</strong> <strong>c</strong> <em>d</em> <em>e</em> <del>f</del> a_b_c a__b__c 2<em>3</em>4 <strong>x <em>y</em> z</strong> <em>𝐀</em> 𝐀_b_</p>',
+    )
+    expect(md('a  \nb   \nc \nd')).toBe('<p>a<br>\nb<br>\nc \nd</p>')
+    expect(md('# a  ##  \n# b#\n#  ##\n####### x\n#\n### c ###')).toBe('<h1 id="a">a</h1>\n<h1 id="b">b#</h1>\n<h1 id="section">##</h1>\n<p>####### x</p>\n<h1 id="section-1"></h1>\n<h3 id="c">c</h3>')
+    expect(md('``` js  extra\nx\n```\n\n```a`b\ny')).toBe('<pre><code class="language-js">x\n</code></pre>\n<p>``<code>a</code>b\ny</p>')
+    expect(md('a|b\n-|-\n1|2\n\nd|e\n- | - x')).toBe('<table>\n<thead>\n<tr><th>a</th><th>b</th></tr>\n</thead>\n<tbody>\n<tr><td>1</td><td>2</td></tr>\n</tbody>\n</table>\n<p>d|e</p>\n<ul>\n<li>| - x</li>\n</ul>')
+  })
+
   test('diagram code blocks are drawn, unless asked not to; a broken one shows why', () => {
     const src = '```mermaid\ngraph LR\n  A --> B\n```\n\n```plantuml\nA -> B\n```\n\n~~~dot\ndigraph { a -> b }\n~~~'
     expect(noSvg(md(src))).toBe('<figure class="md-diagram md-mermaid"><svg/></figure>\n<figure class="md-diagram md-plantuml"><svg/></figure>\n<figure class="md-diagram md-graphviz"><svg/></figure>')

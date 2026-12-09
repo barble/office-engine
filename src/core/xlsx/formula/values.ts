@@ -134,6 +134,18 @@ export function toBool(v: Value): boolean | FormulaError {
   return v
 }
 
+/** The largest / smallest of a list. (Math.max(...xs) puts every number on the stack: past some 100 000 it throws.) */
+export function maxOf(xs: number[]): number {
+  let m = -Infinity
+  for (const x of xs) if (x > m || Number.isNaN(x)) m = x
+  return m
+}
+export function minOf(xs: number[]): number {
+  let m = Infinity
+  for (const x of xs) if (x < m || Number.isNaN(x)) m = x
+  return m
+}
+
 // ---------------------------------------------------------------- coercion (throwing; used inside functions)
 
 export function num(v: Value): number {
@@ -220,16 +232,104 @@ export function valueEq(a: Value, b: Value): boolean {
 
 export const hasWildcard = (s: string) => /[*?~]/.test(s)
 
-export function wildcardRe(pat: string, anchored = true): RegExp {
-  let re = ''
+/** One UTF-16 unit as a case-insensitive RegExp compares it. */
+function foldUnit(ch: string): string {
+  const u = ch.toUpperCase()
+  return u.length !== 1 || (ch.charCodeAt(0) >= 128 && u.charCodeAt(0) < 128) ? ch : u
+}
+
+const ASCII = /^[\x00-\x7f]*$/
+
+function fold(s: string): string {
+  if (ASCII.test(s)) return s.toUpperCase()
+  let out = ''
+  for (let i = 0; i < s.length; i++) out += foldUnit(s[i])
+  return out
+}
+
+/** a run of a pattern between two `*`: its text (folded), and where a `?` stands for any character */
+interface Run {
+  text: string
+  any: boolean[] | null
+}
+
+function runAt(r: Run, s: string, at: number): boolean {
+  if (!r.any) return s.startsWith(r.text, at)
+  if (at + r.text.length > s.length) return false
+  for (let j = 0; j < r.text.length; j++) if (!r.any[j] && s[at + j] !== r.text[j]) return false
+  return true
+}
+
+/** where the run first is, from `from` and ending by `to`; -1 if nowhere */
+function runIn(r: Run, s: string, from: number, to: number): number {
+  const last = to - r.text.length
+  if (!r.any) {
+    const i = s.indexOf(r.text, from)
+    return i < 0 || i > last ? -1 : i
+  }
+  for (let i = from; i <= last; i++) if (runAt(r, s, i)) return i
+  return -1
+}
+
+export interface Wildcard {
+  /** the whole text is the pattern */
+  test(s: string): boolean
+  /** where the pattern first is in the text; -1 if nowhere */
+  search(s: string): number
+}
+
+/**
+ * A pattern of Excel (`*` any characters, `?` one, `~` before one of the three: itself), without regard to case.
+ * Matched run by run, each at the first place it fits: the time is the text times the pattern, whatever the pattern
+ * (a RegExp of `a*a*a*…b` goes back over every split of the text, and a worker cannot stop it).
+ */
+export function wildcard(pat: string): Wildcard {
+  const runs: Run[] = []
+  let text = ''
+  let any: boolean[] = []
+  const end = () => {
+    runs.push({ text: fold(text), any: any.includes(true) ? any : null })
+    text = ''
+    any = []
+  }
   for (let i = 0; i < pat.length; i++) {
     const ch = pat[i]
-    if (ch === '~' && i + 1 < pat.length && '*?~'.includes(pat[i + 1])) re += `\\${pat[++i]}`
-    else if (ch === '*') re += '[\\s\\S]*'
-    else if (ch === '?') re += '[\\s\\S]'
-    else re += ch.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+    if (ch === '*') {
+      end()
+      continue
+    }
+    const literal = ch === '~' && i + 1 < pat.length && '*?~'.includes(pat[i + 1])
+    text += literal ? pat[++i] : ch
+    any.push(ch === '?')
   }
-  return new RegExp(anchored ? `^${re}$` : re, 'i')
+  end()
+  const first = runs[0]
+  const last = runs[runs.length - 1]
+  /** the runs after the first, each after the one before; where the last one ends, -1 if one is not there */
+  const rest = (s: string, from: number, to: number, upTo: number): number => {
+    let at = from
+    for (let k = 1; k < upTo; k++) {
+      const i = runIn(runs[k], s, at, to)
+      if (i < 0) return -1
+      at = i + runs[k].text.length
+    }
+    return at
+  }
+  return {
+    test(v) {
+      const s = fold(v)
+      if (runs.length === 1) return s.length === first.text.length && runAt(first, s, 0)
+      const tail = s.length - last.text.length
+      if (tail < first.text.length || !runAt(first, s, 0) || !runAt(last, s, tail)) return false
+      return rest(s, first.text.length, tail, runs.length - 1) >= 0
+    },
+    search(v) {
+      const s = fold(v)
+      // (what follows a first place that fails has less room: no later place does better)
+      const i = runIn(first, s, 0, s.length)
+      return i < 0 || rest(s, i + first.text.length, s.length, runs.length) < 0 ? -1 : i
+    },
+  }
 }
 
 export type Matcher = (v: Value) => boolean
@@ -301,7 +401,7 @@ export function criteria(crit: Value): Matcher {
     return op === '<>' ? (v) => !hit(v) : (v) => hit(v)
   }
   if (eq || op === '<>') {
-    const re = wildcardRe(rest)
+    const re = wildcard(rest)
     const hit = (v: Value) => typeof v === 'string' && re.test(v)
     return op === '<>' ? (v) => !hit(v) : hit
   }

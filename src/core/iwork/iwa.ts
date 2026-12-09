@@ -42,6 +42,8 @@ export function readIwa(src: Uint8Array, into = new Map<number, IwaObject>()): M
   while (p < buf.length) {
     let len = 0
     for (let shift = 0; ; shift += 7) {
+      // (cut short in a length: no byte ends it, and one past the end is not below 0x80 either)
+      if (p >= buf.length) return into
       const b = buf[p++]
       len += (b & 0x7f) * 2 ** shift
       if (b < 0x80) break

@@ -3,7 +3,7 @@ import { A, INF, lift, opt, S, visit, type Ev, type FnDef } from './fn'
 import { fixedDecimal, formatText, roundHalf } from './format'
 import { regexTooCostly } from './regex-guard'
 import { ERR, FormulaError, type Value } from './types'
-import { ArrayV, bool, num, parseNumberText, RangeV, str, wildcardRe, type Val } from './values'
+import { ArrayV, bool, num, parseNumberText, RangeV, str, wildcard, type Val } from './values'
 
 const MAX_TEXT = 32767
 
@@ -35,10 +35,9 @@ function find(needle: string, hay: string, start: number, ci: boolean): number {
     if (i < 0) throw ERR.VALUE
     return i + 1
   }
-  const re = wildcardRe(needle, false)
-  const m = re.exec(hay.slice(start - 1))
-  if (!m) throw ERR.VALUE
-  return m.index + start
+  const i = wildcard(needle).search(hay.slice(start - 1))
+  if (i < 0) throw ERR.VALUE
+  return i + start
 }
 
 export const TEXT: Record<string, FnDef> = {
