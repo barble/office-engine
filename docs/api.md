@@ -507,7 +507,10 @@ const fonts: FontSource[] = [
 A PDF file is shown as it is, view only: its pages are drawn by [pdf.js](https://mozilla.github.io/pdf.js/), which the
 host gives the viewer in `pdfjs`. The library does not bundle it: `pdfjs-dist` (4 or later) is an optional peer
 dependency, loaded when a PDF file is opened, never before. Without `pdfjs` a PDF file says it cannot be shown and
-offers its download.
+offers its download. The pdf.js itself must suit the engine: current builds use `class … static {}` and
+`Promise.withResolvers`, so pdf.js 5 needs Chrome / Edge 119, Firefox 121 and Safari 17.4 — on an older engine the
+file is not shown and the viewer says the browser is too old (the viewer asks a pdf.js for `getDocument` and
+`TextLayer` only, which pdf.js 3.11 also has, for a runtime pinned to an older Chromium).
 
 ```tsx
 import { DocViewer } from '@p10node/office-engine'

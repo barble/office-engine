@@ -355,10 +355,19 @@ Comment text is plain (lines kept); formatting inside comments read from a file 
 ## Browsers
 
 The library uses what current browsers have built in, with no polyfill: Web Workers, `DecompressionStream` /
-`CompressionStream` with `deflate-raw` (the ZIP of every Office file), regular expressions with lookbehind, ES2022.
-That means Chrome / Edge 103 or newer, Safari 16.4 or newer, Firefox 113 or newer; an older browser fails to open
-files. Where the CSS Custom Highlight API is missing (Firefox before 140, Safari before 17.2), Find in a document still
-goes from match to match but does not mark them, nor the text a comment is being written on.
+`CompressionStream`, regular expressions with lookbehind, `Array.prototype.at`, ES2022. `deflate-raw` (the ZIP of every
+Office file) is used where it exists; a runtime with only the older `gzip` / `deflate` formats unpacks the same parts
+through a gzip or zlib envelope, so Chrome / Edge 92+ and Firefox 113+ open and save files (ES2022's `Object.hasOwn` is
+the one built-in of that vintage not used: the viewer goes through `Object.prototype.hasOwnProperty`, which is all a
+Chromium build pinned to 92 has). The CSS Custom Highlight API, which marks the Find matches and the text a comment is
+being written on, is stable from Chrome / Edge 105, Safari 17.2 and Firefox 140: a runtime without it — or with the
+early Chromium registry, whose `delete` takes no name — is detected and left unmarked, so Find goes from match to
+match but marks nothing and everything else works.
+
+PDF files are the one format whose reader is not the library's own: the host passes in pdf.js, and what pdf.js needs is
+its own business — pdf.js 5 uses `class … static {}` (Chrome 94) and `Promise.withResolvers` (Chrome 119), so PDF files
+need Chrome / Edge 119, Firefox 121 or Safari 17.4 even though everything else opens in Chrome 92. Below that, the
+file is not shown and the viewer says the browser is too old, rather than repeating the engine's `Unexpected token '{'`.
 
 The browser tests (`e2e/`) are kept green in Chromium. The same tests run in Firefox with `E2E_BROWSER=firefox`
 (see [Development](development.md#browser-tests)): 342 of 375 pass there (November 2026). A third of the rest use what
