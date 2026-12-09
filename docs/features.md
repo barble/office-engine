@@ -354,20 +354,32 @@ Comment text is plain (lines kept); formatting inside comments read from a file 
 
 ## Browsers
 
-The library uses what current browsers have built in, with no polyfill: Web Workers, `DecompressionStream` /
-`CompressionStream`, regular expressions with lookbehind, `Array.prototype.at`, ES2022. `deflate-raw` (the ZIP of every
-Office file) is used where it exists; a runtime with only the older `gzip` / `deflate` formats unpacks the same parts
-through a gzip or zlib envelope, so Chrome / Edge 92+ and Firefox 113+ open and save files (ES2022's `Object.hasOwn` is
-the one built-in of that vintage not used: the viewer goes through `Object.prototype.hasOwnProperty`, which is all a
-Chromium build pinned to 92 has). The CSS Custom Highlight API, which marks the Find matches and the text a comment is
-being written on, is stable from Chrome / Edge 105, Safari 17.2 and Firefox 140: a runtime without it — or with the
-early Chromium registry, whose `delete` takes no name — is detected and left unmarked, so Find goes from match to
-match but marks nothing and everything else works.
+The library uses what browsers have built in, and reaches older engines by leaving features out rather than by
+shipping a polyfill of the platform. The build targets **Chrome / Edge 77**: `?.`, `??`, `??=` and the rest of ES2021+
+syntax are lowered, and the worker the library inlines is a classic one, since a module worker needs Chrome 80. Two
+built-ins of that vintage are not used — `Object.hasOwn` (93) and `Array.prototype.at` (92): the viewer goes through
+`Object.prototype.hasOwnProperty` and `[length - 1]`.
+
+Two platform pieces have no earlier version to fall back on, so the library carries them:
+
+- **DEFLATE**, the compression inside every Office file. `DecompressionStream` / `CompressionStream` arrived in
+  Chrome 80 and `deflate-raw` in 103. Where `deflate-raw` is missing, a part is wrapped in a gzip or zlib envelope and
+  the older format unpacks it. Where both classes are missing (Chrome / Edge 77–79), `core/zlib.ts` unpacks the parts
+  in JavaScript, and a save writes the changed ones with its own fixed-Huffman deflater: about 2–3× on XML, where
+  zlib's dynamic blocks do better, so a save there is slower and its file somewhat larger. Opening is unaffected.
+- **CSS Custom Highlight API**, which marks the Find matches and the text a comment is being written on: stable from
+  Chrome / Edge 105, Safari 17.2 and Firefox 140. A runtime without it — or with the early Chromium registry, whose
+  `delete` takes no name (Chrome 92–104) — is probed and left unmarked, so Find goes from match to match but marks
+  nothing and everything else works.
+
+`bun run dev` needs a current browser (Vite's own client is ES2020): to try an engine this old, build and serve the
+result (`bun run build:playground`, then serve `dist-playground`).
 
 PDF files are the one format whose reader is not the library's own: the host passes in pdf.js, and what pdf.js needs is
 its own business — pdf.js 5 uses `class … static {}` (Chrome 94) and `Promise.withResolvers` (Chrome 119), so PDF files
-need Chrome / Edge 119, Firefox 121 or Safari 17.4 even though everything else opens in Chrome 92. Below that, the
+need Chrome / Edge 119, Firefox 121 or Safari 17.4 even though everything else opens in Chrome 77. Below that, the
 file is not shown and the viewer says the browser is too old, rather than repeating the engine's `Unexpected token '{'`.
+A host that passes its own worker for a strict CSP needs a current engine too: that worker is built as a module one.
 
 The browser tests (`e2e/`) are kept green in Chromium. The same tests run in Firefox with `E2E_BROWSER=firefox`
 (see [Development](development.md#browser-tests)): 342 of 375 pass there (November 2026). A third of the rest use what
