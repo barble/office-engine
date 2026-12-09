@@ -405,6 +405,9 @@ function besselSeries(x: number, n: number, sign: 1 | -1): number {
   return sum
 }
 
+/** orders one call may step through, one after the other: past it the result is #NUM! (the order is an argument) */
+const MAX_ORDER = 4e6
+
 /**
  * J_0..J_nmax+ by Miller's backward recurrence, normalised with J_0 + 2 sum J_2k = 1. Accurate to about 1e-16
  * absolute for any x (the plain series loses everything to cancellation once x is large).
@@ -413,7 +416,7 @@ function millerJ(x: number, nmax: number): Float64Array {
   const m = Math.max(nmax, x)
   let top = Math.ceil(m + 40 + 3 * Math.sqrt(m))
   if (top % 2) top++
-  if (top > 4e6) throw ERR.NUM
+  if (top > MAX_ORDER) throw ERR.NUM
   const j = new Float64Array(top + 2)
   j[top] = 1
   for (let k = top; k >= 1; k--) {
@@ -502,7 +505,7 @@ function y01(x: number): Pair {
 }
 
 function besselY(x: number, n: number): number {
-  if (x <= 0) throw ERR.NUM
+  if (x <= 0 || n > MAX_ORDER) throw ERR.NUM
   let [a, b] = y01(x)
   if (n === 0) return a
   for (let k = 1; k < n; k++) {
@@ -534,7 +537,7 @@ function kScaled(x: number, n: 0 | 1): number {
 }
 
 function besselK(x: number, n: number): number {
-  if (x <= 0) throw ERR.NUM
+  if (x <= 0 || n > MAX_ORDER) throw ERR.NUM
   let a = kScaled(x, 0)
   let b = n === 0 ? a : kScaled(x, 1)
   for (let k = 1; k < n; k++) {

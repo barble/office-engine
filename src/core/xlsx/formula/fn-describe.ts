@@ -1,7 +1,7 @@
 /** Descriptive statistics and regression. */
 import { A, flat, lift, nums, visit, type Ev, type FnDef, INF } from './fn'
 import { ERR, FormulaError, type Value } from './types'
-import { ArrayV, bool, num, UnionV, type Val } from './values'
+import { ArrayV, bool, maxOf, minOf, num, UnionV, type Val } from './values'
 
 // ---------------------------------------------------------------- shared helpers
 
@@ -572,11 +572,11 @@ export const DESCRIBE: Record<string, FnDef> = {
   'SKEW.P': A(1, INF, (a, ev) => skew(nums(a, ev), true)),
   MAXA: A(1, INF, (a, ev) => {
     const xs = numsA(a, ev)
-    return xs.length ? Math.max(...xs) : 0
+    return xs.length ? maxOf(xs) : 0
   }),
   MINA: A(1, INF, (a, ev) => {
     const xs = numsA(a, ev)
-    return xs.length ? Math.min(...xs) : 0
+    return xs.length ? minOf(xs) : 0
   }),
   STDEVA: A(1, INF, (a, ev) => Math.sqrt(variance(numsA(a, ev), true))),
   STDEVPA: A(1, INF, (a, ev) => Math.sqrt(variance(numsA(a, ev), false))),

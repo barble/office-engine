@@ -48,13 +48,38 @@ const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 /** `esc` undone */
 const unesc = (s: string) => s.replace(/&(amp|lt|gt|quot);/g, (_, e: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"' })[e]!)
 
-const FENCE = /^( {0,3})(`{3,}|~{3,})[ \t]*([^\s`]*)[^`\n]*$/
-const ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/
+// (Each of these reads a line once whatever it holds: a pattern where two runs may share the same spaces, as
+// `[ \t]*…[ \t]*$`, tries every way to share them, the square of their count.)
+const FENCE = /^( {0,3})(`{3,}|~{3,})(?![^`\n]*`)[ \t]*([^\s`]*)/
+const ATX_OPEN = /^ {0,3}(#{1,6})(?=[ \t]|$)/
+
+/**
+ * A heading line `## text ##`: its level and text, the closing #s and the spaces around left out. Read by hand: the
+ * pattern `(.*?)(?:[ \t]+#+)?[ \t]*$` looks for the end again from each character, so a long run of spaces in
+ * the text took the square of its length.
+ */
+function atx(line: string): { level: number; text: string } | null {
+  const m = ATX_OPEN.exec(line)
+  if (!m) return null
+  const sp = (c: string) => c === ' ' || c === '\t'
+  let from = m[0].length
+  while (from < line.length && sp(line[from])) from++
+  let to = line.length
+  while (to > from && sp(line[to - 1])) to--
+  // closing #s: only after a space (`# a#` and `# ###` keep theirs)
+  let h = to
+  while (h > from && line[h - 1] === '#') h--
+  if (h < to && h > from && sp(line[h - 1])) {
+    to = h
+    while (to > from && sp(line[to - 1])) to--
+  }
+  return { level: m[1].length, text: line.slice(from, to) }
+}
 const SETEXT = /^ {0,3}(=+|-+)[ \t]*$/
 const HR = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/
 const QUOTE = /^ {0,3}> ?(.*)$/
 const LIST = /^( {0,3})([-*+]|\d{1,9}[.)])(?:([ \t]{1,4})(.*)|[ \t]*)$/
-const DELIM = /^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/
+const DELIM = /^ {0,3}\|?[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)*[ \t]*(?:\|[ \t]*)?$/
 const REF = /^ {0,3}\[([^\]]+)\]:[ \t]*<?([^\s>]+)>?(?:[ \t]+(?:"([^"]*)"|'([^']*)'|\(([^)]*)\)))?[ \t]*$/
 
 const label = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase()
@@ -86,14 +111,14 @@ export function markdownToHtml(md: string, opts: MarkdownOptions = {}): string {
 }
 
 /** a line that starts a block other than a paragraph (ends a lazy continuation) */
-const startsBlock = (l: string) => FENCE.test(l) || ATX.test(l) || HR.test(l) || QUOTE.test(l) || LIST.test(l)
+const startsBlock = (l: string) => FENCE.test(l) || ATX_OPEN.test(l) || HR.test(l) || QUOTE.test(l) || LIST.test(l)
 
 function blocks(lines: string[], ctx: Ctx, tight: boolean): string {
   const out: string[] = []
   let para: string[] = []
   const flush = () => {
     if (!para.length) return
-    const html = inline(para.map((l) => l.replace(/^ +/, '')).join('\n').replace(/\s+$/, ''), ctx)
+    const html = inline(para.map((l) => l.replace(/^ +/, '')).join('\n').trimEnd(), ctx)
     out.push(tight ? html : `<p>${html}</p>`)
     para = []
   }
@@ -132,9 +157,10 @@ function blocks(lines: string[], ctx: Ctx, tight: boolean): string {
       i = dm + 1
       continue
     }
-    if ((m = ATX.exec(line))) {
+    const h = atx(line)
+    if (h) {
       flush()
-      out.push(heading(m[1].length, m[2] ?? '', ctx))
+      out.push(heading(h.level, h.text, ctx))
       i++
       continue
     }
@@ -315,9 +341,6 @@ function safeSrc(src: string): string | undefined {
 }
 
 const PUNCT = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g
-const LINK_TAIL = String.raw`\(\s*(<[^>\n]*>|[^\s()]*(?:\([^\s()]*\)[^\s()]*)*)(?:\s+(?:"([^"]*)"|'([^']*)'|\(([^)]*)\)))?\s*\)`
-const IMAGE = new RegExp(String.raw`!\[((?:[^\[\]\\]|\\.|\[[^\]]*\])*)\]` + LINK_TAIL, 'g')
-const LINK = new RegExp(String.raw`\[((?:[^\[\]\\]|\\.|\[[^\]]*\])*)\]` + LINK_TAIL, 'g')
 const REF_LINK = /(!?)\[((?:[^[\]\\]|\\.)*)\](?:\[((?:[^[\]\\]|\\.)*)\])?/g
 
 function inline(src: string, ctx: Ctx): string {
@@ -358,7 +381,7 @@ function inline(src: string, ctx: Ctx): string {
     }
   }
   // code spans first: nothing inside them is markup
-  s = s.replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (_, _t: string, c: string) => {
+  s = codeSpans(s, (c) => {
     const t = c.replace(/\n/g, ' ')
     return hold(`<code>${esc(/^ .* $/.test(t) && t.trim() ? t.slice(1, -1) : t)}</code>`)
   })
@@ -366,8 +389,8 @@ function inline(src: string, ctx: Ctx): string {
   s = s.replace(PUNCT, (_, c: string) => hold(esc(c)))
   s = s.replace(/<((?:https?|ftp):\/\/[^\s<>]+|mailto:[^\s<>]+)>/gi, (_, u: string) => link(u, esc(u)))
   s = s.replace(/<([\w.+-]+@[\w-]+(?:\.[\w-]+)+)>/g, (_, e: string) => link('mailto:' + e, esc(e)))
-  s = s.replace(IMAGE, (_, alt: string, u: string, t1?: string, t2?: string, t3?: string) => image(unwrap(u), alt, t1 ?? t2 ?? t3))
-  s = s.replace(LINK, (_, text: string, u: string, t1?: string, t2?: string, t3?: string) => link(unwrap(u), emphasis(text), t1 ?? t2 ?? t3))
+  s = links(s, '![', (alt, u, title) => image(unwrap(u), alt, title))
+  s = links(s, '[', (text, u, title) => link(unwrap(u), emphasis(text), title))
   s = s.replace(REF_LINK, (m, bang: string, text: string, ref?: string) => {
     const def = ctx.refs.get(label(ref || text))
     if (!def) return m
@@ -381,14 +404,217 @@ function inline(src: string, ctx: Ctx): string {
   return s
 }
 
+// The scans below read a text once, whatever it holds. The patterns they stand for, as `(`+)([\s\S]*?)\1` or
+// `\[(…)\]\(…\)`, read on to the end of the text from every mark that opens and finds nothing to close it: a
+// megabyte of `**a `, of backticks or of `[` kept the page for minutes. What they match is the same.
+
+const isSpace = (c: string | undefined) => c !== undefined && /\s/.test(c)
+
+/**
+ * Code spans: backticks, and the next run of as many. A run that no other closes is tried without its first
+ * backtick, then without two…: "``a`" is a backtick and the code "a".
+ */
+function codeSpans(s: string, wrap: (code: string) => string): string {
+  if (!s.includes('`')) return s
+  // the runs of backticks: where each starts and how long it is; those of each length, in order
+  const starts: number[] = []
+  const lens: number[] = []
+  const ofLen = new Map<number, number[]>()
+  for (let i = s.indexOf('`'); i >= 0; ) {
+    let j = i + 1
+    while (s[j] === '`') j++
+    const same = ofLen.get(j - i)
+    if (same) same.push(starts.length)
+    else ofLen.set(j - i, [starts.length])
+    starts.push(i)
+    lens.push(j - i)
+    i = s.indexOf('`', j)
+  }
+  // (the runs are gone through in order: where the search of a length stopped, the next one goes on)
+  const at = new Map<number, number>()
+  const next = (len: number, after: number): number => {
+    const runs = ofLen.get(len)
+    if (!runs) return -1
+    let k = at.get(len) ?? 0
+    while (k < runs.length && runs[k] <= after) k++
+    at.set(len, k)
+    return k < runs.length ? runs[k] : -1
+  }
+  let out = ''
+  let last = 0
+  for (let k = 0; k < starts.length; k++) {
+    let len = lens[k]
+    let close = -1
+    for (; len >= 1 && close < 0; len--) close = next(len, k)
+    if (close < 0) continue
+    const end = starts[k] + lens[k]
+    // (`len` went one past the length that closed)
+    out += s.slice(last, end - len - 1) + wrap(s.slice(end, starts[close]))
+    last = starts[close] + lens[close]
+    k = close
+  }
+  return out + s.slice(last)
+}
+
+const LINE_END = /[\n\r\u2028\u2029]/
+
+/**
+ * `[text](address "title")`, or `![alt](…)` with `open` "![": the text may hold `[pairs]` (not nested), the address
+ * is `<…>` on one line or has no space (its parentheses in pairs), the title is in "…", '…' or (…).
+ */
+function links(s: string, open: '[' | '![', repl: (text: string, url: string, title: string | undefined) => string): string {
+  if (!s.includes('](')) return s
+  const n = s.length
+  // where the next of some characters is, from each place (-1: nowhere); made when first asked for
+  const tables = new Map<string, Int32Array>()
+  const next = (chars: string): Int32Array => {
+    let t = tables.get(chars)
+    if (!t) {
+      t = new Int32Array(n + 2).fill(-1)
+      for (let i = n - 1; i >= 0; i--) t[i] = chars.includes(s[i]) ? i : t[i + 1]
+      tables.set(chars, t)
+    }
+    return t
+  }
+  const bracket = next(']')
+  // where the text that starts at a place ends: the ] that is not of a pair inside it (-1: it does not end, -2: not looked at yet)
+  const ends = new Int32Array(n + 2).fill(-2)
+  const textEnd = (from: number): number => {
+    const seen: number[] = []
+    let i = from
+    let end = -1
+    for (;;) {
+      if (ends[i] !== -2) {
+        end = ends[i]
+        break
+      }
+      seen.push(i)
+      if (i >= n) break
+      const c = s[i]
+      if (c === ']') {
+        end = i
+        break
+      }
+      if (c === '[') {
+        const j = bracket[i + 1]
+        if (j < 0) break
+        i = j + 1
+      } else if (c === '\\') {
+        if (i + 1 >= n || LINE_END.test(s[i + 1])) break
+        i += 2
+      } else i++
+    }
+    // (every text that starts on the way ends there too)
+    for (const k of seen) ends[k] = end
+    return end
+  }
+  const plain = (c: string | undefined) => c !== undefined && c !== '(' && c !== ')' && !isSpace(c)
+  /** after an address that ends before `d`: a title after white space, or none, then the `)` */
+  const rest = (d: number, url: string): { end: number; url: string; title?: string } | null => {
+    let k = d
+    while (isSpace(s[k])) k++
+    if (s[k] === ')') return { end: k + 1, url }
+    const q = s[k]
+    if (k === d || (q !== '"' && q !== "'" && q !== '(')) return null
+    const close = next(q === '(' ? ')' : q)[k + 1]
+    if (close < 0) return null
+    let e = close + 1
+    while (isSpace(s[e])) e++
+    return s[e] === ')' ? { end: e + 1, url, title: s.slice(k + 1, close) } : null
+  }
+  /** `(address "title")` at `i` */
+  const tail = (i: number) => {
+    let j = i + 1
+    while (isSpace(s[j])) j++
+    if (s[j] === '<') {
+      const g = next('>\n')[j + 1]
+      const r = g >= 0 && s[g] === '>' ? rest(g + 1, s.slice(j, g + 1)) : null
+      if (r) return r
+    }
+    let d = j
+    for (;;) {
+      while (plain(s[d])) d++
+      if (s[d] !== '(') break
+      let c = d + 1
+      while (plain(s[c])) c++
+      if (s[c] !== ')') break
+      d = c + 1
+    }
+    return rest(d, s.slice(j, d))
+  }
+  let out = ''
+  let last = 0
+  let p = s.indexOf(open)
+  while (p >= 0) {
+    const from = p + open.length
+    const end = textEnd(from)
+    const t = end >= 0 && s[end + 1] === '(' ? tail(end + 1) : null
+    if (t) {
+      out += s.slice(last, p) + repl(s.slice(from, end), t.url, t.title)
+      last = t.end
+      p = s.indexOf(open, last)
+    } else p = s.indexOf(open, p + 1)
+  }
+  return out + s.slice(last)
+}
+
+const WORD = /[\p{L}\p{N}_]/u
+/** the character (a whole one, of two units too) that ends before `i` / starts at `i`; '' at the ends */
+const before = (s: string, i: number) => (i >= 2 && /[\udc00-\udfff]/.test(s[i - 1]) && /[\ud800-\udbff]/.test(s[i - 2]) ? s.slice(i - 2, i) : s.slice(Math.max(0, i - 1), i))
+const after = (s: string, i: number) => (i < s.length ? String.fromCodePoint(s.codePointAt(i)!) : '')
+
+interface Mark {
+  mark: string
+  /** underscores: only at the edges of words */
+  word?: boolean
+  /** what the text between the marks may not start or end with, besides white space */
+  not?: string
+  wrap: (inner: string) => string
+}
+
+/**
+ * The spans between a mark and the next one that may close it, in one pass: `close[i]` is the first place from `i`
+ * where the mark closes, so a mark that nothing closes costs one look. As the pattern
+ * `mark(?=\S)([\s\S]*?\S)mark` does, which reads on to the end of the text from every mark that opens:
+ * `**a **a **a …` took the square of its length.
+ */
+function spans(s: string, m: Mark): string {
+  const mark = m.mark
+  if (!s.includes(mark)) return s
+  const n = s.length
+  const len = mark.length
+  const edge = (c: string) => c !== '' && !isSpace(c) && c !== m.not
+  const close = new Int32Array(n + 2).fill(-1)
+  for (let i = n - len; i >= 1; i--) close[i] = s.startsWith(mark, i) && edge(s[i - 1]) && !(m.word && WORD.test(after(s, i + len))) ? i : close[i + 1]
+  let out = ''
+  let last = 0
+  let p = s.indexOf(mark)
+  while (p >= 0 && p + len < n) {
+    const q = edge(s[p + len]) && !(m.word && WORD.test(before(s, p))) ? close[p + len + 1] : -1
+    if (q < 0) {
+      p = s.indexOf(mark, p + 1)
+      continue
+    }
+    out += s.slice(last, p) + m.wrap(s.slice(p + len, q))
+    last = q + len
+    p = s.indexOf(mark, last)
+  }
+  return out + s.slice(last)
+}
+
+const MARKS: Mark[] = [
+  { mark: '***', wrap: (x) => `<strong><em>${x}</em></strong>` },
+  { mark: '**', wrap: (x) => `<strong>${x}</strong>` },
+  { mark: '__', word: true, wrap: (x) => `<strong>${x}</strong>` },
+  { mark: '*', not: '*', wrap: (x) => `<em>${x}</em>` },
+  { mark: '_', word: true, not: '_', wrap: (x) => `<em>${x}</em>` },
+  { mark: '~~', wrap: (x) => `<del>${x}</del>` },
+]
+
 /** escapes text (held parts aside) and marks strong / emphasis / strikethrough and hard breaks */
 function emphasis(t: string): string {
-  return esc(t)
-    .replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g, '<strong><em>$1</em></strong>')
-    .replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g, '<strong>$1</strong>')
-    .replace(/(?<![\p{L}\p{N}_])__(?=\S)([\s\S]*?\S)__(?![\p{L}\p{N}_])/gu, '<strong>$1</strong>')
-    .replace(/\*(?=[^\s*])([\s\S]*?[^\s*])\*/g, '<em>$1</em>')
-    .replace(/(?<![\p{L}\p{N}_])_(?=[^\s_])([\s\S]*?[^\s_])_(?![\p{L}\p{N}_])/gu, '<em>$1</em>')
-    .replace(/~~(?=\S)([\s\S]*?\S)~~/g, '<del>$1</del>')
-    .replace(/ {2,}\n/g, '<br>\n')
+  let s = esc(t)
+  for (const m of MARKS) s = spans(s, m)
+  // (from the first space of a run only: the run is not read again from each of its spaces)
+  return s.replace(/(?<! ) {2,}\n/g, '<br>\n')
 }

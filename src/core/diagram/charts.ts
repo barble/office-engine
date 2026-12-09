@@ -1,6 +1,6 @@
 /** Pie charts, Gantt charts and mind maps / work breakdown trees. */
 import type { Rendered } from './graph'
-import { measure, pathData, Svg, textWidth, THEME, wrap, type Pt } from './svg'
+import { DiagramError, measure, pathData, Svg, textWidth, THEME, wrap, type Pt } from './svg'
 
 const MARGIN = 16
 const r2 = (v: number) => Math.round(v * 100) / 100
@@ -82,13 +82,24 @@ export interface Gantt {
 const HOUR = 3600e3
 const DAY = 24 * HOUR
 
+const MAX_TASKS = 3000
+/** the times a Date holds: 100 000 000 days either side of 1970 */
+const MAX_TIME = 8.64e15
+
 const pad2 = (v: number) => String(v).padStart(2, '0')
 
 export function renderGantt(g: Gantt): Rendered {
   const tasks = g.sections.flatMap((s) => s.tasks)
   if (!tasks.length) throw new Error('The Gantt chart has no tasks')
-  const t0 = Math.min(...tasks.map((t) => t.start))
-  const t1 = Math.max(...tasks.map((t) => Math.max(t.end, t.start)))
+  if (tasks.length > MAX_TASKS) throw new DiagramError(`The Gantt chart is too large to draw (${tasks.length} tasks)`)
+  let t0 = Infinity
+  let t1 = -Infinity
+  for (const t of tasks) {
+    t0 = Math.min(t0, t.start)
+    t1 = Math.max(t1, t.end, t.start)
+  }
+  // (a duration of 1e300 years, a date that is not one)
+  if (!(Math.abs(t0) <= MAX_TIME && Math.abs(t1) <= MAX_TIME)) throw new DiagramError('The Gantt chart has a date out of range')
   const span = Math.max(t1 - t0, HOUR)
   const sectW = Math.min(180, Math.max(0, ...g.sections.map((s) => textWidth(s.name, 13, true))) + 24)
   const chartW = Math.max(560, Math.min(1100, tasks.length * 60))
@@ -103,7 +114,9 @@ export function renderGantt(g: Gantt): Rendered {
   const H = y0 + tasks.length * ROW + axisH + MARGIN + 6
   // ticks
   const steps = [HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY, 14 * DAY, 30 * DAY, 91 * DAY, 365 * DAY]
-  const step = steps.find((st) => span / st <= 12) ?? 365 * DAY
+  let step = steps.find((st) => span / st <= 12) ?? 365 * DAY
+  // past a dozen years: every 2, 5, 10, 20, 50… of them (a tick a year of a span of 100 000 years is 100 000 lines)
+  for (let k = 0; span / step > 12; k++) step *= k % 3 === 1 ? 2.5 : 2
   const first = Math.ceil(t0 / step) * step
   const label = (t: number) => {
     const d = new Date(t)

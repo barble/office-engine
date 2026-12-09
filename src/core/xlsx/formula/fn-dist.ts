@@ -259,14 +259,20 @@ function hypgeomPmf(x: number, n: number, K: number, M: number): number {
   return Math.exp(lnChoose(K, x) + lnChoose(M - K, n - x) - lnChoose(M, n))
 }
 
+/** terms one cumulative sum may add: past it the result is #NUM! (a worker cannot stop a loop of 1e15 turns) */
+const MAX_TERMS = 1_000_000
+
 function hypgeomDist(x: number, n: number, K: number, M: number, cum: boolean): number {
   if (x < 0 || x > Math.min(n, K)) throw ERR.NUM
   if (x < Math.max(0, n - M + K)) throw ERR.NUM
   if (n <= 0 || n > M) throw ERR.NUM
   if (K <= 0 || K > M || M <= 0) throw ERR.NUM
   if (!cum) return hypgeomPmf(x, n, K, M)
+  const from = Math.max(0, n - M + K)
+  // (a term for each count of successes up to x: a count taken from an argument)
+  if (x - from > MAX_TERMS) throw ERR.NUM
   let sum = 0
-  for (let k = Math.max(0, n - M + K); k <= x; k++) sum += hypgeomPmf(k, n, K, M)
+  for (let k = from; k <= x; k++) sum += hypgeomPmf(k, n, K, M)
   return Math.min(sum, 1)
 }
 

@@ -35,6 +35,14 @@ export const INTERSECT = ' '
 /** functions that give a reference: what a space after them may intersect */
 const REF_FUNCTIONS = new Set(['OFFSET', 'INDEX', 'INDIRECT', 'ANCHORARRAY', INTERSECT])
 
+/**
+ * How deep the tree of a formula may be. The functions that walk it call themselves: a tree deeper than their stack
+ * ends the reading of every formula of the workbook, not of this one. Excel nests 64 functions, and its 8192
+ * characters hold 4096 operators.
+ */
+const MAX_NEST = 256
+const MAX_OPS = 4096
+
 const refLike = (a: Ast) => a.type === 'ref' || a.type === 'range' || a.type === 'name' || a.type === 'union' || (a.type === 'call' && REF_FUNCTIONS.has(a.name))
 
 class Parser {
@@ -44,6 +52,14 @@ class Parser {
     /** whether white space came before each token */
     private readonly spaced: boolean[] = [],
   ) {}
+
+  /** expressions open inside one another */
+  private nest = 0
+  /** operators read: each puts what is before it one level down */
+  private ops = 0
+  private deeper(): void {
+    if (++this.ops > MAX_OPS) this.fail('too many operators')
+  }
 
   private peek(): Token | undefined {
     return this.toks[this.i]
@@ -66,11 +82,14 @@ class Parser {
   }
 
   expr(): Ast {
+    if (++this.nest > MAX_NEST) this.fail('nested too deep')
     let l = this.concat()
     for (let op = this.cmpOp(); op; op = this.cmpOp()) {
       this.i++
+      this.deeper()
       l = { type: 'binary', op: op as BinOp, left: l, right: this.concat() }
     }
+    this.nest--
     return l
   }
   private cmpOp(): string | undefined {
@@ -81,6 +100,7 @@ class Parser {
     let l = this.add()
     while (this.isOp('&')) {
       this.i++
+      this.deeper()
       l = { type: 'binary', op: '&', left: l, right: this.add() }
     }
     return l
@@ -89,6 +109,7 @@ class Parser {
     let l = this.mul()
     for (let op = this.isOp('+', '-'); op; op = this.isOp('+', '-')) {
       this.i++
+      this.deeper()
       l = { type: 'binary', op: op as BinOp, left: l, right: this.mul() }
     }
     return l
@@ -97,6 +118,7 @@ class Parser {
     let l = this.pow()
     for (let op = this.isOp('*', '/'); op; op = this.isOp('*', '/')) {
       this.i++
+      this.deeper()
       l = { type: 'binary', op: op as BinOp, left: l, right: this.pow() }
     }
     return l
@@ -105,6 +127,7 @@ class Parser {
     let l = this.postfix()
     while (this.isOp('^')) {
       this.i++
+      this.deeper()
       l = { type: 'binary', op: '^', left: l, right: this.postfix() }
     }
     return l
@@ -113,6 +136,7 @@ class Parser {
     let x = this.unary()
     while (this.isOp('%')) {
       this.i++
+      this.deeper()
       x = { type: 'percent', arg: x }
     }
     return x
@@ -121,11 +145,13 @@ class Parser {
     const op = this.isOp('-', '+')
     if (op) {
       this.i++
+      this.deeper()
       return { type: 'unary', op: op as '-' | '+', arg: this.unary() }
     }
     // @: the one value of a range / array that is the formula's own (a file writes it SINGLE)
     if (this.isOp('@')) {
       this.i++
+      this.deeper()
       return { type: 'call', name: 'SINGLE', args: [this.unary()] }
     }
     return this.intersect()
@@ -137,6 +163,7 @@ class Parser {
       const t = this.toks[this.i]
       if (!t || !this.spaced[this.i] || !refLike(l)) return l
       if (!(t.t === 'ref' || t.t === 'name' || t.t === 'func' || (t.t === 'punc' && t.v === '('))) return l
+      this.deeper()
       l = { type: 'call', name: INTERSECT, args: [l, this.range()] }
     }
   }
@@ -144,6 +171,7 @@ class Parser {
     let l = this.spilled()
     while (this.isOp(':')) {
       this.i++
+      this.deeper()
       l = { type: 'range', left: l, right: this.spilled() }
     }
     return l
@@ -153,6 +181,7 @@ class Parser {
     let x = this.primary()
     while (this.isOp('#')) {
       this.i++
+      this.deeper()
       x = { type: 'call', name: 'ANCHORARRAY', args: [x] }
     }
     return x
@@ -204,6 +233,7 @@ class Parser {
   private called(x: Ast): Ast {
     while (this.isPunc('(')) {
       this.i++
+      this.deeper()
       x = { type: 'invoke', fn: x, args: this.args() }
     }
     return x

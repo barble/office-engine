@@ -6,7 +6,7 @@ import { renderDotAll } from './dot'
 import type { Rendered } from './graph'
 import { renderMermaid } from './mermaid'
 import { renderPlantUml } from './plantuml'
-import { DiagramError } from './svg'
+import { DiagramError, replaceBetween } from './svg'
 
 export type DiagramLang = 'mermaid' | 'plantuml' | 'graphviz'
 export type { Rendered as DiagramImage } from './graph'
@@ -48,15 +48,11 @@ const DOT_START = /^(strict\s+)?(di)?graph(\s+("[^"]*"|[\w.]+))?\s*\{/i
 /** the diagram language of a text without a name: @startuml, digraph { }, a Mermaid header */
 export function sniffDiagram(text: string): DiagramLang | null {
   if (/^\s*@start(uml|mindmap|wbs|dot|salt|gantt|json|yaml)\b/m.test(text.slice(0, 2000))) return 'plantuml'
-  const lines = text
-    .replace(/^﻿/, '')
-    .replace(/^\s*---\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n/, '')
-    .replace(/%%\{[\s\S]*?\}%%/g, '')
-    .split(/\r?\n/)
+  const lines = replaceBetween(text.replace(/^\ufeff/, '').replace(/^\s*---\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n/, ''), '%%{', '}%%', () => '').split(/\r?\n/)
   const trimmed = lines.map((l) => l.trim())
   // DOT: comments (//, /* */, # lines) may come first
-  const dot = text.replace(/\/\*[\s\S]*?\*\//g, '').split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith('//') && !l.startsWith('#'))
-  if (dot && (DOT_START.test(dot) || (/^(strict\s+)?(di)?graph(\s+("[^"]*"|[\w.]+))?\s*$/i.test(dot) && /^\s*\{/m.test(text) && !MERMAID_START.test(dot)))) return 'graphviz'
+  const dot = replaceBetween(text, '/*', '*/', () => '').split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith('//') && !l.startsWith('#'))
+  if (dot && (DOT_START.test(dot) || (/^(strict\s+)?(di)?graph(\s+("[^"]*"|[\w.]+))?\s*$/i.test(dot) && /^[^\S\r\n\u2028\u2029]*\{/m.test(text) && !MERMAID_START.test(dot)))) return 'graphviz'
   const first = trimmed.find((l) => l && !l.startsWith('%%'))
   return first && MERMAID_START.test(first) ? 'mermaid' : null
 }

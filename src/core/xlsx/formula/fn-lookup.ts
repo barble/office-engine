@@ -4,12 +4,12 @@ import { parseRefText } from './lexer'
 import { INTERSECT } from './parser'
 import { sameSheet, type RefAddr } from './refs'
 import { ERR, FormulaError, MAX_COL, MAX_ROW, type Value } from './types'
-import { ArrayV, bool, compare, hasWildcard, int, num, RangeV, str, UnionV, valueEq, wildcardRe, type Val } from './values'
+import { ArrayV, bool, compare, hasWildcard, int, num, RangeV, str, UnionV, valueEq, wildcard, type Val } from './values'
 
 /** Index of the first exact match (case-insensitive; wildcards when `wild` and x is text), -1 if none. */
 function findExact(list: Value[], x: Value, wild: boolean): number {
   if (wild && typeof x === 'string' && hasWildcard(x)) {
-    const re = wildcardRe(x)
+    const re = wildcard(x)
     return list.findIndex((v) => typeof v === 'string' && re.test(v))
   }
   return list.findIndex((v) => valueEq(v, x))

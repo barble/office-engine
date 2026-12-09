@@ -6,12 +6,21 @@ import type { GanttTask, TreeNode } from './charts'
 import { GraphBuilder, type Dir, type GEdge, type GNode, type Graph, type Head, type NodeStyle, type Rendered, type Section, type Shape } from './graph'
 import { renderModel, type Model } from './model'
 import { SequenceBuilder, type MsgHead, type PKind } from './sequence'
-import { color, DiagramError, labelText, unMarkdown } from './svg'
+import { color, DiagramError, labelText, replaceBetween, unMarkdown } from './svg'
 import { dict } from '../dict'
+
+/**
+ * How long a Mermaid text, and one statement of it, may be. The statements are read with patterns, many of which
+ * take the square of a long run of spaces or dashes to say it is not theirs: a megabyte on one line kept the worker
+ * for hours. (Mermaid itself stops at 50 000 characters of text.)
+ */
+const MAX_TEXT = 500_000
+const MAX_STATEMENT = 4000
 
 /** Lines without comments and directives; the front matter title. */
 function prepare(src: string): { lines: string[]; nums: number[]; title?: string } {
-  let text = src.replace(/^﻿/, '').replace(/\r\n?/g, '\n')
+  if (src.length > MAX_TEXT) throw new DiagramError('The diagram is too large to draw')
+  let text = src.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n')
   let title: string | undefined
   const nl = (m: string) => m.replace(/[^\n]/g, '')
   const fm = /^\s*---\n([\s\S]*?)\n---[ \t]*(\n|$)/.exec(text)
@@ -19,17 +28,20 @@ function prepare(src: string): { lines: string[]; nums: number[]; title?: string
     title = /^title:\s*(.+)$/m.exec(fm[1])?.[1].trim().replace(/^(["'])(.*)\1$/, '$2')
     text = nl(fm[0]) + text.slice(fm[0].length)
   }
-  text = text.replace(/%%\{[\s\S]*?\}%%/g, nl)
+  text = replaceBetween(text, '%%{', '}%%', nl)
   // `nums`: the 1-based line of the source each kept line came from (for error messages)
   const lines: string[] = []
   const nums: number[] = []
   text.split('\n').forEach((l, k) => {
     if (/^\s*%%/.test(l)) return
+    if (l.length > MAX_STATEMENT) throw tooLong(k + 1, l)
     lines.push(l)
     nums.push(k + 1)
   })
   return { lines, nums, title }
 }
+
+const tooLong = (line: number, what: string) => new DiagramError(`Mermaid, line ${line}: too long to read (${what.length} characters, ${MAX_STATEMENT} at most)`)
 
 /** a statement the reader cannot make sense of */
 const bad = (kind: string, line: number, what: string, why = 'cannot read') => new DiagramError(`Mermaid ${kind}, line ${line}: ${why} “${what.replace(/\s+/g, ' ').trim().slice(0, 60)}”`)
@@ -41,19 +53,22 @@ function joinOpen(lines: string[], nums: number[], kind: string): { lines: strin
   for (let k = 0; k < lines.length; k++) {
     let l = lines[k]
     const start = nums[k]
-    const open = (t: string) => {
-      let q = false
-      let brace = 0
+    // (each line read once: what is open after it is what was open before, and what the line opens and closes)
+    let q = false
+    let brace = 0
+    const read = (t: string) => {
       for (let i = 0; i < t.length; i++) {
         if (t[i] === '"') q = !q
         else if (!q && t[i] === '@' && t[i + 1] === '{') brace++
         else if (!q && t[i] === '}' && brace) brace--
       }
-      return q || brace > 0
     }
-    while (open(l)) {
+    read(l)
+    while (q || brace > 0) {
       if (++k >= lines.length) throw bad(kind, start, l, 'unterminated string or block in')
       l += '\n' + lines[k]
+      if (l.length > MAX_STATEMENT) throw tooLong(start, l)
+      read('\n' + lines[k])
     }
     out.push(l)
     on.push(start)
@@ -785,7 +800,9 @@ function erDiagram(body: string[], title?: string) {
         inEntity = null
         continue
       }
-      const m = /^(\S+)\s+(\S+)((?:\s+(?:PK|FK|UK)\s*,?)*)\s*(?:"(.*)")?$/.exec(l)
+      // (the spaces after a key are read with the comma or with what follows, never either way: `PK  PK  PK … x`
+      // was tried in every split of its spaces)
+      const m = /^(\S+)\s+(\S+)((?:\s+(?:PK|FK|UK)(?:\s*,)?)*)\s*(?:"(.*)")?$/.exec(l)
       if (m) attrs.get(inEntity)!.push([m[1].replace(/~([^~]*)~/g, '<$1>'), m[2], m[3].replace(/\s+/g, ' ').trim(), m[4] ?? ''])
       continue
     }

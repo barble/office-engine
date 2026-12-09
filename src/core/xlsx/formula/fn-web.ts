@@ -106,14 +106,21 @@ function select(root: XEl, path: string): Item[] {
     const name = m[1].trim()
     const preds = [...m[2].matchAll(/\[([^\]]*)\]/g)].map((x) => x[1])
     const next: Item[] = []
+    // An element is looked into once in a step, however many of those before it lead to it: `//a//b` gives each b
+    // once, and `//*//*//*…` reads the document once a step (not all of it again under each of its elements).
+    const seen = new Set<XEl>()
     for (const c of ctx) {
       if (!isEl(c)) continue
-      const pool = step.deep ? [c, ...descendants(c)] : [c]
       if (name === '.') {
         next.push(c)
         continue
       }
+      // (looked into already: so was all it holds)
+      if (step.deep && seen.has(c)) continue
+      const pool = step.deep ? [c, ...descendants(c)] : [c]
       for (const from of pool) {
+        if (seen.has(from)) continue
+        seen.add(from)
         if (name.startsWith('@')) {
           const v = from.a[name.slice(1)]
           if (v !== undefined) next.push(v)
@@ -125,7 +132,7 @@ function select(root: XEl, path: string): Item[] {
         }
         let found = from.c.filter((k) => name === '*' || local(k.n) === local(name))
         for (const p of preds) found = found.filter((k, i) => test(p, k, i + 1, found.length))
-        next.push(...found)
+        for (const k of found) next.push(k)
       }
     }
     ctx = next

@@ -198,7 +198,8 @@ function unescape(s: string): string {
       case 'apos': return "'"
     }
     const code = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)
-    return Number.isFinite(code) ? String.fromCodePoint(code) : m
+    // (a number past the last character is no character: left as written, not an error that ends the edit)
+    return Number.isFinite(code) && code <= 0x10ffff ? String.fromCodePoint(code) : m
   })
 }
 

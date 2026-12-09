@@ -104,6 +104,8 @@ Cell values in Pages and Keynote tables use the same formats.
 
 **Not supported**: password-protected files and the iWork '09 and older XML format: each gives an error saying so.
 
+**Limits**, so a crafted file cannot hold the page: a document draws up to 250,000 drawables (shapes, pictures, groups and what they list), 2,000,000 table cells and 256 MB of converted content. A file past one of these does not open, with an error saying it is too large to show.
+
 ### Microsoft Visio (view only)
 
 Visio drawings open read-only: the worker converts a `.vsdx` file to PPTX in memory, a slide per page, and the presentation view shows it (thumbnails of the pages, zoom, slideshow, print, *Download as* **PowerPoint**). The bar shows a `VISIO` badge and no Edit button, even with `editable`. Macro-enabled drawings (`.vsdm`) and templates (`.vstx`, `.vstm`) open the same way; a stencil (`.vssx`, `.vssm`) shows each of its masters as a slide. The package is told by its content, whatever its name.
@@ -249,6 +251,7 @@ Diagram sources open as a document holding the drawing (an SVG picture, editable
 - **Layout**: layered, like Mermaid's and Graphviz's `dot` (ranks, fewer crossings, straight long edges, clusters kept apart); `TB` / `LR` / `BT` / `RL`; node shapes, edge labels, arrowheads (UML, crow's foot), colors from `classDef` / `style` / DOT attributes
 - **Page**: the drawing is scaled down to fit the page; a wide one gets a landscape page. Several diagrams in one file (PlantUML blocks, DOT graphs) are drawn one after another
 - **Safe**: the text is escaped, colors are kept only when they are plain colors, and the picture has no scripts, links or external references
+- **Limits**, so a crafted text cannot hold the page: a graph is drawn with up to 3,000 nodes and 6,000 edges and a Gantt chart with up to 3,000 tasks; a Mermaid or PlantUML text is read up to 500,000 characters, a line of it (and a Mermaid string or a PlantUML action that goes over several lines) up to 4,000; a DOT text up to 2,000,000 characters, on lines of any length. What PlantUML definitions (`!define`) put into a text is up to 2,000,000 characters. A diagram past one of these says so in its place
 - **Code side by side**: the **Code** button (Markdown, HTML, SVG and diagram files) shows the source next to the document, with line numbers and syntax colors; editing it rebuilds the document as you type (the page keeps its scroll position). Meanwhile the document is a preview (the source is what is edited). For Markdown and HTML the pane shows the source built from the document when that was edited last, so the two never disagree; a diagram's document can be edited around the drawing, but that is not in its source (the pane says so), and Save writes the Word file. The source pane copies or downloads the source. In a narrow viewer the source goes above the document; the divider can be dragged (or moved with the arrow keys)
 - **Not drawn**: other Mermaid kinds (git graph, journey, timeline, quadrant, C4, Sankey…), other PlantUML kinds (Gantt, JSON / YAML, salt, timing, network), the Graphviz engines other than `dot` (`neato`, `circo`… are laid out as `dot`), HTML tables in DOT labels (their text is shown). A diagram that cannot be drawn shows why, followed by its source
 

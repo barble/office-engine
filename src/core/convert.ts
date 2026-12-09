@@ -270,6 +270,9 @@ const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 
 /** a space-like character (JS `\s`) */
 const isSp = (c: string) => /\s/.test(c)
+/** the character at `i` / that ends before `i`, whole when it is of two units (a letter past U+FFFF is a letter) */
+const charAt = (s: string, i: number): string | undefined => (i < s.length ? String.fromCodePoint(s.codePointAt(i)!) : undefined)
+const charBefore = (s: string, i: number): string => (i >= 2 && /[\udc00-\udfff]/.test(s[i - 1]) && /[\ud800-\udbff]/.test(s[i - 2]) ? s.slice(i - 2, i) : s[i - 1])
 
 /**
  * Emphasis spans in one left-to-right pass. `close[k][i]` is the first index >= i where a valid closer of mark k starts, so
@@ -281,7 +284,7 @@ function spans(s: string, marks: string[], prefix: RegExp | null, closeOk: (next
   if (!marks.some((m) => s.includes(m))) return s
   const close = marks.map((m) => {
     const a = new Int32Array(n + 2).fill(-1)
-    for (let i = n - 1; i >= 0; i--) a[i] = i >= 1 && s.startsWith(m, i) && !isSp(s[i - 1]) && closeOk(s[i + m.length]) ? i : a[i + 1]
+    for (let i = n - 1; i >= 0; i--) a[i] = i >= 1 && s.startsWith(m, i) && !isSp(s[i - 1]) && closeOk(charAt(s, i + m.length)) ? i : a[i + 1]
     return a
   })
   let out = ''
@@ -289,7 +292,7 @@ function spans(s: string, marks: string[], prefix: RegExp | null, closeOk: (next
   let p = 0
   while (p < n) {
     let hit = false
-    if (!prefix || p === 0 || (p - 1 >= last && prefix.test(s[p - 1]))) {
+    if (!prefix || p === 0 || (p - 1 >= last && prefix.test(charBefore(s, p)))) {
       for (let k = 0; k < marks.length && !hit; k++) {
         const m = marks[k]
         if (!s.startsWith(m, p) || p + m.length >= n || isSp(s[p + m.length])) continue
@@ -345,6 +348,16 @@ const NOT_WORD = /[^\p{L}\p{N}_]/u
 /** what follows an underscore that closes emphasis: the end, or no part of a word */
 const endsWord = (c: string | undefined) => c === undefined || NOT_WORD.test(c)
 
+/** bold, italic and strikethrough of a text without a line terminator */
+function emph(s: string): string {
+  s = spans(s, ['**'], null, () => true, (x) => `<b>${x}</b>`)
+  // underscores mark only at the edges of words (letters of any script): snake__case__name and tên_biến are text
+  s = spans(s, ['__'], NOT_WORD, endsWord, (x) => `<b>${x}</b>`)
+  s = spans(s, ['*'], /[^*\w]/, (c) => c !== '*', (x) => `<i>${x}</i>`)
+  s = spans(s, ['_'], NOT_WORD, endsWord, (x) => `<i>${x}</i>`)
+  return spans(s, ['~~'], null, () => true, (x) => `<s>${x}</s>`)
+}
+
 /** inline Markdown: code, links, bold, italic, strikethrough (input already HTML-escaped) */
 function mdInline(s: string): string {
   const code: string[] = []
@@ -355,22 +368,12 @@ function mdInline(s: string): string {
   s = links(s, true, (t) => t)
   // (the address checked as it will be, its escaped punctuation put back: "javascript\:" is a script link)
   s = links(s, false, (t, u) => (safeHref(u.replace(/\u0001(\d+)\u0001/g, (_, n: string) => lit[Number(n)] ?? '')) ? `<a href="${u}">${t}</a>` : t))
-  if (/[\n\r\u2028\u2029]/.test(s)) {
-    // `.` stops at a line terminator, which the one-pass scanner does not model: the plain regexes (a line never has one here)
-    s = s
-      .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '<b>$1</b>')
-      .replace(/(^|[^\p{L}\p{N}_])__(?=\S)(.+?)(?<=\S)__(?![\p{L}\p{N}_])/gu, '$1<b>$2</b>')
-      .replace(/(^|[^*\w])\*(?=\S)(.+?)(?<=\S)\*(?!\*)/g, '$1<i>$2</i>')
-      .replace(/(^|[^\p{L}\p{N}_])_(?=\S)(.+?)(?<=\S)_(?![\p{L}\p{N}_])/gu, '$1<i>$2</i>')
-      .replace(/~~(?=\S)(.+?)(?<=\S)~~/g, '<s>$1</s>')
-  } else {
-    s = spans(s, ['**'], null, () => true, (x) => `<b>${x}</b>`)
-    // underscores mark only at the edges of words (letters of any script): snake__case__name and tên_biến are text
-    s = spans(s, ['__'], NOT_WORD, endsWord, (x) => `<b>${x}</b>`)
-    s = spans(s, ['*'], /[^*\w]/, (c) => c !== '*', (x) => `<i>${x}</i>`)
-    s = spans(s, ['_'], NOT_WORD, endsWord, (x) => `<i>${x}</i>`)
-    s = spans(s, ['~~'], null, () => true, (x) => `<s>${x}</s>`)
-  }
+  // A span does not go over a line terminator: the marks are looked for between two of them. (A line has none; a text
+  // given whole may, and a line separator in a megabyte of `**a ` was read with the patterns `spans` stands for.)
+  s = s
+    .split(/([\n\r\u2028\u2029])/)
+    .map((part, k) => (k % 2 ? part : emph(part)))
+    .join('')
   return s.replace(/\u0000(\d+)\u0000/g, (_, i: string) => `<code>${code[Number(i)]}</code>`).replace(/\u0001(\d+)\u0001/g, (_, i: string) => lit[Number(i)])
 }
 
