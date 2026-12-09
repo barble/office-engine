@@ -9,7 +9,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: false,
-    target: 'es2020',
+    target: 'chrome77',
     lib: {
       entry: 'src/embed.ts',
       name: 'OfficeEngine',
@@ -17,5 +17,5 @@ export default defineConfig({
       fileName: () => 'office-engine.embed.js',
     },
   },
-  worker: { format: 'es', plugins: () => [thirdPartyLicenses()] },
+  worker: { format: 'iife', plugins: () => [thirdPartyLicenses()] },
 })
