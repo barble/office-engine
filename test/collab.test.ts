@@ -120,6 +120,33 @@ describe('collab', () => {
     })
   }
 
+  test('two keys typed one after the other, and a key of another site between the two places: each where it was typed', async () => {
+    const hub = new CollabHub()
+    // Ann's ops reach the hub later than Bob's
+    const mk = (name: string, latency: number) => {
+      const adapter = new TextAdapter()
+      return { adapter, session: new CollabSession<TOp>(new MemoryTransport(hub, latency), adapter, { room: 'r', user: { name } }) }
+    }
+    const ann = mk('Ann', 20)
+    const bob = mk('Bob', 0)
+    await settle([ann.session, bob.session])
+    void ann.session.submit({ t: 'ins', at: 0, s: 'abcdefgh' })
+    await settle([ann.session, bob.session])
+    // Ann: X after e, then Y after X; Bob, at the same time: Q after f (sequenced first)
+    void bob.session.submit({ t: 'ins', at: 6, s: 'Q' })
+    void ann.session.submit({ t: 'ins', at: 5, s: 'X' })
+    void ann.session.submit({ t: 'ins', at: 6, s: 'Y' })
+    await settle([ann.session, bob.session])
+    // (Y went after f: abcdeXfYQgh)
+    expect(ann.adapter.text).toBe('abcdeXYfQgh')
+    expect(bob.adapter.text).toBe('abcdeXYfQgh')
+    // a late joiner replays the same
+    const late = mk('late', 0)
+    await settle([late.session, ann.session, bob.session])
+    expect(late.adapter.text).toBe('abcdeXYfQgh')
+    for (const c of [ann, bob, late]) c.session.close()
+  })
+
   test('an operation that cannot be prepared is skipped: the room goes on, late joiners included', async () => {
     /** `set bad` (once shared) and `clear` (pessimistic) can be neither prepared nor applied */
     class Flaky extends TextAdapter {
@@ -289,5 +316,126 @@ describe('collab', () => {
     await sleep(20)
     expect([...b.peers.values()].some((p) => p.name === 'Ann')).toBe(false)
     b.close()
+  })
+})
+
+describe('a session or a room that stops', () => {
+  /** a transport the test speaks for the hub on */
+  class Scripted implements Transport {
+    onMessage?: (msg: HubMsg) => void
+    onStatus?: (s: 'connecting' | 'open' | 'closed') => void
+    sent: ClientMsg[] = []
+    connect() {
+      queueMicrotask(() => this.onStatus?.('open'))
+    }
+    send(m: ClientMsg) {
+      this.sent.push(m)
+    }
+    close() {}
+  }
+  const start = async () => {
+    const t = new Scripted()
+    const s = new CollabSession<TOp>(t, new TextAdapter(), { room: 'r', user: { name: 'x' } })
+    const seen: string[] = []
+    s.on('status', (st) => seen.push(st))
+    s.on('error', () => {})
+    await sleep(1)
+    return { t, s, seen }
+  }
+  const batch = (seq: number, base = seq - 1): HubMsg & { t: 'batch' } => ({ t: 'batch', b: { seq, site: 9, base, id: `b${seq}`, ops: [{ t: 'ins', at: 0, s: 'x' }], time: 0 } })
+
+  test('a welcome whose batches cannot be applied leaves the session stopped: it is not live again', async () => {
+    const { t, s, seen } = await start()
+    // batch 3 without 1 and 2: some were missed
+    t.onMessage!({ t: 'welcome', site: 1, seq: 3, from: 0, log: [batch(3).b], peers: [] })
+    await s.idle()
+    expect(s.status).toBe('error')
+    expect(s.error).toContain('Missed operations')
+    // (it went on to 'live': the document stayed editable, and what was typed was no longer the room's)
+    expect(seen).not.toContain('live')
+    expect(t.sent.filter((m) => m.t === 'ops')).toEqual([])
+  })
+
+  test('a call that waits for the hub is answered when the session stops or closes', async () => {
+    const quiet = console.error
+    console.error = () => {}
+    try {
+      const a = await start()
+      a.t.onMessage!({ t: 'welcome', site: 1, seq: 0, from: 0, log: [], peers: [] })
+      await a.s.idle()
+      expect(a.s.status).toBe('live')
+      // `clear` is applied once the hub has sequenced it
+      const stopped = a.s.submit({ t: 'clear' }).then(() => 'answered', (e: Error) => e.message)
+      await a.s.idle()
+      a.t.onMessage!({ t: 'error', message: 'Room was reset' })
+      expect(await stopped).toBe('Room was reset')
+
+      const b = await start()
+      b.t.onMessage!({ t: 'welcome', site: 1, seq: 0, from: 0, log: [], peers: [] })
+      await b.s.idle()
+      const closed = b.s.submit({ t: 'clear' }).then(() => 'answered', (e: Error) => e.message)
+      await b.s.idle()
+      b.s.close()
+      expect(await closed).toBe('Collaboration closed')
+      // and one made after that
+      expect(await b.s.submit({ t: 'clear' }).then(() => 'answered', (e: Error) => e.message)).toBe('Collaboration closed')
+    } finally {
+      console.error = quiet
+    }
+  })
+
+  const joined = async (hub: CollabHub, opts?: { readOnly?: boolean }) => {
+    const got: HubMsg[] = []
+    const conn = hub.connect((m) => got.push(m), opts)
+    conn.receive({ t: 'hello', room: 'r', user: { name: 'x' } })
+    await sleep(1)
+    return { conn, got, last: () => got.at(-1) }
+  }
+  const ops = (id: string, base: number): ClientMsg => ({ t: 'ops', id, base, ops: [{ t: 'ins', at: 0, s: id }] })
+
+  test('the hub refuses ops based further back than the others can merge: the sender stops, not the room', async () => {
+    const stored: string[] = []
+    const hub = new CollabHub({ maxBehind: 3, onBatch: (_room, b) => stored.push(b.id) })
+    const a = await joined(hub)
+    const b = await joined(hub)
+    for (let i = 1; i <= 5; i++) a.conn.receive(ops(`a${i}`, i - 1))
+    b.conn.receive(ops('old', 0))
+    expect(b.last()).toEqual({ t: 'error', message: 'Operation is too old to merge; reopen the document' })
+    expect(hub.rooms.get('r')!.seq).toBe(5)
+    expect(a.got.some((m) => m.t === 'batch' && m.b.id === 'old')).toBe(false)
+    // within reach: sequenced
+    b.conn.receive(ops('near', 3))
+    expect(stored).toEqual(['a1', 'a2', 'a3', 'a4', 'a5', 'near'])
+    // below what the room still has, after a snapshot dropped the batches before it
+    const room = hub.rooms.get('r')!
+    room.start = 5
+    room.log = room.log.filter((x) => x.seq > 5)
+    b.conn.receive(ops('gone', 4))
+    expect(b.last()).toEqual({ t: 'error', message: 'Operation is too old to merge; reopen the document' })
+    expect(room.seq).toBe(6)
+  })
+
+  test('a connection that reads sends no ops; a room that was reset takes none from those who were in it', async () => {
+    const stored: string[] = []
+    const hub = new CollabHub({ onBatch: (_room, b) => stored.push(b.id) })
+    const writer = await joined(hub)
+    const reader = await joined(hub, { readOnly: true })
+    reader.conn.receive(ops('r1', 0))
+    expect(reader.last()).toEqual({ t: 'error', message: 'This connection cannot edit the document' })
+    expect(stored).toEqual([])
+    // where it is, is still told to the others
+    reader.conn.receive({ t: 'presence', data: { at: 1 } })
+    expect(writer.last()).toMatchObject({ t: 'presence', data: { at: 1 } })
+    writer.conn.receive(ops('w1', 0))
+    expect(stored).toEqual(['w1'])
+    // a new base file: the room starts again, and what its old connections send is not numbered into the new one
+    hub.reset('r')
+    const next = await joined(hub)
+    writer.conn.receive(ops('w2', 1))
+    expect(writer.last()).toEqual({ t: 'error', message: 'Room was reset' })
+    expect(stored).toEqual(['w1'])
+    expect(hub.rooms.get('r')!.seq).toBe(0)
+    next.conn.receive(ops('n1', 0))
+    expect(stored).toEqual(['w1', 'n1'])
   })
 })

@@ -13,7 +13,7 @@ import type { Methods } from '../core/worker/protocol'
 import { DocxCollab, type DocxPresence } from './docx'
 import { setPeers, type PeerView } from './hosts'
 import type { PeerInfo, UserInfo } from './protocol'
-import { CollabSession, type Adapter, type CollabStatus, type SessionEvents } from './session'
+import { CollabSession, type Adapter, type CollabStatus, type SessionEvents, type SessionState } from './session'
 import { WebSocketTransport, type Transport } from './transport'
 import { XlsxCollab } from './xlsx'
 import { PptxCollab } from './pptx'
@@ -56,11 +56,20 @@ interface AnyAdapter extends Adapter<unknown> {
   dispose?(): void
 }
 
+/**
+ * What the last session of a document left to the next one. A host that changes the user, the color or the address
+ * of the hub starts a new session on the same document: it goes on from where the last one was, instead of having
+ * the room's history applied again over the changes the document already holds.
+ */
+const handed = new WeakMap<DocumentClient, Promise<SessionState>>()
+
 export function startCollab(client: DocumentClient, opts: CollabOptions): Collab {
   const transport = typeof opts.transport === 'string' ? new WebSocketTransport(opts.transport) : opts.transport
   const docx = client.kind === 'docx' ? new DocxCollab(client) : undefined
   const adapter = (docx ?? (client.kind === 'xlsx' ? new XlsxCollab(client) : new PptxCollab(client))) as unknown as AnyAdapter
-  const session = new CollabSession<unknown>(transport, adapter, { room: opts.room, user: opts.user, base: opts.base })
+  const resume = handed.get(client)
+  handed.delete(client)
+  const session = new CollabSession<unknown>(transport, adapter, { room: opts.room, user: opts.user, base: opts.base, resume })
   adapter.submit = (op) => session.submit(op)
   adapter.push = (op, undo) => session.push(op, undo)
   adapter.nextId = () => session.nextId()
@@ -98,6 +107,7 @@ export function startCollab(client: DocumentClient, opts: CollabOptions): Collab
     close() {
       offs.forEach((f) => f())
       session.close()
+      handed.set(client, session.idle().then(() => session.handoff()))
       if (client.interceptor) client.interceptor = undefined
       adapter.dispose?.()
       setPeers(client, [])

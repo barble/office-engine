@@ -45,6 +45,17 @@ export interface HubOptions {
   retain?: number
   /** most recent snapshots clients can still join from (default 3) */
   keep?: number
+  /**
+   * How far behind the room a client's ops may be based (default 4000 batches). The other clients merge a batch
+   * with what was sequenced since its base, which they keep for their last `logWindow` batches (5000): a batch
+   * based further back stops every client that receives it, now and whenever the log is replayed.
+   */
+  maxBehind?: number
+}
+
+export interface ConnectOptions {
+  /** this connection reads: its ops are refused (presence is relayed). Who may write is the server's to say */
+  readOnly?: boolean
 }
 
 export interface HubConnection {
@@ -114,7 +125,7 @@ export class CollabHub {
     return true
   }
 
-  connect(send: (m: HubMsg) => void): HubConnection {
+  connect(send: (m: HubMsg) => void, conn: ConnectOptions = {}): HubConnection {
     let room: RoomState | undefined
     let site = 0
     let closed = false
@@ -180,6 +191,11 @@ export class CollabHub {
       if (!room) return send({ t: 'error', message: 'Not joined' })
       if (msg.t === 'ops') {
         if (room.ids.has(msg.id)) return
+        // a room that was reset is gone: what is sent to it would be numbered after the old history and stored with the new
+        if (this.rooms.get(room.id) !== room) return send({ t: 'error', message: 'Room was reset' })
+        if (conn.readOnly) return send({ t: 'error', message: 'This connection cannot edit the document' })
+        // too old for the others to merge: only the sender stops (sequenced, it would stop everyone, for good)
+        if (msg.base < room.start || room.seq - msg.base > (this.opts.maxBehind ?? 4000)) return send({ t: 'error', message: 'Operation is too old to merge; reopen the document' })
         const p = room.peers.get(site)
         const b: Batch = {
           seq: ++room.seq, site, base: Math.min(msg.base, room.seq - 1), id: msg.id, ops: msg.ops,

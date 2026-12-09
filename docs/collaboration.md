@@ -102,6 +102,8 @@ async function takeSnapshot(room: string) {
 
 - A snapshot carries a merge context (`ctx`, the last `window` = 1000 batches as applied), so batches still based on an older state (an editor coming back online) merge correctly for clients that joined from it.
 - `hub.snapshot()` keeps `retain` (1000) batches below the latest snapshot in memory for clients reconnecting from older states; older ones must reopen the document.
+- A batch based further back than `maxBehind` (4000) batches, or below what the room still has, is refused: the sender is told to reopen the document. Sequenced, it would stop every client that receives it, and every one that replays the log later.
+- Who may edit is the server's to say: `hub.connect(send, { readOnly: true })` relays presence and refuses ops (a viewer that cannot edit is otherwise only kept from editing by its own page).
 - `compact` works headless for XLSX and PPTX. Run it on a worker (`DocumentClient.open(file, { worker: () => new Worker(…) })`) so large sheets don't block the server.
 
 ## Limitations
@@ -118,3 +120,6 @@ async function takeSnapshot(room: string) {
 - Deleting rows / columns can't be undone while collaborating
 - One hub process per room; batches not yet flushed (up to 250 ms on S3) are lost if it crashes, and clients ahead of the stored log must reopen
 - The reference server has no authentication — put it behind your own auth
+- A new session on the same opened document (the `collab` prop changed its user, its color or the hub's address) goes on from where the last one was. One for another `room` or `base` on that document stops with an error: open the document again for it
+- Clients merge concurrent batches the same way only when they run the same version: a room should not mix versions from before and after 0.21
+- Shared undo in a spreadsheet or a presentation is applied by the clients that applied the change it undoes: one that joined from a snapshot taken after that change leaves it (its view of the document differs from the others' until it opens the document again)

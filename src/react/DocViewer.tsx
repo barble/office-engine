@@ -354,7 +354,10 @@ function Viewer(props: DocViewerProps) {
   // ---- comments ----
   const cmOn = props.comments !== false && !isPicture && !isCode && !isPdf
   const cmCtl = useMemo(() => (client && cmOn ? new CommentsCtl(client) : null), [client, cmOn])
-  useEffect(() => () => cmCtl?.dispose(), [cmCtl])
+  useEffect(() => {
+    cmCtl?.attach()
+    return () => cmCtl?.dispose()
+  }, [cmCtl])
   const cmOpts = props.comments || {}
   if (cmCtl) {
     cmCtl.opts = cmOpts

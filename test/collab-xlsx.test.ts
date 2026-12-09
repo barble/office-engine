@@ -562,3 +562,46 @@ describe('collab xlsx', () => {
     close()
   }, 120_000)
 })
+
+describe('collab xlsx: a new session on the same workbook', () => {
+  test('a session started again (another user name, another address) goes on from the last one: nothing is applied twice', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 1)
+    const b = await open(hub, 'Bob', () => 1)
+    await settle([a.collab, b.collab])
+    await a.client.call('xlsx.set', 0, [{ r: 11, c: 9, input: '1' }])
+    await b.client.call('xlsx.set', 0, [{ r: 11, c: 10, input: '=J12+1' }])
+    // a row put in by Bob: applied again over the workbook that has it, every row below moved down twice
+    await b.client.call('xlsx.sheetOp', 0, { op: 'insertRows', at: 2, n: 1 })
+    await settle([a.collab, b.collab])
+    // what a host does when the name of its user changes: the session closed, a new one started on the same client
+    a.collab.close()
+    const again = startCollab(a.client, { transport: new MemoryTransport(hub, () => 1), room: 'x', user: { name: 'Ann B.' } })
+    await settle([again, b.collab])
+    await a.client.call('xlsx.set', 0, [{ r: 13, c: 9, input: 'after' }])
+    await settle([again, b.collab])
+    expect(again.status).toBe('live')
+    expect(await dump(a.client)).toBe(await dump(b.client))
+    expect((await a.client.call('xlsx.cell', 0, 12, 9))?.value).toBe('1')
+    expect((await b.client.call('xlsx.cell', 0, 13, 9))?.value).toBe('after')
+    again.close()
+    b.collab.close()
+  })
+
+  test('a session for another shared document on a workbook that holds the changes of one is refused', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 0)
+    await settle([a.collab])
+    await a.client.call('xlsx.set', 0, [{ r: 11, c: 9, input: 'in x' }])
+    await settle([a.collab])
+    a.collab.close()
+    const other = startCollab(a.client, { transport: new MemoryTransport(hub, () => 0), room: 'y', user: { name: 'Ann' } })
+    await other.session.idle()
+    await sleep(20)
+    expect(other.status).toBe('error')
+    expect(other.session.error).toContain('reopen it')
+    // no edit goes through it
+    expect(await a.client.call('xlsx.set', 0, [{ r: 11, c: 9, input: 'no' }]).then(() => 'went', (e: Error) => e.message)).toContain('reopen it')
+    other.close()
+  })
+})
