@@ -1,4 +1,5 @@
 /** Which formulas may give more than one value: those are dynamic array formulas, whose values spill over the cells next to them. */
+import { hasOwn } from '../../dict'
 import { FUNCTIONS } from './functions'
 import { INTERSECT, type Ast } from './parser'
 
@@ -114,7 +115,7 @@ export function spills(ast: Ast, names?: NameOf, scope: ReadonlyMap<string, bool
         for (const p of args.slice(0, -1)) if (p.type === 'name') inner.set(key(p.name), false)
         return args.length > 0 && spills(args[args.length - 1], names, inner, depth)
       }
-      if (!Object.hasOwn(FUNCTIONS, name)) {
+      if (!hasOwn(FUNCTIONS, name)) {
         // a defined name that is a LAMBDA: what its formula gives; a function not known: anything
         const def = depth < 8 ? names?.(name, undefined) : undefined
         return def ? spills(def, names, new Map(), depth + 1) || args.some(go) : true

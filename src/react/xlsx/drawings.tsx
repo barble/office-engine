@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import type { DocumentClient } from '../../core/worker/client'
 import { chartUrl, releaseChart } from '../common/chart'
 import type { SheetDrawing } from '../../core/xlsx/drawings'
+import { hasOwn } from '../../core/dict'
 import { MAX_COL, MAX_ROWS } from '../../core/xlsx/limits'
 import { Icon } from '../edit/Toolbar'
 import type { Strings } from '../strings'
@@ -105,7 +106,7 @@ export function drawingEl(key: string, d: ShownDrawing, style: CSSProperties & {
   const drawn = d.model && chartUrl(d.model, style.width, style.height)
   if (drawn) return <img key={key} className="de-xl-pic de-xl-chart" src={drawn} alt={d.title || t.chart} style={style} draggable={false} />
   const chart = d.chart ?? ''
-  const what = d.kind === 'chart' ? (Object.hasOwn(t.charts, chart) ? t.charts[chart as keyof typeof t.charts] : t.chart) : t.picture
+  const what = d.kind === 'chart' ? (hasOwn(t.charts, chart) ? t.charts[chart as keyof typeof t.charts] : t.chart) : t.picture
   return (
     <div key={key} className="de-xl-drawing" style={style} title={[what, d.title].filter(Boolean).join(': ')}>
       <Icon name={d.kind === 'chart' ? 'chart' : 'image'} size={24} />

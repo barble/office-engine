@@ -1,4 +1,5 @@
 /** Tree-walking evaluator. Top-level operands use implicit intersection; inside functions ranges are array-evaluated. */
+import { hasOwn } from '../../dict'
 import { getDate1904, setDate1904 } from './dates'
 import { guard, pick, type Ev } from './fn'
 import { FUNCTIONS } from './functions'
@@ -182,7 +183,7 @@ export class Evaluator implements Ev {
       const tb = this.provider.table?.(name, this.sheet, this.r, this.c)
       if (tb) return new RangeV(tb.sheet, tb.r0 + tb.headers, tb.c0, Math.max(tb.r0 + tb.headers, tb.r1 - tb.totals), tb.c1)
       const fn = stripFnPrefix(name)
-      if (Object.hasOwn(FUNCTIONS, fn)) return this.builtin(fn)
+      if (hasOwn(FUNCTIONS, fn)) return this.builtin(fn)
     }
     return this.unsupported()
   }
@@ -324,7 +325,7 @@ export class Evaluator implements Ev {
       const s = this.bound(name)
       if (s) return this.invoke(s.value === undefined ? null : s.value, this.args(args))
     }
-    if (!Object.hasOwn(FUNCTIONS, name)) {
+    if (!hasOwn(FUNCTIONS, name)) {
       // a defined name that is a LAMBDA
       const def = this.provider.name?.(name, this.sheet)
       if (def) {

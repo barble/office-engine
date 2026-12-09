@@ -1,4 +1,5 @@
 /** Runtime values (references, arrays), coercions, comparison, wildcard & criteria matching. */
+import { hasOwn } from '../../dict'
 import { parseDateText } from './dates'
 import { ERR, ERROR_CODES, ERROR_TYPE_EXTRA, FormulaError, type ErrorCode, type Value } from './types'
 
@@ -253,7 +254,7 @@ function cmpOp(op: string, c: number): boolean {
 
 const errCode = (s: string): ErrorCode | undefined => {
   const up = s.toUpperCase()
-  return ERROR_CODES.find((c) => c === up) ?? (Object.hasOwn(ERROR_TYPE_EXTRA, up) ? (up as ErrorCode) : undefined)
+  return ERROR_CODES.find((c) => c === up) ?? (hasOwn(ERROR_TYPE_EXTRA, up) ? (up as ErrorCode) : undefined)
 }
 
 /** Criteria of COUNTIF/SUMIF/...: "<5", ">=10", "<>x", "=abc", "a*c", 3, TRUE, "" (blank). */

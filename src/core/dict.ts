@@ -11,7 +11,13 @@ export function dict<T extends object>(table: T): T {
   return Object.assign(Object.create(null) as T, table)
 }
 
+/** `Object.hasOwn`, as far back as the browsers the viewer runs in: it is ES2022, so from Chrome / Edge 93 on
+ *  (an older Chromium, a fork pinned to 92, has it on the prototype only). */
+export function hasOwn(obj: object, key: PropertyKey): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
 /** `obj[key]`, only when the object itself holds the key: for objects built elsewhere (XML attributes, cloned models). */
 export function own<T>(obj: Record<string, T> | undefined, key: string | undefined): T | undefined {
-  return obj !== undefined && key !== undefined && Object.hasOwn(obj, key) ? obj[key] : undefined
+  return obj !== undefined && key !== undefined && hasOwn(obj, key) ? obj[key] : undefined
 }
