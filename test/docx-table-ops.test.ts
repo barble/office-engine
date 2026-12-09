@@ -4,6 +4,9 @@ import { tableSpec } from '../src/core/docx/spec'
 import type { Block, Paragraph, Table, TableCell } from '../src/core/docx/types'
 import { borderXml } from '../src/core/docx/writer'
 import { cellsIn, distributeCols, gridOf, mergeCells, newTable, patchCells, rectOf, setBorders, unmergeCell } from '../src/react/docx/tables'
+import { BlobSource } from '../src/core/source'
+import { ZipArchive } from '../src/core/zip'
+import { bareDocx, para as docxPara, table } from './docx-builder'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
 
@@ -102,6 +105,33 @@ describe('table cell formatting survives save + reopen', () => {
     const blocks: Block[] = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data)
     return { engine, blocks }
   }
+
+  test('a table inside a cell, and a paragraph a page break splits, are kept when the table around them is written again', async () => {
+    const inner = table([['x', 'y']], { widths: [1000, 1000] })
+    const broken = '<w:p><w:r><w:t>one</w:t><w:br w:type="page"/><w:t>two</w:t></w:r></w:p>'
+    const outer = table([['a', 'b'], ['c', 'd'], ['e', 'f']]).replace(docxPara('d'), `${docxPara('before')}${inner}${docxPara('after')}`).replace(docxPara('e'), `${broken}<w:sdt><w:sdtContent>${inner.replace('>x<', '>z<')}</w:sdtContent></w:sdt>${docxPara('')}`)
+    const { engine, blocks } = await open(await bareDocx(docxPara('top') + outer + docxPara('end')))
+    const orig = blocks.find((b): b is Table => b.t === 'tbl')!
+    const shape = (t: Table) => t.rows.map((r) => r.cells.map((c) => c.blocks.map((b) => (b.t === 'tbl' ? `[${b.rows[0].cells.map(cellText).join(',')}]` : textOf(b))).join('|')))
+    expect(shape(orig)).toEqual([['a', 'b'], ['c', 'before|[x,y]|after'], ['one|two|[z,y]|', 'f']])
+    // a line on a cell, then the first row merged: the table is written from the model each time
+    let t: Table = { ...orig, tid: 9_100_002 }
+    t = setBorders(t, { r0: 1, g0: 1, r1: 1, g1: 1 }, 'all', '2pt solid #0000ff')
+    await engine.call('docx.table', [{ tid: t.tid, item: t.item, spec: tableSpec(t) }])
+    t = mergeCells(t, rectOf(t, [1, 0], [1, 1])!)!
+    await engine.call('docx.table', [{ tid: t.tid, item: t.item, spec: tableSpec(t) }])
+
+    const saved = (await engine.call('save', [])) as Blob
+    const re = await open(saved)
+    const r = re.blocks.find((b): b is Table => b.t === 'tbl')!
+    // the merged cell has what both held, the table of the second where it was among its paragraphs
+    expect(shape(r)).toEqual([['a', 'b'], ['c|before|[x,y]|after'], ['one|two|[z,y]|', 'f']])
+    const xml = await (await ZipArchive.open(new BlobSource(saved))).text('word/document.xml')
+    // the paragraph with the page break is there once, and every cell ends with a paragraph
+    expect(xml.split('<w:br w:type="page"/>').length - 1).toBe(1)
+    expect(xml).not.toContain('</w:tbl></w:tc>')
+    expect(xml.split('<w:tbl>').length - 1).toBe(3)
+  })
 
   test('merge (both ways), borders, fill, no fill and vertical alignment', async () => {
     const { engine, blocks } = await open(new Blob([await Bun.file(S('sample.docx')).arrayBuffer()]))

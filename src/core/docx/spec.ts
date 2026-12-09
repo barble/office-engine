@@ -1,11 +1,18 @@
-import type { Inline, Paragraph, ParaSpec, SpecRun, Table, TableSpec } from './types'
+import type { Block, CellSpec, Inline, Paragraph, ParaSpec, SpecRun, Table, TableSpec } from './types'
+
+/**
+ * A page number field with more than its name: the name and its switches (`PAGE \* roman`, `NUMPAGES \# "00"`), or
+ * SECTIONPAGES (shown as NUMPAGES is). Kept so that an edit of the paragraph writes the field as it was, not as a
+ * bare PAGE. Only this shape: what is written back is an instruction Word runs.
+ */
+export const PAGE_FIELD = /^(PAGE|NUMPAGES|SECTIONPAGES)((?:\s+\\\*\s+[A-Za-z]+|\s+\\#\s+"[^"\\]{0,64}")*)$/i
 
 export function inlineSpec(x: Inline): SpecRun {
   switch (x.t) {
     case 'text':
       return { text: x.text, src: x.src, set: x.d && Object.keys(x.d).length ? x.d : undefined, lk: x.lk, cm: x.cm?.length ? x.cm : undefined, ...(x.tc ? { tc: x.tc } : {}) }
     case 'field':
-      return { obj: 'field', kind: x.kind }
+      return { obj: 'field', kind: x.kind, ...(x.instr ? { instr: x.instr } : {}) }
     case 'img':
       if (x.src) return { obj: 'copy', src: x.src, size: x.resized ? [x.w, x.h] : undefined, alt: x.altSet ? (x.alt ?? '') : undefined, rid: x.repl ? x.rid : undefined, cm: x.cm?.length ? x.cm : undefined, ...(x.tc ? { tc: x.tc } : {}) }
       return x.rid ? { obj: 'image', rid: x.rid, w: x.w, h: x.h, alt: x.alt, cm: x.cm?.length ? x.cm : undefined } : { text: '' }
@@ -30,6 +37,30 @@ export function paraSpec(parts: Paragraph[]): ParaSpec {
   }
 }
 
+/**
+ * What a cell holds, for write-back: its paragraphs (the parts a page break splits one into are one paragraph), and
+ * where the tables of the file inside it go between them.
+ */
+function cellContent(blocks: Block[]): Pick<CellSpec, 'paras' | 'tables'> {
+  const paras: ParaSpec[] = []
+  const tables: NonNullable<CellSpec['tables']> = []
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i]
+    if (b.t === 'tbl') {
+      if (b.nest) tables.push({ at: paras.length, src: b.nest })
+      continue
+    }
+    if (b.t !== 'p' || b.pid === undefined) continue
+    const parts = [b]
+    for (let next = blocks[i + 1]; next?.t === 'p' && next.pid === b.pid; next = blocks[i + 1]) {
+      parts.push(next)
+      i++
+    }
+    paras.push(paraSpec(parts))
+  }
+  return tables.length ? { paras, tables } : { paras }
+}
+
 /** Write-back spec for a table regenerated from the editor model (`t.tid` set). */
 export function tableSpec(t: Table): TableSpec {
   return {
@@ -45,7 +76,7 @@ export function tableSpec(t: Table): TableSpec {
         shd: c.set?.shd ? (c.shd ?? 'none') : undefined,
         borders: c.set?.borders ? c.borders : undefined,
         vAlign: c.set?.vAlign ? (c.vAlign ?? 'top') : undefined,
-        paras: c.blocks.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined).map((p) => paraSpec([p])),
+        ...cellContent(c.blocks),
       })),
     })),
   }

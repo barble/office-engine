@@ -626,6 +626,30 @@ describe('xlsx: arrays where a function takes one value (P1-006)', () => {
   })
 })
 
+describe('xlsx: formats a file names by number alone', () => {
+  const xfs = [5, 7, 8, 41, 43, 44, 28, 33, 39]
+  const styles = `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${xfs.length + 1}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>${xfs.map((id) => `<xf numFmtId="${id}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join('')}</cellXfs></styleSheet>`
+
+  test('the currency and accounting formats (the Comma and Currency styles), East Asian dates and times', async () => {
+    const o = await openBook(await book({ sheets: [{ name: 'S', rows: rows([xfs.map((_, k) => ({ s: k + 1, v: k === 6 || k === 7 ? 45000.5632 : -1234.5 })), xfs.map((_, k) => ({ s: k + 1, v: 0 }))]) }], styles }))
+    const shown = async (r: number) => Promise.all(xfs.map((_, c) => o.shown(0, r, c)))
+    // (they showed -1234.5 and 45000.5632: the number as it is)
+    expect(await shown(0)).toEqual(['($1,235)', '($1,234.50)', '($1,234.50)', ' (1,235)', ' (1,234.50)', ' $(1,234.50)', '3月15日', '13时31分00秒', '(1,234.50)'])
+    expect((await shown(1)).slice(3, 6)).toEqual([' - ', ' -   ', ' $-   '])
+  })
+
+  test('a format typed in is written by number only when the number means it in every Excel', async () => {
+    const o = await openBook(await book({ sheets: [{ name: 'S', rows: rows([[1, 2, 3, 4]]) }], styles }))
+    const codes = ['"$"#,##0.00_);("$"#,##0.00)', 'm"月"d"日"', '#,##0.00', 'm/d/yyyy']
+    for (const [c, numFmt] of codes.entries()) await o.engine.call('xlsx.format', [0, { r0: 0, c0: c, r1: 0, c1: c }, { numFmt }])
+    const xml = await (await o.save()).text('xl/styles.xml')
+    // "$" is the reader's currency by number 7, the Chinese date another format by number 28: both by their code
+    expect([...xml.matchAll(/<numFmt numFmtId="(\d+)" formatCode="([^"]*)"/g)].map((m) => [Number(m[1]), m[2].replace(/&quot;/g, '"')])).toEqual([[164, codes[0]], [165, codes[1]]])
+    expect(xml).toContain('<xf numFmtId="4" ')
+    expect(xml).toContain('<xf numFmtId="14" ')
+  })
+})
+
 describe('xlsx: what is typed (N1-006, N1-007, N1-024, P2-015)', () => {
   const STYLES = (fmts: string[]) =>
     `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="${fmts.length}">${fmts.map((f, i) => `<numFmt numFmtId="${164 + i}" formatCode="${f}"/>`).join('')}</numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${fmts.length + 2}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>${fmts.map((_, i) => `<xf numFmtId="${164 + i}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join('')}</cellXfs></styleSheet>`

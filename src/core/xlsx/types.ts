@@ -34,6 +34,11 @@ export interface ColInfo {
 /** what a <row> says that the sheet shows: height, hidden; `x`: the other attributes (s, customFormat, outlineLevel, collapsed, thickTop, thickBot), kept as read */
 export interface RowAttrs {
   ht?: number
+  /**
+   * The height is the one Excel measured for what the row holds (the file has no `customHeight` on it): written back
+   * the same way, so that Excel goes on fitting the row. A height set here is a custom one
+   */
+  auto?: boolean
   hidden?: boolean
   x?: Record<string, string>
 }

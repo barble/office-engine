@@ -274,6 +274,11 @@ export class DocBuilder {
   encrypted = false
   /** DOP fFacingPages: different even and odd pages */
   facingPages = false
+  /** DOP: mirrored margins; changes are being tracked */
+  mirrorMargins = false
+  revMarking = false
+  /** with `splitPieces`: the second piece has this one sprm with its value (a Prm0: isprm, value) in place of the bold of a Prc */
+  piecePrm0?: [number, number]
   /** FIB version written */
   nFib = 0xc1
   authors: string[] = []
@@ -584,7 +589,7 @@ export class DocBuilder {
     plcFld(18, this.ftn.fields, ccpFtn)
     plcFld(17, this.hdd.fields, ccpHdd)
     // DOP
-    const dop = new Buf().u8(this.facingPages ? 1 : 0).zeros(9).u16(720).zeros(488).done()
+    const dop = new Buf().u8(this.facingPages ? 1 : 0).zeros(4).u8(this.revMarking ? 0x80 : 0).u8(this.mirrorMargins ? 0x20 : 0).zeros(3).u16(720).zeros(488).done()
     put(31, dop)
     // Clx: one Prc (a piece's sprm), then the piece table
     const clx = new Buf()
@@ -595,7 +600,8 @@ export class DocBuilder {
     clx.u8(2).u32((pieces.length + 1) * 4 + pieces.length * 8)
     for (const p of pieces) clx.u32(p.cp0)
     clx.u32(all.length)
-    for (const p of pieces) clx.u16(0).u32(p.comp ? ((p.fc * 2) | 0x40000000) >>> 0 : p.fc).u16(p.prm ? 1 : 0)
+    const prm0 = this.piecePrm0 ? (this.piecePrm0[0] << 1) | (this.piecePrm0[1] << 8) : 1
+    for (const p of pieces) clx.u16(0).u32(p.comp ? ((p.fc * 2) | 0x40000000) >>> 0 : p.fc).u16(p.prm ? prm0 : 0)
     put(33, clx.done())
     // comments: references (ATRD), texts, authors, commented ranges (tagged annotation bookmarks)
     if (this.comments.length) {

@@ -109,6 +109,9 @@ type DragMode = 'move' | 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 const HANDLES: DragMode[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
 
 function boxOf(model: SlideModel | undefined, top: number): Box | undefined {
+  // a group: its own frame, turned as the group is (not the boxes of what it holds, put together)
+  const group = model?.groups?.[top]
+  if (group) return group
   const els = model?.els.filter((e) => e.top === top) ?? []
   if (!els.length) return undefined
   const x0 = Math.min(...els.map((e) => e.box.x))

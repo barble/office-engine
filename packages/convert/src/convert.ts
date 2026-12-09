@@ -308,7 +308,10 @@ const KIND_NAME: Record<Kind, string> = { docx: 'document', xlsx: 'workbook', pp
 function sheetIndex(info: OpenResult, sheet: number | string | undefined): number {
   const sheets = info.xlsx!.sheets
   if (sheet === undefined || sheet === '') return info.xlsx!.active ?? 0
-  const n = typeof sheet === 'number' ? sheet : /^\d+$/.test(sheet) ? Number(sheet) : sheets.findIndex((s) => s.name === sheet)
+  // A name first, then an index (from 0): a sheet may be called "2024", or "2". Read as an index before the names
+  // were looked at, such a name gave no sheet, or another one.
+  const named = typeof sheet === 'string' ? sheets.findIndex((s) => s.name === sheet) : -1
+  const n = typeof sheet === 'number' ? sheet : named >= 0 ? named : /^\d+$/.test(sheet) ? Number(sheet) : -1
   if (!Number.isInteger(n) || n < 0 || n >= sheets.length) throw new ConvertError(`No sheet “${sheet}”: ${sheets.map((s) => s.name).join(', ')}`, 'unsupported')
   return n
 }

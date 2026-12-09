@@ -120,7 +120,8 @@ export class DocText {
       if (prm & 1) g = prcs[prm >> 1] ?? EMPTY
       else {
         const op = PRM0[(prm >> 1) & 0x7f]
-        if (op && prm >> 8) g = Uint8Array.of(op & 0xff, op >> 8, prm >> 8)
+        // (a value of 0 is a value: bold off over a bold run, a paragraph put back to the left)
+        if (op) g = Uint8Array.of(op & 0xff, op >> 8, prm >> 8)
       }
       this.pieces.push({ cp0, cp1, fc, comp, prm: g })
     }
