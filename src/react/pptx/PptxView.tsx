@@ -501,9 +501,11 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
       rid = await client.call('pptx.image', slide, await f.arrayBuffer(), (f.type.split('/')[1] ?? 'png').replace('svg+xml', 'svg'))
       const dims = await new Promise<{ w: number; h: number }>((res) => {
         const img = new Image()
-        img.onload = () => res({ w: img.naturalWidth, h: img.naturalHeight })
-        img.onerror = () => res({ w: 400, h: 300 })
-        img.src = URL.createObjectURL(f)
+        const url = URL.createObjectURL(f)
+        // (the address holds the picture's bytes until it is let go: once its size is read)
+        img.onload = () => (URL.revokeObjectURL(url), res({ w: img.naturalWidth, h: img.naturalHeight }))
+        img.onerror = () => (URL.revokeObjectURL(url), res({ w: 400, h: 300 }))
+        img.src = url
       })
       const k = Math.min(1, (meta.w * 0.6) / dims.w, (meta.h * 0.6) / dims.h)
       box = { x: (meta.w - dims.w * k) / 2, y: (meta.h - dims.h * k) / 2, w: dims.w * k, h: dims.h * k }

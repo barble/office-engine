@@ -384,3 +384,35 @@ describe('mentions', () => {
     expect(pr.list[0]).toMatchObject({ author: ann, mentions: [bob] })
   })
 })
+
+describe('the comments panel controller', () => {
+  test('listening stopped and started again (an effect run twice) hears the comments that come after', async () => {
+    const { DocumentClient } = await import('../src/core/worker/client')
+    const { CommentsCtl } = await import('../src/react/comments/Comments')
+    const client = await DocumentClient.open(await wordDocx(), { worker: false })
+    const ctl = new CommentsCtl(client)
+    // what React does in development: setup, cleanup, setup
+    ctl.attach()
+    ctl.dispose()
+    ctl.attach()
+    const seen: number[] = []
+    const off = ctl.subscribe(() => seen.push(ctl.snapshot().rev))
+    for (let i = 0; i < 100 && !ctl.loaded; i++) await new Promise((r) => setTimeout(r, 5))
+    const before = ctl.list.size
+    expect(before).toBeGreaterThan(0)
+    // a comment written by a collaborator reaches the client as an event
+    const c: DocComment = { id: '0BCDEF77', author: { name: 'Eve' }, time: '2026-12-09T09:00:00Z', text: 'late' }
+    client.notify('comment', { id: c.id, c })
+    expect(ctl.list.get(c.id)?.text).toBe('late')
+    expect(seen.length).toBeGreaterThan(0)
+    // (a single listener: attached twice, it is not told twice)
+    const n = seen.length
+    client.notify('comment', { id: c.id, c: null })
+    expect(seen.length).toBe(n + 1)
+    expect(ctl.list.size).toBe(before)
+    off()
+    ctl.dispose()
+    client.notify('comment', { id: c.id, c })
+    expect(ctl.list.has(c.id)).toBe(false)
+  })
+})
