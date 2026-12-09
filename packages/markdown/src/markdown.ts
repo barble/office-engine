@@ -200,7 +200,8 @@ function blocks(lines: string[], ctx: Ctx, tight: boolean): string {
         continue
       }
     }
-    if (line.includes('|') && i + 1 < lines.length && DELIM.test(lines[i + 1]) && (lines[i + 1].includes('|') || !line.trim().startsWith('|'))) {
+    // (a table as GitHub has it: as many cells in the header as in the line under it; `a | b` over `---` is a heading)
+    if (line.includes('|') && i + 1 < lines.length && DELIM.test(lines[i + 1]) && (lines[i + 1].includes('|') || !line.trim().startsWith('|')) && tableCells(line).length === tableCells(lines[i + 1]).length) {
       flush()
       i = table(lines, i, out, ctx)
       continue
@@ -278,13 +279,16 @@ function list(lines: string[], start: number, out: string[], ctx: Ctx): number {
   return i
 }
 
+/** the cells of a table row: split at the `|` that are not escaped, those at its ends left out */
+function tableCells(l: string): string[] {
+  let s = l.trim()
+  if (s.startsWith('|')) s = s.slice(1)
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1)
+  return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'))
+}
+
 function table(lines: string[], i: number, out: string[], ctx: Ctx): number {
-  const cells = (l: string) => {
-    let s = l.trim()
-    if (s.startsWith('|')) s = s.slice(1)
-    if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1)
-    return s.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'))
-  }
+  const cells = tableCells
   const head = cells(lines[i])
   const align = cells(lines[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : c.startsWith(':') ? 'left' : ''))
   i += 2

@@ -137,7 +137,8 @@ export const AGGREGATES: Record<string, FnDef> = {
     const code = raw > 100 ? raw - 100 : raw
     if (code < 1 || code > 11 || (raw > 11 && raw < 101)) throw ERR.VALUE
     // 101-111 leave out the rows hidden by hand too
-    const skip: Skip = { hidden: raw > 100, filtered: true, errors: false, nested: true }
+    // (COUNT leaves errors out, as it does alone: SUBTOTAL(2, …) over a #N/A was #N/A)
+    const skip: Skip = { hidden: raw > 100, filtered: true, errors: code === 2, nested: true }
     const vals = collect(a.slice(1), ev, skip, code === 3, true)
     if (code === 2 || code === 3) return vals.length
     return basic(code, vals as number[])
@@ -167,7 +168,7 @@ export const AGGREGATES: Record<string, FnDef> = {
           return quartile(xs, k, true)
       }
     }
-    const vals = collect(a.slice(2), ev, skip, code === 3, true)
+    const vals = collect(a.slice(2), ev, code === 2 ? { ...skip, errors: true } : skip, code === 3, true)
     if (code === 2 || code === 3) return vals.length
     if (code === 12) return median(vals as number[])
     if (code === 13) return mode(vals as number[])

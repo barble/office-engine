@@ -312,7 +312,12 @@ export class Numbering {
     }
     const startOf = (l: number) => inst.starts[l] ?? this.level(numId, l)?.start ?? 1
     c[ilvl] = c[ilvl] === undefined ? startOf(ilvl) : c[ilvl] + 1
-    for (let d = ilvl + 1; d < 9; d++) c[d] = undefined as unknown as number
+    // the deeper levels count again from their start, unless theirs says after which level (lvlRestart: 0 never, n
+    // after level n or one above it); it was read and not used
+    for (let d = ilvl + 1; d < 9; d++) {
+      const after = this.level(numId, d)?.restart
+      if (after === undefined || ilvl < after) c[d] = undefined as unknown as number
+    }
     for (let d = 0; d < ilvl; d++) if (c[d] === undefined) c[d] = startOf(d)
     if (level.fmt === 'bullet') {
       const t = level.text

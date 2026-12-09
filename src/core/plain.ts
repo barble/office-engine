@@ -286,6 +286,7 @@ const fromHtml = (html: string, dom = true): ImportPara[] =>
   htmlToParas(html, dom).map((p) => ({
     heading: p.heading,
     list: p.list,
+    ...(p.start !== undefined ? { start: p.start } : {}),
     runs: p.runs.flatMap((r): ImportRun[] => (r.t === 'text' ? [{ text: r.text, set: r.d, href: r.href }] : r.t === 'ref' && r.math ? [{ text: '', math: r.math }] : [])),
   }))
 

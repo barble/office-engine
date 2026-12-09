@@ -389,7 +389,8 @@ function flowchart(head: string, body0: string[], nums0: number[], title?: strin
       linkStyles.push([m[1].trim(), cssStyle(m[2])])
       continue
     }
-    if (/^(click|accTitle|accDescr|callback|link)\b/.test(st)) continue
+    // (statements that are not drawn: by their keyword and what follows it, a node that is called `link` is a node)
+    if (/^(?:accTitle\s*:|accDescr\b\s*[:{]|(?:click|callback|link)\s+[\w"'])/.test(st)) continue
     // chain: nodes (& nodes) (edge nodes)*
     let i = 0
     let prev: string[] = []

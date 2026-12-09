@@ -47,7 +47,7 @@ describe('QA 3: a presentation shared in a room', () => {
     await a.page.locator('.de-txt-edit').waitFor()
     await a.page.keyboard.press('ControlOrMeta+a')
     await a.page.keyboard.type('Ann one')
-    await b.page.waitForFunction(() => document.body.innerText.includes('Ann one'), null, { timeout: 20_000 }).catch(() => undefined)
+    await b.page.waitForFunction(() => document.body.innerText.includes('Ann one'), null, { timeout: 20_000 })
     // Bob adds a slide after the first: Ann's slide is the fourth now
     await b.pick('Slide', 'New slide')
     await count(b, 6)

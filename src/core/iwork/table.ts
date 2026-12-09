@@ -70,11 +70,12 @@ function dataList(pkg: IworkPackage, id: number | undefined): Map<number, Msg> {
   return out
 }
 
-function decimal128(b: Uint8Array, o: number): number {
+export function decimal128(b: Uint8Array, o: number): number {
   const exp = (((b[o + 15] & 0x7f) << 7) | (b[o + 14] >> 1)) - DECIMAL128_BIAS
   let mantissa = b[o + 14] & 1
   for (let i = 13; i >= 0; i--) mantissa = mantissa * 256 + b[o + i]
-  const v = mantissa * 10 ** exp
+  // (divided, for a negative exponent: 10 ** -1 is not 0.1 exactly, and 7 × 0.1 gave 0.7000000000000001)
+  const v = exp < 0 ? mantissa / 10 ** -exp : mantissa * 10 ** exp
   return b[o + 15] & 0x80 ? -v : v
 }
 

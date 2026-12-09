@@ -477,10 +477,15 @@ describe('xls: other files', () => {
 
   test('damaged records and truncated streams: converted as far as they go, never hanging', async () => {
     const stream = workbookStream({ sst: ['a', 'b'], sheets: [{ name: 'S', records: [labelSst(0, 0, 0), number(0, 1, 1), labelSst(1, 0, 9)] }] })
-    for (const cut of [40, 200, stream.length - 30]) {
-      const part = stream.slice(0, cut)
-      await convertCfb(writeCfb({ Workbook: part })).catch((e: Error) => expect(e.message).toBeTruthy())
-    }
+    // (a conversion that failed was asked for a message only, and one that went through for nothing)
+    const outcome = async (cut: number) =>
+      convertCfb(writeCfb({ Workbook: stream.slice(0, cut) })).then(
+        async ({ file }) => (await (await ZipArchive.open(new BlobSource(file))).text('xl/worksheets/sheet1.xml')).match(/<c r="[A-Z]+\d+"/g)?.length ?? 0,
+        (e: Error) => e.message,
+      )
+    for (const cut of [40, 200]) expect(['damaged', await outcome(cut)]).toEqual(['damaged', expect.anything()])
+    // the end cut off: the cells before the cut are there
+    expect(await outcome(stream.length - 30)).toBeGreaterThanOrEqual(1)
     // records claiming more data than there is, garbage after the sheet
     const junk = Uint8Array.from(cat(stream, rec(0x0006, [1, 2, 3]), [0xfd, 0x00, 0xff, 0xff, 1, 2]))
     const { file } = await convertCfb(writeCfb({ Workbook: junk }))

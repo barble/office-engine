@@ -135,6 +135,13 @@ describe('@p10node/markdown', () => {
     }
   }, 120_000)
 
+  test('a table needs as many cells in its header as in the line under it', () => {
+    // (two columns over one rule was a table with no rows)
+    expect(md('a | b\n---', { headingIds: false })).toBe('<h2>a | b</h2>')
+    expect(md('a | b\n--- | ---\n1 | 2', { headingIds: false })).toContain('<th>a</th><th>b</th>')
+    expect(md('| a |\n| --- |\n| 1 |', { headingIds: false })).toContain('<th>a</th>')
+  })
+
   test('code spans, links and emphasis read in one pass are what they were', () => {
     // a run of backticks that no other closes is tried without its first one
     expect(md('``a` and `b` and ``c`d`` and ``` e ``` and `f')).toBe('<p><code>a` and `b` and </code>c<code>d`` and ``` e ``` and </code>f</p>')

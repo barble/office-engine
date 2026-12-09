@@ -152,8 +152,8 @@ describe('docx', () => {
     expect(paras.some((p) => p.pb)).toBe(true)
   })
 
-  test('large docx streams progressively', async () => {
-    if (!existsSync(S('large-doc.docx'))) return
+  // (without the generated sample the test is skipped, not passed: see scripts/fixtures.py)
+  test.skipIf(!existsSync(S('large-doc.docx')))('large docx streams progressively', async () => {
     const { engine, events } = collect()
     await engine.open(file('large-doc.docx'), {})
     const t0 = performance.now()
@@ -206,8 +206,7 @@ describe('xlsx', () => {
     expect(prog.at(-1)!.done).toBe(true)
   })
 
-  test('large xlsx loads', async () => {
-    if (!existsSync(S('large-sheet.xlsx'))) return
+  test.skipIf(!existsSync(S('large-sheet.xlsx')))('large xlsx loads', async () => {
     const { engine, events } = collect()
     await engine.open(file('large-sheet.xlsx'), {})
     const t0 = performance.now()

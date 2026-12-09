@@ -463,3 +463,28 @@ describe('groups that are turned, links to slides, sections', () => {
     expect((await lists()).inSections).toEqual([['One', [257, 261]], ['Two', [259, 260, 256]]])
   })
 })
+
+describe('preset shapes', () => {
+  test('a star has its inner radius from adj (a 50000th of the outer one), and the preset default without it', async () => {
+    const { geomPath } = await import('../src/core/pptx/geometry')
+    /** the distance from the centre of a 200 × 200 star to its second point (the first inner one) */
+    const inner = (geom: string, adj?: Record<string, number>) => {
+      const nums = geomPath(geom, 200, 200, adj).match(/-?\d+(\.\d+)?/g)!.map(Number)
+      return Math.round(Math.hypot(nums[2] - 100, nums[3] - 100))
+    }
+    // (star4 was 0.38 of the outer radius, star8 0.6, star12 0.7, whatever adj said)
+    expect(inner('star4')).toBe(25)
+    expect(inner('star5')).toBe(38)
+    expect(inner('star8')).toBe(77)
+    expect(inner('star12')).toBe(75)
+    expect(inner('star4', { adj: 25000 })).toBe(50)
+  })
+
+  test('round1Rect rounds its top right corner only; round2SameRect its top ones, the bottom ones with adj2', async () => {
+    const { geomPath } = await import('../src/core/pptx/geometry')
+    expect((geomPath('round1Rect', 100, 60, undefined).match(/A/g) ?? []).length).toBe(1)
+    expect(geomPath('round1Rect', 100, 60, undefined)).toMatch(/^M0 0 H/)
+    expect((geomPath('round2SameRect', 100, 60, undefined).match(/A/g) ?? []).length).toBe(2)
+    expect((geomPath('round2SameRect', 100, 60, { adj1: 16667, adj2: 20000 }).match(/A/g) ?? []).length).toBe(4)
+  })
+})

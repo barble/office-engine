@@ -104,7 +104,8 @@ describe('diagrams draw', () => {
 
   test('text widths: wider text, wider boxes; marks take no room', () => {
     expect(textWidth('WWW')).toBeGreaterThan(textWidth('iii'))
-    expect(textWidth('Tiếng Việt')).toBeLessThan(textWidth('Tiếng Việt') + 1)
+    // a tone mark written as a mark of its own adds nothing to the letter's width
+    expect(textWidth('Tie\u0302\u0301ng Vie\u0323\u0302t')).toBe(textWidth('Tieng Viet'))
     expect(textWidth('é')).toBe(textWidth('e'))
     expect(textWidth('漢字')).toBe(28)
   })
@@ -113,6 +114,11 @@ describe('diagrams draw', () => {
 // ---------------------------------------------------------------- what the readers understand
 
 describe('Mermaid', () => {
+  test('a node called link, click or callback is a node; the statements of those names are not drawn', () => {
+    const g = graphOf(parseMermaid('graph TD\n  link --> next\n  callback --> link\n  click next "https://example.org"\n  link next "https://example.org"\n  accTitle: t\n  callback next fn'))
+    expect(edgeList(g)).toEqual(['link>next', 'callback>link'])
+  })
+
   test('flowchart edges: labels, chains, & lists, lengths, kinds', () => {
     const g = graphOf(parseMermaid('graph LR\n  A -- text --> B\n  B -->|pipe| C --> D\n  A & B --> E & F\n  E -.-> F\n  F ==> G\n  G ---> H\n  H --o I\n  I --x J\n  J <--> K\n  K ~~~ L'))
     expect(g.dir).toBe('LR')
@@ -290,6 +296,13 @@ describe('PlantUML', () => {
 })
 
 describe('Graphviz', () => {
+  test('a string that ends with an escaped backslash ends at its quote', () => {
+    // (the quote after `\\` was read as escaped: "unterminated string")
+    const [g] = parseDot(String.raw`digraph { a [label="C:\\"]; b [label="say \"hi\""]; a -> b }`)
+    expect(g.nodes.map((n) => n.label)).toEqual(['C:\\', 'say "hi"'])
+    expect(edgeList(g)).toEqual(['a>b'])
+  })
+
   test('defaults, chains, subgraph ends, clusters, rank=same, attributes', () => {
     const [g] = parseDot(`
       # preprocessor line

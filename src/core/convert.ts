@@ -34,7 +34,8 @@ const rootRels = (target: string) =>
 
 /** Separator of a delimited text file: tab, semicolon (European CSV) or comma. */
 export function detectSeparator(text: string): string {
-  const line = text.slice(0, 4096).split(/\r?\n/, 1)[0]
+  // (what is between quotes is a field's text: "Doe, Jane";"x, y";z has two semicolons, not four commas)
+  const line = text.slice(0, 4096).split(/\r?\n/, 1)[0].replace(/"(?:[^"]|"")*"/g, '')
   const count = (ch: string) => line.split(ch).length - 1
   const tabs = count('\t')
   const semis = count(';')
@@ -106,7 +107,10 @@ export function fieldValue(v: string, decimalComma = false): number | boolean | 
       const c = t.charCodeAt(i)
       if (c >= 48 && c <= 57) digits++
     }
-    return digits <= 15 ? Number(t) : null
+    // (1e999 is a number of no cell: "Infinity" written into the workbook, which Excel calls damaged)
+    if (digits > 15) return null
+    const x = Number(t)
+    return Number.isFinite(x) ? x : null
   }
   if ((n === 4 || n === 5) && (c0 === 116 || c0 === 84 || c0 === 102 || c0 === 70)) {
     const l = t.toLowerCase()
@@ -238,6 +242,8 @@ export interface ImportPara {
   list?: 'bullet' | 'number'
   /** nesting of the list item (0: first level) */
   level?: number
+  /** a numbered list that does not count from 1: the number of its first item */
+  start?: number
   align?: 'center'
   image?: ImportImage
   /** a table in place of the paragraph (`runs` is not used) */
@@ -326,13 +332,19 @@ function links(s: string, image: boolean, repl: (text: string, url: string) => s
     if (q < 0) break
     const u = q + 2
     if ((image || q > t) && s[q + 1] === '(' && u < s.length && s[u] !== ')' && !isSp(s[u])) {
-      const r = find(')', u, memo.r)
+      // the address: its parentheses in pairs, as in https://en.wikipedia.org/wiki/Foo_(bar) (it ended at the first
+      // `)`, which left one in the text). Looked through for 2048 characters at most: a text of `[a](x(x(…` stays linear.
+      let e = u
+      let depth = 0
+      for (const stop = Math.min(s.length, u + 2048); e < stop && !isSp(s[e]); e++) {
+        if (s[e] === '(') depth++
+        else if (s[e] === ')' && depth-- === 0) break
+      }
+      const r = s[e] === ')' ? e : find(')', e, memo.r)
       if (r < 0) {
         // no `)` anywhere after: nothing later can match either
         break
       }
-      let e = u
-      while (e < r && !isSp(s[e])) e++
       out += s.slice(last, p) + repl(s.slice(t, q), s.slice(u, e))
       last = r + 1
       p = s.indexOf(open, last)
@@ -470,7 +482,9 @@ export function markdownToHtml(md: string): string {
       const kind = li[1] ? 'ul' : 'ol'
       if (list !== kind) {
         closeList()
-        out.push(`<${kind}>`)
+        // a numbered list counts from its first number: "3. x", or the rest of a list a code block cut ("2. next")
+        const n = kind === 'ol' ? Number(li[2]) : 1
+        out.push(`<${kind}${n !== 1 && n <= 32767 ? ` start="${n}"` : ''}>`)
         list = kind
       }
       out.push(`<li>${mathInline(li[3].replace(/^\[[ xX]\]\s+/, (m) => (m[1] === ' ' ? '☐ ' : '☑ ')))}</li>`)
@@ -542,7 +556,7 @@ function headingStyles(): string {
   return x
 }
 
-function numberingXml(nums: ('bullet' | 'number')[]): string {
+function numberingXml(nums: { kind: 'bullet' | 'number'; start?: number }[]): string {
   const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
   const BULLETS = ['•', '◦', '▪']
   const FORMATS = ['decimal', 'lowerLetter', 'lowerRoman']
@@ -557,9 +571,9 @@ function numberingXml(nums: ('bullet' | 'number')[]): string {
   x += `<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/>${lvls('bullet')}</w:abstractNum>`
   x += `<w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="hybridMultilevel"/>${lvls('number')}</w:abstractNum>`
   // one instance per list, numbered lists restart at 1
-  nums.forEach((kind, k) => {
+  nums.forEach(({ kind, start }, k) => {
     x += `<w:num w:numId="${k + 1}"><w:abstractNumId w:val="${kind === 'bullet' ? 0 : 1}"/>`
-    if (kind === 'number') x += '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'
+    if (kind === 'number') x += `<w:lvlOverride w:ilvl="0"><w:startOverride w:val="${start ?? 1}"/></w:lvlOverride>`
     x += '</w:num>'
   })
   return x + '</w:numbering>'
@@ -611,7 +625,7 @@ class BodyWriter {
   readonly links: string[] = []
   /** pictures (diagrams as SVG text, pictures as bytes): their part names and data */
   readonly media: { name: string; data: string | Uint8Array }[] = []
-  readonly nums: ('bullet' | 'number')[] = []
+  readonly nums: { kind: 'bullet' | 'number'; start?: number }[] = []
   /** code paragraph styles by language: their ids */
   readonly codeIds = new Map<string, string>()
   /** an equation was written (the document declares Office Math) */
@@ -655,7 +669,7 @@ class BodyWriter {
       else if (p.heading && p.heading >= 1 && p.heading <= 6) pPr += `<w:pStyle w:val="Heading${p.heading}"/>`
       else if (list) pPr += '<w:pStyle w:val="ListParagraph"/>'
       if (list) {
-        if (list !== prevList) this.nums.push(list)
+        if (list !== prevList || p.start !== undefined) this.nums.push({ kind: list, ...(p.start !== undefined && list === 'number' ? { start: p.start } : {}) })
         pPr += `<w:numPr><w:ilvl w:val="${Math.max(0, Math.min(8, p.level ?? 0))}"/><w:numId w:val="${this.nums.length}"/></w:numPr>`
       }
       prevList = list

@@ -154,6 +154,11 @@ describe('math', () => {
     expect(ev('AGGREGATE(15,6,E1:E4,1)')).toBe(1)
     expect(ev('AGGREGATE(12,6,E1:E4)')).toBe(2)
     expect(ev('AGGREGATE(9,4,E1:E4)')).toEqual(E('#DIV/0!'))
+    // a count leaves the errors out, as COUNT does (E1:E4 holds 3, 1, #DIV/0! and 2)
+    expect(ev('SUBTOTAL(2,E1:E4)')).toBe(3)
+    expect(ev('SUBTOTAL(102,E1:E4)')).toBe(3)
+    expect(ev('AGGREGATE(2,4,E1:E4)')).toBe(3)
+    expect(ev('SUBTOTAL(3,E1:E4)')).toBe(4)
     near('AGGREGATE(16,6,E1:E4,0.5)', 2)
     // hidden rows are left out by 101-111 and by the options that say so
     const hidden = makeProvider(DATA, { rowHidden: (_s, r, filtered) => r === 2 && !filtered })
