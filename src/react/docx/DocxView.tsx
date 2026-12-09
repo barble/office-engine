@@ -6,6 +6,7 @@ import { safeHref } from '../../core/url'
 import type { DocumentClient } from '../../core/worker/client'
 import { claimFocus, lowerIndex, useForceUpdate, useIsoLayoutEffect, useSize } from '../common/hooks'
 import { useFileOps, useSelectAll, useViewer } from '../common/Slots'
+import { dropHighlight, setHighlight } from '../common/highlight'
 import { Status } from '../common/Status'
 import { ZoomControl, type Zoom } from '../common/ZoomControl'
 import { useViewCommands, useControllerObserved } from '../controller'
@@ -40,6 +41,11 @@ const GAP = 16
 const PAD = 24
 // Stay below browser element-height limits, as the spreadsheet view does.
 const MAX_SCROLL_PX = 12_000_000
+
+// names of the custom highlights this view registers (styles.css holds their ::highlight rules)
+const HL_FIND = 'de-find'
+const HL_FIND_CUR = 'de-find-cur'
+const HL_CM_DRAFT = 'de-cm-draft'
 
 const started = new WeakSet<DocumentClient>()
 
@@ -636,15 +642,12 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     })
   }
 
-  // highlight visible matches (CSS Custom Highlight API)
+  // highlight visible matches (CSS Custom Highlight API; styles.css holds ::highlight(de-find) …)
   useIsoLayoutEffect(() => {
-    const H = (globalThis as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight
-    const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights
-    if (!H || !reg) return
     const root = pagesRef.current
     if (!root || !matches.length) {
-      reg.delete('de-find')
-      reg.delete('de-find-cur')
+      dropHighlight(HL_FIND)
+      dropHighlight(HL_FIND_CUR)
       return
     }
     const all: Range[] = []
@@ -656,9 +659,8 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       if (i === find.idx) curR = rs
       else all.push(...rs)
     })
-    reg.set('de-find', new H(...all))
-    if (curR?.length) reg.set('de-find-cur', new H(...curR))
-    else reg.delete('de-find-cur')
+    setHighlight(HL_FIND, all)
+    setHighlight(HL_FIND_CUR, curR ?? [])
   })
 
   const replaceMatch = (m: Match, text: string) => opInsert(editor, { a: { pa: m.pa, o: m.a }, f: { pa: m.pa, o: m.b } }, text)
@@ -973,24 +975,21 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const cmMarks = cm ? cm.threads().filter((t) => !t.root.done || t.root.id === cmState.active).map((t) => t.root.id) : []
   // the text a thread being written covers stays highlighted while the box has the focus
   useIsoLayoutEffect(() => {
-    const H = (globalThis as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight
-    const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights
-    if (!H || !reg) return
     const range = cmState.draft?.range as CommentRange | undefined
     const root = pagesRef.current
     const a = range && editor.posOf(range.a)
     const f = range && editor.posOf(range.f)
     const da = root && a && domFromPos(root, a)
     const df = root && f && domFromPos(root, f)
-    if (!da || !df) return void reg.delete('de-cm-draft')
+    if (!da || !df) return dropHighlight(HL_CM_DRAFT)
     // within one paragraph, a range on each page it is on
-    if (a!.pa === f!.pa) return void reg.set('de-cm-draft', new H(...paraRanges(root!, a!.pa, Math.min(a!.o, f!.o), Math.max(a!.o, f!.o))))
+    if (a!.pa === f!.pa) return setHighlight(HL_CM_DRAFT, paraRanges(root!, a!.pa, Math.min(a!.o, f!.o), Math.max(a!.o, f!.o)))
     const r = document.createRange()
     r.setStart(da[0], da[1])
     r.setEnd(df[0], df[1])
-    reg.set('de-cm-draft', new H(r))
+    setHighlight(HL_CM_DRAFT, [r])
   })
-  useEffect(() => () => void (CSS as unknown as { highlights?: Map<string, unknown> }).highlights?.delete('de-cm-draft'), [])
+  useEffect(() => () => dropHighlight(HL_CM_DRAFT), [])
 
   // ---- outline ----
   const titleId = meta?.styles?.find((x) => x.canon === 'title')?.id
