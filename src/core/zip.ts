@@ -2,6 +2,7 @@ import { decodeXml } from './xml'
 import { notOffice, PASSWORD_MESSAGE } from './filetype'
 import type { ByteSource } from './source'
 import { crc32 } from './zipwrite'
+import { hasRawInflate } from './streams'
 
 export interface ZipEntry {
   name: string
@@ -110,6 +111,79 @@ function tracked(raw: ReadableStream<Uint8Array>, source: { err?: unknown }): Re
     },
     cancel: (reason) => reader.cancel(reason),
   })
+}
+
+const GZIP_HEAD = new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3])
+
+/** gzip trailer: CRC32 and ISIZE of the unpacked bytes, both modulo 2^32. */
+function gzipTail(crc: number, size: number): Uint8Array {
+  const t = new Uint8Array(8)
+  const dv = new DataView(t.buffer)
+  dv.setUint32(0, crc >>> 0, true)
+  dv.setUint32(4, size >>> 0, true)
+  return t
+}
+
+/**
+ * A ZIP part packed with raw DEFLATE, inflated on every runtime. `deflate-raw` is the direct
+ * format; where it is missing, the bytes are wrapped in a gzip envelope and the older `gzip`
+ * format is used. The checksums come from the ZIP directory, or — when a writer left the CRC
+ * at zero — from the bytes as they are unpacked.
+ */
+function inflateDeflated(raw: ReadableStream<Uint8Array>, e: ZipEntry): ReadableStream<Uint8Array> {
+  if (hasRawInflate()) return raw.pipeThrough(new DecompressionStream('deflate-raw') as unknown as TransformStream<Uint8Array, Uint8Array>)
+
+  // A writer that leaves CRC at 0 gives nothing to check against; the gzip envelope still needs
+  // a real one, so compute it from the inflated chunks and release the trailer once the part's
+  // announced size has passed (the same reader checks the real CRC below).
+  let release!: (tail: Uint8Array) => void
+  const pending = new Promise<Uint8Array>((r) => (release = r))
+  let released = false
+  const finish = (tail: Uint8Array) => {
+    if (!released) {
+      released = true
+      release(tail)
+    }
+  }
+  if (e.crc) finish(gzipTail(e.crc, e.size))
+  else if (!e.size) finish(gzipTail(0, 0)) // an empty part has CRC32 0
+  let crc = 0
+  let size = 0
+  const reader = raw.getReader()
+  let headSent = false
+  const envelope = new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      try {
+        if (!headSent) {
+          headSent = true
+          ctrl.enqueue(GZIP_HEAD)
+          return
+        }
+        const { done, value } = await reader.read()
+        if (done) {
+          // A damaged part may announce a size it never reaches; don't leave the stream hanging.
+          if (!e.crc && e.size) setTimeout(() => finish(gzipTail(crc, size)), 0)
+          ctrl.enqueue(await pending)
+          ctrl.close()
+        } else ctrl.enqueue(value)
+      } catch (err) {
+        ctrl.error(err)
+      }
+    },
+    cancel: (reason) => reader.cancel(reason),
+  })
+  const inflated = envelope.pipeThrough(new DecompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
+  if (e.crc || !e.size) return inflated
+  return inflated.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, ctrl) {
+        crc = crc32(chunk, crc)
+        size += chunk.length
+        if (size >= e.size) finish(gzipTail(crc, size))
+        ctrl.enqueue(chunk)
+      },
+    }),
+  )
 }
 
 /**
@@ -271,7 +345,7 @@ export class ZipArchive {
       return e.compSize > limit ? capped(stored, limit, e.name) : stored
     }
     if (e.method === 8) {
-      const inflated = tracked(raw, source).pipeThrough(new DecompressionStream('deflate-raw') as unknown as TransformStream<Uint8Array, Uint8Array>)
+      const inflated = inflateDeflated(tracked(raw, source), e)
       return capped(guarded(inflated, e, source), limit, e.name)
     }
     throw new Error(`Unsupported ZIP compression method ${e.method} for ${e.name}`)

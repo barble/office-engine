@@ -1,4 +1,5 @@
 import { normalize, type ZipArchive } from './zip'
+import { hasRawDeflate } from './streams'
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256)
@@ -27,7 +28,11 @@ interface Deflated {
   csize: number
 }
 
-/** Deflates (raw) a stream while computing CRC32 and sizes. */
+/**
+ * Deflates (raw) a stream while computing CRC32 and sizes. Runtimes without `deflate-raw`
+ * use `deflate` instead; its zlib envelope (2-byte header, 4-byte Adler-32) is stripped
+ * from the result, leaving the raw DEFLATE bytes a ZIP part needs.
+ */
 async function deflate(input: ReadableStream<Uint8Array>): Promise<Deflated> {
   let crc = 0
   let size = 0
@@ -40,7 +45,10 @@ async function deflate(input: ReadableStream<Uint8Array>): Promise<Deflated> {
       },
     }),
   )
-  const out = counted.pipeThrough(new CompressionStream('deflate-raw') as unknown as TransformStream<Uint8Array, Uint8Array>)
+  const raw = hasRawDeflate()
+  const out = counted.pipeThrough(
+    new CompressionStream(raw ? 'deflate-raw' : 'deflate') as unknown as TransformStream<Uint8Array, Uint8Array>,
+  )
   const reader = out.getReader()
   const chunks: Uint8Array[] = []
   let csize = 0
@@ -50,7 +58,32 @@ async function deflate(input: ReadableStream<Uint8Array>): Promise<Deflated> {
     chunks.push(value)
     csize += value.length
   }
-  return { chunks, crc, size, csize }
+  if (raw) return { chunks, crc, size, csize }
+  // Strip the zlib wrapper: the first two bytes of the first chunk, the last four of the last one.
+  let skip = 2
+  const body: Uint8Array[] = []
+  for (const c of chunks) {
+    if (skip > 0) {
+      if (c.length <= skip) {
+        skip -= c.length
+        continue
+      }
+      body.push(c.subarray(skip))
+      skip = 0
+    } else body.push(c)
+  }
+  let drop = 4
+  while (drop > 0 && body.length) {
+    const last = body[body.length - 1]
+    if (last.length <= drop) {
+      drop -= last.length
+      body.pop()
+    } else {
+      body[body.length - 1] = last.subarray(0, last.length - drop)
+      drop = 0
+    }
+  }
+  return { chunks: body, crc, size, csize: body.reduce((n, c) => n + c.length, 0) }
 }
 
 function toStream(d: PartData): ReadableStream<Uint8Array> {
