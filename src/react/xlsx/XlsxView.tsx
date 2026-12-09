@@ -974,6 +974,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   const [toast, setToast] = useState<string | null>(null)
   /** the filter column whose list is open, and its values once they are read */
   const [filterAt, setFilterAt] = useState<{ col: number; data?: FilterValues } | null>(null)
+  /** the column whose filter button was pressed while its card was open */
+  const closing = useRef(-1)
   // A collaborator inserted or deleted rows / columns, or sorted rows: the selection and the cell being typed in stay
   // with their cells (typed on in its old place, the text would go to another record).
   const editNow = useRef(edit)
@@ -1382,9 +1384,16 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
             onMouseDown={(e) => {
               e.stopPropagation()
               e.preventDefault()
+              // (the card of this column closes on this press, as on any outside it: the click after is not to open it again)
+              closing.current = filterAt?.col === c ? c : -1
             }}
             onDoubleClick={(e) => e.stopPropagation()}
-            onClick={() => (filterAt?.col === c ? closeFilter() : openFilter(c))}
+            onClick={() => {
+              const was = closing.current === c
+              closing.current = -1
+              if (was || filterAt?.col === c) closeFilter()
+              else openFilter(c)
+            }}
           >
             <Icon name={on ? 'filter' : 'chevron'} size={Math.min(14, sz)} />
           </button>,
@@ -2582,10 +2591,16 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     }
     void sheetOp({ op: 'filter', range })
   }
-  const closeFilter = () => {
+  /** `refocus`: the keyboard goes back to the grid (not when a click outside the card gave it to something else) */
+  const closeFilter = (refocus = true) => {
     if (!filterAt) return
     setFilterAt(null)
-    focusGrid()
+    if (refocus) focusGrid()
+  }
+  /** a press outside the filter card put the keyboard somewhere that is neither the card nor the grid: a box of the bar */
+  const keyboardElsewhere = () => {
+    const a = document.activeElement
+    return !!a && a !== document.body && !a.closest('.de-filtercard') && !scrollRef.current?.contains(a) && a !== editRef.current
   }
   /** opens the list of a filter column: the values are read from the worker (the rows not shown yet included) */
   const openFilter = (col: number) => {
@@ -3032,7 +3047,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
         key={fcol}
         style={{ left, top, width: w, maxHeight: Math.max(160, size.h - top - 8) }}
         data={filterAt!.data}
-        onClose={closeFilter}
+        onClose={() => closeFilter(!keyboardElsewhere())}
         onApply={(shown) => {
           setFilterAt(null)
           focusGrid()

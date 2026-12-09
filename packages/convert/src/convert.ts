@@ -6,8 +6,18 @@ import type { Block } from '../../../src/core/docx/types'
 import type { SlideModel } from '../../../src/core/pptx/types'
 import type { SheetProgress } from '../../../src/core/xlsx/types'
 import { Engine } from '../../../src/core/worker/engine'
+import { isPdf, namedPdf } from '../../../src/core/filetype'
+import { isBareBiff, isCfb, isRtf, LEGACY_KIND } from '../../../src/core/legacy'
+import { Cfb } from '../../../src/core/legacy/cfb'
+import { odfFormatOf } from '../../../src/core/legacy/odf'
+import { OpcPackage } from '../../../src/core/opc'
+import { ZipArchive } from '../../../src/core/zip'
+import { BlobSource } from '../../../src/core/source'
+import { isVisioZip } from '../../../src/core/visio'
+import { isIworkZip } from '../../../src/core/iwork'
 import type { Events, OpenResult } from '../../../src/core/worker/protocol'
 import { docxToHtml, docxToMarkdown, docxToText, pictureData, slidesToText } from '../../../src/react/file/text'
+import { readFontFile, systemFonts, type FontFile } from './fonts'
 
 /** the formats a file is converted to: an Office file, or the text of the document */
 export type Target = 'docx' | 'xlsx' | 'pptx' | 'pdf' | 'txt' | 'md' | 'html' | 'csv' | 'tsv'
@@ -21,8 +31,11 @@ export type Kind = 'docx' | 'xlsx' | 'pptx'
 export const WRITES: Record<Kind, readonly Target[]> = {
   docx: ['docx', 'txt', 'md', 'html'],
   xlsx: ['xlsx', 'csv', 'tsv'],
-  pptx: ['pptx', 'txt'],
+  pptx: ['pptx', 'pdf', 'txt'],
 }
+
+/** the issue PDF output of a kind of document waits for */
+const PDF_LATER: Partial<Record<Kind, string>> = { xlsx: 'p10node/office-engine#47', docx: 'p10node/office-engine#48' }
 
 const MIME: Record<string, string> = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -51,6 +64,15 @@ export interface ConvertOptions {
   maxOutput?: number
   /** bytes a gzip-compressed input (.csv.gz, .svgz) may unpack to (default 1 GB) */
   maxUnpacked?: number
+  /**
+   * PDF output: the font files text is set in (paths or bytes; default the system's, `systemFonts()`). Text no file
+   * serves is set in Helvetica, with a warning.
+   */
+  fonts?: FontFile[]
+  /** PDF output of a presentation: the slides written, by index from 0 (default all); hidden ones only with `hidden` */
+  slides?: number[]
+  /** PDF output of a presentation: hidden slides are written too (default false: not even when `slides` names them) */
+  hidden?: boolean
   /** gives up the conversion: the promise rejects with an `AbortError` */
   signal?: AbortSignal
 }
@@ -90,6 +112,91 @@ export function targetOf(s: string | null | undefined): Target | null {
   return (TARGETS as readonly string[]).includes(v) ? (v as Target) : null
 }
 
+/**
+ * What a file opens as, read the way the engine reads it but without parsing its content: an old Office file by its
+ * document stream, RTF by its first bytes, a ZIP by its OpenDocument mimetype or its Office main part (the package's
+ * relationships and content types). Undefined when that does not say (text formats, Apple's files, a damaged file,
+ * something else): the engine decides those.
+ */
+export async function kindOfBytes(b: Uint8Array): Promise<Kind | undefined> {
+  try {
+    if (isRtf(b)) return 'docx'
+    if (isBareBiff(b)) return 'xlsx'
+    if (isCfb(b)) {
+      if (b.length > PEEK.cfb) return undefined
+      const cfb = Cfb.open(b)
+      if (cfb.has('EncryptedPackage') || cfb.has('EncryptionInfo')) return undefined
+      return cfb.has('WordDocument') ? 'docx' : cfb.has('Workbook') || cfb.has('Book') ? 'xlsx' : cfb.has('PowerPoint Document') ? 'pptx' : undefined
+    }
+    if (b[0] !== 0x50 || b[1] !== 0x4b || !(zipEntries(b) <= PEEK.entries)) return undefined
+    const zip = await ZipArchive.open(new BlobSource(new Blob([b as BlobPart])))
+    // (only small parts are read: the ones that say what the package is)
+    for (const part of ['mimetype', 'META-INF/manifest.xml', '_rels/.rels', '[Content_Types].xml']) if ((zip.get(part)?.size ?? 0) > PEEK.part) return undefined
+    const odf = await odfFormatOf(zip)
+    if (odf) return LEGACY_KIND[odf]
+    if (isVisioZip(zip)) return 'pptx'
+    if (isIworkZip(zip)) return undefined
+    return (await new OpcPackage(zip).mainPart()).kind
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * How much of a file `kindOfBytes` looks at: it runs on the server's own thread, before a conversion's time limit, so
+ * past these it says nothing and the engine decides, in a thread
+ */
+const PEEK = { cfb: 32 * 1024 * 1024, entries: 4096, part: 1024 * 1024 }
+
+/** the entries a ZIP's end record announces (the classic record; a ZIP64 file gives 0xffff, past the limit); NaN without one */
+function zipEntries(b: Uint8Array): number {
+  for (let i = b.length - 22, end = Math.max(0, b.length - 22 - 0xffff); i >= end; i--)
+    if (b[i] === 0x50 && b[i + 1] === 0x4b && b[i + 2] === 0x05 && b[i + 3] === 0x06) return b[i + 10] | (b[i + 11] << 8)
+  return NaN
+}
+
+/** the refusal of PDF output for a kind of document that has none yet; undefined when it has */
+export function pdfLater(kind: Kind | undefined): ConvertError | undefined {
+  const issue = kind && PDF_LATER[kind]
+  return issue ? new ConvertError(`PDF output of a ${KIND_NAME[kind]} is not available yet: it comes with ${issue}`, 'not-implemented') : undefined
+}
+
+const pdfInput = () => new ConvertError('A PDF file cannot be converted: it is only shown, as it is, by the viewer', 'unsupported')
+
+/**
+ * What the input's own bytes already refuse, before a thread or the font list is waited for: a PDF file (nothing reads
+ * its pages here), and PDF output of a document or a workbook (none yet). Undefined when the engine has to decide.
+ */
+export async function refusedBytes(data: Uint8Array, name: string | undefined, to: Target | undefined): Promise<ConvertError | undefined> {
+  return pdfRefused(data, name) ?? (to === 'pdf' ? pdfLater(await kindOfBytes(data)) : undefined)
+}
+
+/** a PDF file as input, which is never converted: told at once, by its first bytes */
+export function pdfRefused(data: Uint8Array, name: string | undefined): ConvertError | undefined {
+  return isPdf(data.subarray(0, 1024), namedPdf(name, undefined)) ? pdfInput() : undefined
+}
+
+/** pages a list may name, and the highest page number read: no presentation has more */
+const MAX_PAGES = 100_000
+
+/**
+ * Pages as people and Gotenberg's `nativePageRanges` write them: "1-3, 5" (from 1), as indexes from 0, in order,
+ * each once; null for text that is not that, or names more pages than a presentation has
+ */
+export function pageRanges(s: string): number[] | null {
+  const out = new Set<number>()
+  let named = 0
+  for (const part of s.split(',')) {
+    const m = /^\s*0*(\d{1,6})\s*(?:-\s*0*(\d{1,6})\s*)?$/.exec(part)
+    if (!m) return null
+    const a = Number(m[1])
+    const b = m[2] === undefined ? a : Number(m[2])
+    if (a < 1 || b < a || b > MAX_PAGES || (named += b - a + 1) > MAX_PAGES) return null
+    for (let p = a; p <= b; p++) out.add(p - 1)
+  }
+  return out.size ? [...out].sort((x, y) => x - y) : null
+}
+
 const baseName = (name: string | undefined) => (name ?? '').replace(/^.*[\\/]/, '').replace(/\.[^.]*$/, '') || 'document'
 
 const GB = 1024 * 1024 * 1024
@@ -102,7 +209,6 @@ const aborted = (signal?: AbortSignal) => {
 
 /** Converts one file: opens it, waits until it is read whole, writes it as `to`. */
 export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: ConvertOptions = {}): Promise<Converted> {
-  if (opts.to === 'pdf') throw new ConvertError('PDF output is not available yet: it needs the layout of p10node/office-engine#44', 'not-implemented')
   aborted(opts.signal)
   const maxOutput = opts.maxOutput ?? GB
   const warnings: string[] = []
@@ -118,8 +224,9 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
     const info = await engine.open(input, { ...(name ? { name } : {}), ...(opts.encoding ? { encoding: opts.encoding } : {}), ...(opts.language ? { language: opts.language } : {}), maxUnpacked: opts.maxUnpacked ?? GB })
     aborted(opts.signal)
     // (the viewer shows a PDF as it is, through pdf.js: nothing here reads its pages)
-    if (info.kind === 'pdf') throw new ConvertError('A PDF file cannot be converted: it is only shown, as it is, by the viewer', 'unsupported')
+    if (info.kind === 'pdf') throw pdfInput()
     const to = opts.to ?? info.kind
+    if (to === 'pdf' && PDF_LATER[info.kind]) throw pdfLater(info.kind)!
     if (!WRITES[info.kind].includes(to)) {
       throw new ConvertError(`A ${KIND_NAME[info.kind]} cannot be written as ${to.toUpperCase()}: ${WRITES[info.kind].map((t) => t.toUpperCase()).join(', ')}`, 'unsupported')
     }
@@ -155,7 +262,25 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
       }
     } else {
       if (to === 'pptx') out = (await call('save')) as Blob
-      else {
+      else if (to === 'pdf') {
+        // the fonts read from the disk by their paths, files no conversion has to read twice
+        engine.readFont = readFontFile
+        listeners.add((event, data) => {
+          if (event === 'font:error') warnings.push(`The font file of ${(data as Events['font:error']).family} could not be read: ${(data as Events['font:error']).message}`)
+        })
+        await call('fonts.set', opts.fonts ?? (await systemFonts()))
+        aborted(opts.signal)
+        const all = info.pptx!.slides
+        if (opts.slides) for (const i of opts.slides) if (!Number.isInteger(i) || i < 0 || i >= all.length) throw new ConvertError(`No slide ${i + 1}: the presentation has ${all.length}`, 'unsupported')
+        // every slide hidden, or none asked for: the request, not the file. Seen here, in the slides the file has, not
+        // read back from the words of an error of the engine (any other failure of it is the file's, or ours)
+        const written = (opts.slides ?? all.map((s) => s.index)).filter((i) => opts.hidden || !all[i].hidden)
+        if (!written.length) {
+          const what = opts.slides?.length ? 'Every slide asked for is hidden: ask for them with `hidden: true`' : opts.slides ? 'No slides were asked for' : 'Every slide is hidden: ask for them with `hidden: true`'
+          throw new ConvertError(what, 'unsupported')
+        }
+        out = (await call('pdf', { ...(opts.slides ? { slides: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) })) as Blob
+      } else {
         const slides: SlideModel[] = []
         for (const s of info.pptx!.slides) {
           aborted(opts.signal)

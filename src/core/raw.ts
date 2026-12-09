@@ -29,12 +29,16 @@ export function parseRaw(xml: string): RChild[] {
     if (lt > i) push(xml.slice(i, lt))
     const c = xml[lt + 1]
     if (c === '!' || c === '?') {
+      // (one with no end runs to the end of the text: not found is -1, which the lengths added would hide)
+      const to = (close: string) => {
+        const k = xml.indexOf(close, lt)
+        return k < 0 ? n : k + close.length
+      }
       let end: number
-      if (xml.startsWith('<!--', lt)) end = xml.indexOf('-->', lt) + 3
-      else if (xml.startsWith('<![CDATA[', lt)) end = xml.indexOf(']]>', lt) + 3
-      else if (c === '?') end = xml.indexOf('?>', lt) + 2
-      else end = xml.indexOf('>', lt) + 1
-      if (end <= 0) end = n
+      if (xml.startsWith('<!--', lt)) end = to('-->')
+      else if (xml.startsWith('<![CDATA[', lt)) end = to(']]>')
+      else if (c === '?') end = to('?>')
+      else end = to('>')
       push(xml.slice(lt, end))
       i = end
       continue

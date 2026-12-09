@@ -286,6 +286,29 @@ export class Viewer {
     }, p)
   }
 
+  /**
+   * Waits for the cell under the given reference to show the given text: what is typed is written by the worker, so
+   * the cell shows it a moment after Enter. What it shows instead fails.
+   */
+  async waitShown(ref: string, text: string) {
+    const p = await this.cellPoint(ref)
+    await this.page
+      .waitForFunction(
+        ({ x, y, text }) => {
+          for (const el of document.elementsFromPoint(x, y)) {
+            const cell = el.closest('.de-cell')
+            if (cell) return (cell as HTMLElement).innerText === text
+          }
+          return false
+        },
+        { ...p, text },
+        { timeout: 10_000 },
+      )
+      // (not shown in time: the comparison below says what is there)
+      .catch(() => {})
+    expect(await this.shown(ref)).toBe(text)
+  }
+
   /** formula bar content of a cell */
   async formula(ref: string) {
     await this.clickCell(ref)

@@ -56,7 +56,40 @@ export const zhCn: Strings = {
   newWhat: { docx: '文档', xlsx: '电子表格', pptx: '演示文稿' },
 
   kind: { docx: 'Word 文档', xlsx: 'Excel 工作簿', pptx: 'PowerPoint 演示文稿', pdf: 'PDF 文档' },
-  from: { pages: 'Apple Pages 文档', keynote: 'Apple Keynote 演示文稿', numbers: 'Apple Numbers 电子表格', visio: 'Microsoft Visio 绘图' },
+  from: {
+    pages: 'Apple Pages 文档',
+    keynote: 'Apple Keynote 演示文稿',
+    numbers: 'Apple Numbers 电子表格',
+    visio: 'Microsoft Visio 绘图',
+    eml: '电子邮件',
+    msg: 'Outlook 邮件',
+  },
+  mail: {
+    from: '发件人',
+    sent: '发送时间',
+    to: '收件人',
+    cc: '抄送',
+    bcc: '密送',
+    attachments: '附件',
+    attached: '附加的邮件',
+    noSubject: '（无主题）',
+    highImportance: '重要性：高',
+    lowImportance: '重要性：低',
+    remotePictures: '不显示来自网络的图片：打开邮件时不会下载任何内容。',
+    encrypted: '此邮件已加密：无法显示其内容。',
+    item: {
+      meetingRequest: '会议邀请',
+      meetingCanceled: '会议已取消',
+      meetingAccepted: '已接受会议',
+      meetingDeclined: '已谢绝会议',
+      meetingTentative: '已暂定接受会议',
+      appointment: '约会',
+      contact: '联系人',
+      task: '任务',
+      note: '便笺',
+      report: '送达报告',
+    },
+  },
   converted: {
     doc: 'Word 97-2003 文档',
     xls: 'Excel 97-2003 工作簿',
@@ -111,6 +144,7 @@ export const zhCn: Strings = {
     save: '保存',
     rename: '重命名…',
     downloadAs: '下载为',
+    attachments: '附件',
     pdf: 'PDF 文档',
     html: '网页',
     txt: '纯文本',
@@ -125,7 +159,7 @@ export const zhCn: Strings = {
     preparing: '正在准备…',
     /** `what`: what the file is instead, where its first bytes tell (a ZIP archive, an executable, ...) */
     unsupported: (name: string, what?: string) =>
-      `无法打开“${name}”${what ? `（它是${what}）` : ''}：支持的文件格式包括 Word、Excel、PowerPoint（含 97-2003）、OpenDocument、RTF、Pages、Keynote、Numbers、Visio、CSV、文本、Markdown、HTML、SVG、Mermaid、PlantUML、Graphviz 以及源代码（也支持 gzip 压缩：.svgz、.csv.gz）`,
+      `无法打开“${name}”${what ? `（它是${what}）` : ''}：支持的文件格式包括 Word、Excel、PowerPoint（含 97-2003）、OpenDocument、RTF、Pages、Keynote、Numbers、Visio、电子邮件（.eml、.msg）、CSV、文本、Markdown、HTML、SVG、Mermaid、PlantUML、Graphviz 以及源代码（也支持 gzip 压缩：.svgz、.csv.gz）`,
   },
 
   zoom: {

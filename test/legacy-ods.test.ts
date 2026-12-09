@@ -242,6 +242,8 @@ describe('ods → xlsx: tables', () => {
       row(cellXml('office:value-type="percentage" office:value="0.25"', '25%'), cellXml('table:formula="of:=1/0" office:value-type="float" office:value="0" calcext:value-type="error"', '#DIV/0!')) +
       row(`<table:table-cell office:value-type="string"><text:p>one<text:s text:c="2"/>two</text:p><text:p>three</text:p></table:table-cell>`, cellXml('table:formula="of:=&quot;a&quot;&amp;&quot;b&quot;" office:value-type="string" office:string-value="ab"', 'ab')) +
       row(cellXml('office:value-type="currency" office:currency="EUR" office:value="12.5"', '12.50 €')) +
+      // (a run of spaces of a count that is none: one space, as in the other kinds of files; it threw)
+      row(`<table:table-cell office:value-type="string"><text:p>a<text:s text:c="-1"/>b<text:s text:c="9999999999"/></text:p><text:p>c</text:p></table:table-cell>`) +
       '</table:table>'
     const { info, sheet } = await openBook(await ods(body))
     expect(info.xlsx!.date1904).toBe(true)
@@ -252,6 +254,7 @@ describe('ods → xlsx: tables', () => {
     expect(s.row(3, 2)).toEqual(['one  two\nthree', 'ab'])
     expect((await s.detail(3, 1))!.formula).toBe('="a"&"b"')
     expect(s.text(4, 0)).toBe('€12.50')
+    expect(s.text(5, 0)).toBe('a b' + ' '.repeat(1000) + '\nc')
 
     // the usual null date: Excel's serials (and its 29 February 1900)
     const old = await openBook(await ods(`<table:table table:name="D">${row(cellXml('office:value-type="date" office:date-value="1900-01-01"', ''), cellXml('office:value-type="date" office:date-value="2026-01-15"', ''))}</table:table>`))
