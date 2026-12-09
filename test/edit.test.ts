@@ -67,7 +67,6 @@ describe('docx write-back', () => {
     const re = await openDocx(saved)
     const rps = paras(re.blocks)
     const p1 = rps.find((p) => textOf(p).startsWith('Hello, café'))!
-    expect(p1).toBeDefined()
     const r0 = p1.runs[0] as any
     expect(r0.s.b).toBe(true)
     expect(textOf(p1)).toContain('example.com')

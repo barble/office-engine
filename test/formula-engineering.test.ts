@@ -343,7 +343,7 @@ describe('complex numbers', () => {
     expect(ev('IMSUM(C1:C2)')).toEqual(E('#NUM!'))
     expect(ev('IMSUM("1+i",M1)')).toBeInstanceOf(FormulaError)
     expect(ev('IMPRODUCT("2")')).toBe('2')
-    expect(ev('IMSUM(IMDIV(A1:A2,"1"))')).toBeDefined()
+    expect(ev('IMSUM(IMDIV(A1:A2,"1"))')).toBe('8+i')
   })
   test('lifted over arrays', () => {
     expect(ev('SUM(IMABS({"3+4i","5+12i"}))')).toBe(18)

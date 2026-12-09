@@ -428,7 +428,8 @@ describe('discount and maturity securities', () => {
     const price = val(`TBILLPRICE(${l},0.05)`)
     expect(price * (1 + y / 2) * (1 + (275 / 365 - 0.5) * y)).toBeCloseTo(100, 6)
     expect(err(`TBILLPRICE(${D(2008, 3, 31)},${D(2009, 4, 2)},0.05)`)).toBe('#NUM!')
-    expect(val(`TBILLPRICE(${D(2008, 3, 31)},${D(2009, 3, 31)},0.05)`)).toBeCloseTo(95, 0)
+    // 100 × (1 − 0.05 × 365 / 360): a whole year (the check took anything from 94.5 to 95.5)
+    expect(val(`TBILLPRICE(${D(2008, 3, 31)},${D(2009, 3, 31)},0.05)`)).toBeCloseTo(94.930556, 5)
     expect(err(`TBILLEQ(${D(2008, 6, 1)},${D(2008, 3, 31)},0.05)`)).toBe('#NUM!')
     expect(err(`TBILLEQ(${d},0)`)).toBe('#NUM!')
     expect(err(`TBILLYIELD(${d},0)`)).toBe('#NUM!')
@@ -438,8 +439,8 @@ describe('discount and maturity securities', () => {
 
 describe('plumbing', () => {
   test('array arguments lift', () => {
-    const v = ev('PMT(0.05,{10,20},1000)') as unknown
-    expect(v).toBeDefined()
+    // (a cell shows the first value of the array)
+    expect(val('PMT(0.05,{10,20},1000)')).toBeCloseTo(-129.5046, 3)
     expect(val('SUM(PMT(0.05,{10,20},1000))')).toBeCloseTo(-129.5046 - 80.2426, 3)
   })
   test('errors in arguments pass through', () => {

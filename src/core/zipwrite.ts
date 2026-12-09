@@ -152,11 +152,32 @@ export async function rebuildZip(zip: ZipArchive | null, changes: Map<string, Pa
   const eocd = new Uint8Array(22)
   const ev = new DataView(eocd.buffer)
   ev.setUint32(0, 0x06054b50, true)
-  ev.setUint16(8, count, true)
-  ev.setUint16(10, count, true)
+  // 65,535 entries or more: the count is in a ZIP64 end record (in the 16 bits of this one, 70,000 was 4,464 and the
+  // reader dropped every entry past them)
+  const zip64 = count >= 0xffff
+  ev.setUint16(8, zip64 ? 0xffff : count, true)
+  ev.setUint16(10, zip64 ? 0xffff : count, true)
   ev.setUint32(12, cdSize, true)
   ev.setUint32(16, offset, true)
-  return new Blob([...parts, ...(central as BlobPart[]), eocd], { type })
+  const tail: BlobPart[] = []
+  if (zip64) {
+    const rec = new Uint8Array(56 + 20)
+    const rv = new DataView(rec.buffer)
+    rv.setUint32(0, 0x06064b50, true)
+    rv.setBigUint64(4, 44n, true)
+    rv.setUint16(12, 45, true)
+    rv.setUint16(14, 45, true)
+    rv.setBigUint64(24, BigInt(count), true)
+    rv.setBigUint64(32, BigInt(count), true)
+    rv.setBigUint64(40, BigInt(cdSize), true)
+    rv.setBigUint64(48, BigInt(offset), true)
+    // the locator: where that record is
+    rv.setUint32(56, 0x07064b50, true)
+    rv.setBigUint64(64, BigInt(offset + cdSize), true)
+    rv.setUint32(72, 1, true)
+    tail.push(rec)
+  }
+  return new Blob([...parts, ...(central as BlobPart[]), ...tail, eocd], { type })
 }
 
 /** Writes a new archive (all entries deflated). */

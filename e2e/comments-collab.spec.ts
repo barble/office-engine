@@ -84,7 +84,8 @@ describe('comments in a shared room', () => {
     await cards(a).first().hover()
     await cards(a).first().locator('button[aria-label="Resolve thread"]').click()
     await until(b, async () => (await cards(b).count()) === 0, 'resolved at Bob')
-    expect(await c.page.locator('.de-cm-filter').innerText().catch(() => '')).toMatch(/Resolved \(1\)|^$/)
+    // (the newcomer's panel was looked at only when it had a filter: a check that passed without one)
+    await until(c, async () => (await cards(c).count()) === 0, 'resolved at Cid')
     for (const v of [a, b, c]) expect(v.errors).toEqual([])
   })
 

@@ -16,6 +16,8 @@ export interface PastedPara {
   list?: 'bullet' | 'number'
   /** nesting of the list item (0: first level), when deeper */
   level?: number
+  /** the first item of a numbered list: the number it has (`<ol start>`, else 1) */
+  start?: number
   /** `rich` only: a table, in place of a paragraph (`runs` is empty) */
   table?: PastedCell[][]
   /** the table has lines between its cells (a `border` attribute or style) */
@@ -253,6 +255,8 @@ function convert(root: HNode, base: Ctx, rich: boolean, tables: boolean, layout 
     out.push(cur)
     return cur
   }
+  /** an `<ol start>` being read: the number of its first item, at the depth of its items */
+  let olStart: { depth: number; n: number } | null = null
   const walk = (node: HNode, c: Ctx, list: 'bullet' | 'number' | undefined, depth: number, pre: boolean) => {
     for (const child of Array.from(node.childNodes)) {
       if (child.nodeType === 3) {
@@ -322,6 +326,15 @@ function convert(root: HNode, base: Ctx, rich: boolean, tables: boolean, layout 
         if (!isList && el.tagName !== 'TABLE' && el.tagName !== 'TBODY' && el.tagName !== 'THEAD') {
           const h = /^H([1-6])$/.exec(el.tagName)
           made = para({ heading: h ? Number(h[1]) : undefined, list: el.tagName === 'LI' ? nextList ?? 'bullet' : undefined, level: el.tagName === 'LI' && depth > 1 ? depth - 1 : undefined })
+          if (el.tagName === 'LI' && olStart?.depth === depth) {
+            made.start = olStart.n
+            olStart = null
+          }
+        }
+        if (el.tagName === 'OL') {
+          const n = Number(el.getAttribute('start') ?? 1)
+          // (every one: two lists one after the other are two lists, the second counting from 1 again)
+          olStart = { depth: nextDepth, n: Number.isInteger(n) && n >= 0 && n <= 32767 ? n : 1 }
         }
         walk(el, st, nextList, nextDepth, pre || el.tagName === 'PRE')
         // a Word list paragraph: "mso-list: l0 level2 lfo1"

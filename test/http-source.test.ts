@@ -70,3 +70,48 @@ describe('a file read from a URL as one stream', () => {
     expect(Buffer.compare(Buffer.from(got), Buffer.from(data.subarray(1_000_000, 4_000_000)))).toBe(0)
   })
 })
+
+describe('a file read from a URL by blocks', () => {
+  const data = new Uint8Array(2_000_000)
+  for (let i = 0; i < data.length; i++) data[i] = (i * 7 + (i >> 9)) & 255
+  const stops: (() => void)[] = []
+  afterAll(() => stops.forEach((f) => f()))
+
+  test('a block answered in part is asked for again from where it ended (its end was read as zeros)', async () => {
+    const s = serve(data, (from) => (from === 0 ? 1 : 100_000))
+    stops.push(s.stop)
+    const src = await HttpRangeSource.open(s.url)
+    const got = await src.read(300_000, 400_000)
+    expect(Buffer.compare(Buffer.from(got), Buffer.from(data.subarray(300_000, 700_000)))).toBe(0)
+  })
+
+  test('a read that failed is not remembered: the next one asks again', async () => {
+    let down = true
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const m = /bytes=(\d+)-(\d+)/.exec(req.headers.get('range') ?? '')!
+        const a = Number(m[1])
+        const b = Number(m[2])
+        // the first look at the file, then the network goes away for a while
+        if (a > 0 && down) return new Response('busy', { status: 503 })
+        return new Response(data.subarray(a, b + 1) as BodyInit, { status: 206, headers: { 'Content-Range': `bytes ${a}-${b}/${data.length}` } })
+      },
+    })
+    stops.push(() => server.stop(true))
+    const src = await HttpRangeSource.open(`http://localhost:${server.port}/f.bin`)
+    await expect(src.read(500_000, 1000)).rejects.toThrow('HTTP 503')
+    down = false
+    const got = await src.read(500_000, 1000)
+    expect(Buffer.compare(Buffer.from(got), Buffer.from(data.subarray(500_000, 501_000)))).toBe(0)
+  })
+
+  test('a name with a % that is no escape is the name as written', async () => {
+    const s = serve(data, () => data.length)
+    stops.push(s.stop)
+    const src = await HttpRangeSource.open(s.url.replace('big.csv', '100%25%20off.csv'))
+    expect(src.name).toBe('100% off.csv')
+    const raw = await HttpRangeSource.open(s.url.replace('big.csv', '100%.csv'))
+    expect(raw.name).toBe('100%.csv')
+  })
+})

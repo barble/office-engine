@@ -79,14 +79,17 @@ curl -F files=@deck.pptx -F nativePageRanges=1-3 http://localhost:3000/forms/lib
 
 One file gives the converted file, several a ZIP. Gotenberg's headers are read: `Gotenberg-Output-Filename` names the result, `Gotenberg-Trace` comes back (a new id when there is none). What a file lost on the way (more columns than a sheet holds…) is in `Office-Convert-Warning` headers, percent-encoded.
 
-| Status | When                                                                 |
-|--------|----------------------------------------------------------------------|
-| 400    | no file, too many files, a format the file cannot be written as, slides that are not there, what Gotenberg's route is asked for and does not do yet |
-| 405    | not a POST                                                           |
-| 413    | the request is larger than `MAX_SIZE`, or the converted file would be larger than 1 GB |
-| 422    | the file cannot be read: damaged, encrypted, not a format the engine knows (`400` on Gotenberg's route, as Gotenberg answers) |
+| Status | When                                                                                                                                                                        |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | no file, too many files, a format the file cannot be written as, slides that are not there, what Gotenberg's route is asked for and does not do yet                         |
+| 404    | a path the service does not have                                                                                                                                            |
+| 405    | not a POST                                                                                                                                                                  |
+| 413    | the request is larger than `MAX_SIZE`, or the converted file would be larger than 1 GB                                                                                      |
+| 422    | the file cannot be read: damaged, encrypted, not a format the engine knows (`400` on Gotenberg's route, as Gotenberg answers)                                               |
+| 499    | the client went away before the answer (nothing is sent)                                                                                                                    |
+| 500    | a conversion thread failed (it is started again for the next file)                                                                                                          |
 | 501    | PDF of a document or a spreadsheet (#48, #47); answered before the file is converted when its bytes say what it is (an Office or OpenDocument file, RTF), whatever its name |
-| 503    | the file took longer than `TIMEOUT`, or every thread is busy and the queue is full (`Retry-After`) |
+| 503    | the file took longer than `TIMEOUT`, or every thread is busy and the queue is full (`Retry-After`)                                                                          |
 
 Settings, as flags of `office-convert serve` or environment variables: `PORT` (3000), `HOST` (0.0.0.0), `WORKERS` (the number of CPUs), `TIMEOUT` (120 s), `MAX_SIZE` (100 MB per request), `MAX_FILES` (20 per request), `FONTS` (font files or folders for PDF, before the system's), `SYSTEM_FONTS=0` (not the system's). Each conversion runs on a worker thread: one past its time, or whose client hung up, ends with its thread, and when one file of a request fails the others are given up. At most 100 files, and 1 GB of them, wait for a thread, and 1 GB of request bodies are held at once (`maxPending` of `createHandler`); more is answered `503`. A gzip-compressed file unpacks to 1 GB at most. The engine's own limits for crafted files (ZIP entries, unpacked sizes, cells, chart points) apply as in the browser.
 

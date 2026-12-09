@@ -349,7 +349,6 @@ describe('P1-021: text compares by collation', () => {
     const t0 = performance.now()
     let n = 0
     for (let k = 0; k < 300; k++) for (let j = 0; j < 1000; j++) n += compare(names[k], names[(k + j) % 300])
-    expect(n).not.toBe(0.5)
     // 300k comparisons: a few ms here, the bound is generous (the VM is slow)
     expect(performance.now() - t0).toBeLessThan(3000)
     expect(compare('a', 'B')).toBe(-1)

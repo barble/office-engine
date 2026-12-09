@@ -61,6 +61,27 @@ describe('snappy', () => {
   })
 })
 
+describe('decimal numbers of a table', () => {
+  test('a decimal with a negative exponent is the number written, not one a hair off', async () => {
+    const { decimal128 } = await import('../src/core/iwork/table')
+    /** mantissa × 10^exp as iWork stores it (biased exponent 0x1820, sign in the top bit) */
+    const dec = (mantissa: number, exp: number, negative = false) => {
+      const b = new Uint8Array(16)
+      let m = mantissa
+      for (let i = 0; i < 6; i++, m = Math.floor(m / 256)) b[i] = m % 256
+      const e = exp + 0x1820
+      b[14] = (e & 0x7f) << 1
+      b[15] = (e >> 7) | (negative ? 0x80 : 0)
+      return decimal128(b, 0)
+    }
+    // (7 × 0.1 was 0.7000000000000001, written so into the workbook)
+    expect(dec(7, -1)).toBe(0.7)
+    expect(dec(123456, -3)).toBe(123.456)
+    expect(dec(29, -2, true)).toBe(-0.29)
+    expect(dec(5, 3)).toBe(5000)
+  })
+})
+
 describe('protobuf reader', () => {
   test('varints, negatives, floats, strings, nested, packed and repeated fields', () => {
     const m = new Msg(
@@ -374,8 +395,9 @@ describe('keynote', () => {
 
   test('the 2018 package layout (Presentation.key/ with a nested Index.zip) opens; an image fill whose Data file is missing is dropped', async () => {
     const b = new IworkBuilder()
-    // a fill with an image (TSD.FillArchive field 3) whose data id has no file in the package
-    const props = msg({ 1: msg({ 3: msg({ 6: msg({ 1: 999 }) }) }), 2: msg({ 1: color('000000'), 2: f32(1), 6: msg({ 1: 2 }) }) })
+    // a fill with an image (TSD.FillArchive field 3) whose data id has no file in the package, and a line (a shape
+    // with neither fill nor line is not drawn)
+    const props = msg({ 1: msg({ 3: msg({ 6: msg({ 1: 999 }) }) }), 2: msg({ 1: color('000000'), 2: f32(1), 6: msg({ 1: 1 }) }) })
     const style = b.add(K.SHAPE_STYLE, msg({ 1: msg({ 1: styleInfo(undefined), 11: props }), 11: msg({ 2: 0 }) }))
     const box = ref(shape(b, { frame: [10, 10, 100, 50], style }))
     const node = b.add(K.SLIDE_NODE, msg({ 2: ref(b.add(K.SLIDE, msg({ 7: [box], 42: [box] }))) }))
@@ -392,6 +414,11 @@ describe('keynote', () => {
     outer.set('Presentation.key/Index.zip', new Uint8Array(await (await writeZip(index)).arrayBuffer()))
     const { slides } = await openKey(new Uint8Array(await (await writeZip(outer)).arrayBuffer()))
     expect(slides.length).toBe(1)
+    // the shape is there, with its line, and without a picture fill that points at nothing (the name promised it;
+    // nothing checked it)
+    const [box1] = shapes(slides[0])
+    expect(box1.stroke?.c).toBe('#000000')
+    expect(box1.fill?.t).not.toBe('img')
   })
 })
 

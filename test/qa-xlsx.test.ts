@@ -626,6 +626,18 @@ describe('xlsx: arrays where a function takes one value (P1-006)', () => {
   })
 })
 
+describe('xlsx: one decimal more or less', () => {
+  test('in every section of a format; a date or a time is left as it is', async () => {
+    const { decimals } = await import('../src/react/xlsx/XlsxToolbar')
+    expect(decimals('#,##0.00;[Red](#,##0.00)', 1)).toBe('#,##0.000;[Red](#,##0.000)')
+    expect(decimals('#,##0.00;[Red](#,##0.00)', -1)).toBe('#,##0.0;[Red](#,##0.0)')
+    expect(decimals('0%', -1)).toBe('0%')
+    expect(decimals('General', 1)).toBe('0.0')
+    // (a date became 0.0: the cell showed its serial number)
+    for (const f of ['yyyy-mm-dd', 'h:mm', '[h]:mm:ss', 'm/d/yyyy h:mm']) expect([f, decimals(f, 1), decimals(f, -1)]).toEqual([f, f, f])
+  })
+})
+
 describe('xlsx: formats a file names by number alone', () => {
   const xfs = [5, 7, 8, 41, 43, 44, 28, 33, 39]
   const styles = `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${xfs.length + 1}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>${xfs.map((id) => `<xf numFmtId="${id}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join('')}</cellXfs></styleSheet>`

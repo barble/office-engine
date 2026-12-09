@@ -306,11 +306,13 @@ describe('P3-002…006 an edited paragraph keeps what the engine does not model'
   })
   test('(e) equations stay equations', async () => {
     const math = '<m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath>'
-    const { xml, engine } = await edit(math + '<w:r><w:t> tail</w:t></w:r>')
+    const { xml, saved, p } = await edit(math + '<w:r><w:t> tail</w:t></w:r>')
     expect(xml).toContain(math)
     expect(xml).toContain(' tail')
-    // and it is shown as before
-    expect(engine).toBeDefined()
+    // and it is shown as before: one object, the equation's text in italics (not runs of plain text)
+    const eq = (q: Paragraph) => q.runs.flatMap((r) => (r.t === 'ref' ? [[r.text, !!r.s.i]] : []))
+    expect(eq(p)).toEqual([['x=1', true]])
+    expect(eq(paras((await openDocx(saved)).blocks)[0])).toEqual([['x=1', true]])
   })
   test('an untouched paragraph is written byte for byte, and so is the rest of the document', async () => {
     const file = await mkDocx(`<w:p>${head}<w:r><w:vanish/></w:r></w:p><w:p><m:oMath><m:r><m:t>y</m:t></m:r></m:oMath></w:p>`)

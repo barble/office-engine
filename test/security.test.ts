@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { colorOf, cssColor, cssPaint, customIndexed, drawingColor, fileHex, officeHex, sheetColor } from '../src/core/color'
 import { cssFont, docxFonts, familyKey, fontFamilies, fontsFor } from '../src/core/fonts'
 import type { Block } from '../src/core/docx/types'
-import { getAttr, parseRaw, rootEl, textContent } from '../src/core/raw'
+import { getAttr, parseRaw, rootEl, serialize, setAttr, textContent } from '../src/core/raw'
 import { Cfb } from '../src/core/legacy/cfb'
 import { writeCfb } from './cfb-writer'
 import { BlobSource, BufferSource } from '../src/core/source'
@@ -20,7 +20,7 @@ import { DiagramError, renderDiagrams, sniffDiagram, type DiagramLang } from '..
 import { parseMermaid } from '../src/core/diagram/mermaid'
 import { parsePlantUml, plantUmlBlocks } from '../src/core/diagram/plantuml'
 import { labelText } from '../src/core/diagram/svg'
-import { rebuildZip } from '../src/core/zipwrite'
+import { rebuildZip, writeZip } from '../src/core/zipwrite'
 import { CollabHub } from '../src/collab/hub'
 import { isSharedCall } from '../src/collab/docx'
 import { CollabSession, type Adapter } from '../src/collab/session'
@@ -117,6 +117,12 @@ describe('colors given to CSS', () => {
     expect(officeHex('ff0000')).toBe('FF0000')
     expect(officeHex('#f00')).toBe('FF0000')
     for (const bad of ['#' + URL_COLOR, '"/><x a="', '#80ff0000', 'red', 'auto', '', null, undefined]) expect(officeHex(bad)).toBeUndefined()
+  })
+
+  test('DrawingML preset colors: the colors of CSS by name, dk / lt / med for dark / light / medium', () => {
+    // (23 were known: dkBlue, ltCoral and the others were black)
+    const preset = (val: string) => drawingColor(el('prstClr', { val }), {})
+    expect(['dkBlue', 'ltCoral', 'medAquamarine', 'dkSlateGray', 'cornflowerBlue', 'ltGray', 'red', 'nonsense'].map(preset)).toEqual(['#00008b', '#f08080', '#66cdaa', '#2f4f4f', '#6495ed', '#d3d3d3', '#ff0000', '#000000'])
   })
 
   test('DrawingML colors: srgbClr, sysClr, theme and placeholder colors', () => {
@@ -231,12 +237,12 @@ describe('ZIP reader limits', () => {
   const u32 = (n: number) => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255]
 
   /** a ZIP of stored (or as-given) entries; `size`: the unpacked size the directory announces */
-  function zip(files: { name: string; data?: Uint8Array; method?: number; size?: number }[], patch?: (eocd: number[]) => void): Uint8Array {
+  function zip(files: { name: string; raw?: number[]; data?: Uint8Array; method?: number; size?: number }[], patch?: (eocd: number[]) => void): Uint8Array {
     const enc = new TextEncoder()
     const local: number[] = []
     const central: number[] = []
     for (const f of files) {
-      const name = [...enc.encode(f.name)]
+      const name = f.raw ?? [...enc.encode(f.name)]
       const data = [...(f.data ?? new Uint8Array())]
       const size = f.size ?? data.length
       const head = [...u16(20), ...u16(0), ...u16(f.method ?? 0), ...u16(0), ...u16(0), ...u32(0), ...u32(data.length), ...u32(size), ...u16(name.length), ...u16(0)]
@@ -250,6 +256,30 @@ describe('ZIP reader limits', () => {
   const archive = (bytes: Uint8Array) => ZipArchive.open(new BufferSource(bytes))
   const deflated = async (bytes: Uint8Array) =>
     new Uint8Array(await new Response(new Blob([bytes as BlobPart]).stream().pipeThrough(new CompressionStream('deflate-raw') as unknown as TransformStream<Uint8Array, Uint8Array>)).arrayBuffer())
+
+  test('names of an archive that does not say they are UTF-8: code page 437 when they are not UTF-8', async () => {
+    // ä and ö in code page 437 (read as UTF-8, both were "�.png": the package named one part twice, and was refused)
+    const z = await archive(zip([{ name: '', raw: [0x84, 0x2e, 0x70, 0x6e, 0x67], data: new Uint8Array([1]) }, { name: '', raw: [0x94, 0x2e, 0x70, 0x6e, 0x67], data: new Uint8Array([2]) }, { name: 'é.txt' }]))
+    expect(z.list().map((e) => e.name)).toEqual(['ä.png', 'ö.png', 'é.txt'])
+  })
+
+  test('an end record inside the comment of the real one is text of the comment', async () => {
+    const real = zip([{ name: 'real.txt', data: new TextEncoder().encode('real') }])
+    // a comment that holds an end record naming an empty directory (its own comment, of 9 bytes, does not end with the file)
+    const fake = [0x50, 0x4b, 0x05, 0x06, ...new Array(16).fill(0), ...u16(9), 0x78]
+    const withComment = new Uint8Array([...real.subarray(0, real.length - 2), ...u16(fake.length), ...fake])
+    expect((await archive(withComment)).list().map((e) => e.name)).toEqual(['real.txt'])
+  })
+
+  test('an archive written with more entries than 16 bits count is read whole', async () => {
+    const files = new Map<string, string>()
+    for (let i = 0; i < 70_000; i++) files.set(`f/${i}.txt`, '')
+    const blob = await writeZip(files)
+    const z = await ZipArchive.open(new BlobSource(blob))
+    // (the count wrapped: 70,000 was written as 4,464)
+    expect(z.list().length).toBe(70_000)
+    expect(await z.text('f/69999.txt')).toBe('')
+  }, 60_000)
 
   test('a well-formed archive reads as before', async () => {
     const z = await archive(zip([{ name: 'a.txt', data: new TextEncoder().encode('hello') }, { name: 'dir/b.txt', data: new TextEncoder().encode('world') }]))
@@ -353,6 +383,18 @@ describe('XML nesting', () => {
       expect(performance.now() - t).toBeLessThan(1000)
       expect(JSON.stringify(nodes)).toContain(xml.slice(3))
     }
+  })
+
+  test('an attribute taken away leaves the values of the others as they were', () => {
+    const root = rootEl(parseRaw('<a x="1"  title="two  spaces" y="2"/>'))!
+    setAttr(root, 'x', undefined)
+    setAttr(root, 'y', undefined)
+    // ("two  spaces" became "two spaces")
+    expect(serialize(root).replace(/\s+/, ' ')).toBe('<a title="two  spaces"/>')
+    setAttr(root, 'z', 'n  m')
+    setAttr(root, 'title', undefined)
+    expect(getAttr(root, 'z')).toBe('n  m')
+    expect(serialize(root).replace(/\s+/, ' ')).toBe('<a z="n  m"/>')
   })
 
   test('a character reference past the last character is left as written (it threw, and ended the edit)', () => {

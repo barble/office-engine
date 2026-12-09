@@ -1066,7 +1066,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     return () => {
       live = false
     }
-  }, [client, sheet, act.r, act.c, s.done, detailTick]) // eslint-disable-line react-hooks/exhaustive-deps
+    // (and again after an edit of the sheet, a collaborator's too, or values computed again: the bar showed what was there before)
+  }, [client, sheet, act.r, act.c, s.done, detailTick, s.edits, store.edits]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const styles = meta.styles
   const basePx = fontPx(meta.baseFont.fontSize, 14.67)
@@ -3005,7 +3006,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
 
   return (
     <>
-      <div className="de-fx">
+      {/* data-shown: the cell whose content the bar shows, once it is read (what tests wait for) */}
+      <div className="de-fx" data-shown={detailState && detailState.r === act.r && detailState.c === act.c ? `${colName(sel.ac)}${sel.ar + 1}` : undefined}>
         <div className="de-fx-ref">
           {colName(sel.ac)}
           {sel.ar + 1}

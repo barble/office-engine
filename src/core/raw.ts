@@ -125,9 +125,14 @@ export function setAttr(n: RNode, name: string, value: string | undefined): void
   let m: RegExpExecArray | null
   while ((m = ATTR_RE.exec(n.a))) {
     if (m[1] === name) {
-      const repl = value === undefined ? '' : `${name}="${escAttr(value)}"`
-      n.a = n.a.slice(0, m.index) + repl + n.a.slice(m.index + m[0].length)
-      if (value === undefined) n.a = n.a.replace(/\s+$/, '').replace(/\s{2,}/g, ' ')
+      if (value !== undefined) n.a = n.a.slice(0, m.index) + `${name}="${escAttr(value)}"` + n.a.slice(m.index + m[0].length)
+      else {
+        // the attribute with the white space before it (what was done to all of the attributes squeezed the spaces
+        // inside the values of the others: "a  b" became "a b")
+        let from = m.index
+        while (from > 0 && /\s/.test(n.a[from - 1])) from--
+        n.a = (n.a.slice(0, from) + n.a.slice(m.index + m[0].length)).replace(/\s+$/, '')
+      }
       return
     }
   }

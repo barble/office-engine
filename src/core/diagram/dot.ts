@@ -55,6 +55,10 @@ function tokenize(src: string): Tok[] {
         if (src[i] === '\\' && src[i + 1] === '"') {
           v += '"'
           i += 2
+        } else if (src[i] === '\\' && src[i + 1] === '\\') {
+          // an escaped backslash, kept as written: the quote after `"C:\\"` ends the string
+          v += '\\\\'
+          i += 2
         } else if (src[i] === '\\' && src[i + 1] === '\n') i += 2
         else v += src[i++]
       }

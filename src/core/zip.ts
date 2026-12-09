@@ -116,6 +116,28 @@ function tracked(raw: ReadableStream<Uint8Array>, source: { err?: unknown }): Re
  * Lazy ZIP reader: parses only the central directory, then inflates single
  * entries on demand straight from the byte source (native DecompressionStream).
  */
+/** the characters 0x80–0xFF of code page 437, which a name is in when the archive does not say it is UTF-8 */
+const CP437 =
+  'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0'
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true })
+const looseUtf8 = new TextDecoder()
+
+/**
+ * An entry's name: UTF-8 when the archive says so (bit 11), and when it is valid UTF-8 (tools write it without saying);
+ * else code page 437, as the format has it. (Read as UTF-8, `ä.png` and `ö.png` of an old archive were both `�.png`,
+ * and the file was refused for naming one part twice.)
+ */
+function entryName(bytes: Uint8Array, utf8: boolean): string {
+  if (utf8) return looseUtf8.decode(bytes)
+  try {
+    return strictUtf8.decode(bytes)
+  } catch {
+    let out = ''
+    for (const b of bytes) out += b < 0x80 ? String.fromCharCode(b) : CP437[b - 0x80]
+    return out
+  }
+}
+
 export class ZipArchive {
   private entries = new Map<string, ZipEntry>()
 
@@ -134,13 +156,20 @@ export class ZipArchive {
     const tailStart = src.size - tailLen
     const tail = await src.read(tailStart, tailLen)
     const dv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength)
+    // The end record whose comment reaches the end of the file: a signature inside a comment is text of the comment
+    // (taken for the record, it named another directory than other readers find). When none does (bytes after the
+    // archive), the last one.
     let eocd = -1
+    let last = -1
     for (let i = tail.length - 22; i >= 0; i--) {
-      if (dv.getUint32(i, true) === SIG_EOCD) {
+      if (dv.getUint32(i, true) !== SIG_EOCD) continue
+      if (last < 0) last = i
+      if (i + 22 + dv.getUint16(i + 20, true) === tail.length) {
         eocd = i
         break
       }
     }
+    if (eocd < 0) eocd = last
     if (eocd < 0) throw new Error(notOffice(await src.read(0, 4096), src.size))
     let count = dv.getUint16(eocd + 10, true)
     let cdSize = dv.getUint32(eocd + 12, true)
@@ -166,7 +195,6 @@ export class ZipArchive {
     if (cdSize > ZIP_LIMITS.directory || count > ZIP_LIMITS.entries) throw new Error(`Too many files in the package (over ${ZIP_LIMITS.entries})`)
     const cd = await src.read(cdOffset, cdSize)
     const cdv = new DataView(cd.buffer, cd.byteOffset, cd.byteLength)
-    const utf8 = new TextDecoder()
     let p = 0
     for (let n = 0; n < count && p + 46 <= cd.length; n++) {
       if (cdv.getUint32(p, true) !== SIG_CEN) break
@@ -181,7 +209,7 @@ export class ZipArchive {
       const extraLen = cdv.getUint16(p + 30, true)
       const commentLen = cdv.getUint16(p + 32, true)
       let localOffset = cdv.getUint32(p + 42, true)
-      const name = utf8.decode(cd.subarray(p + 46, p + 46 + nameLen))
+      const name = entryName(cd.subarray(p + 46, p + 46 + nameLen), (flags & 0x800) !== 0)
       if (size === 0xffffffff || compSize === 0xffffffff || localOffset === 0xffffffff) {
         let e = p + 46 + nameLen
         const eEnd = e + extraLen
