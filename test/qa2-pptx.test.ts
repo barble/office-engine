@@ -488,3 +488,26 @@ describe('preset shapes', () => {
     expect((geomPath('round2SameRect', 100, 60, { adj1: 16667, adj2: 20000 }).match(/A/g) ?? []).length).toBe(4)
   })
 })
+
+describe('custom geometry', () => {
+  test('a path without its own size is in the shape\'s EMU', async () => {
+    const shape = (pathAttrs: string, pts: string) =>
+      `<p:sp><p:nvSpPr><p:cNvPr id="40" name="C"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="952500" y="952500"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:custGeom><a:pathLst><a:path${pathAttrs}>${pts}</a:path></a:pathLst></a:custGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr></p:sp>`
+    const deck = (pathAttrs: string, pts: string) => {
+      const z = unzipSync(bytes('sample.pptx'))
+      z['ppt/slides/slide1.xml'] = strToU8(strFromU8(z['ppt/slides/slide1.xml']).replace('</p:spTree>', `${shape(pathAttrs, pts)}</p:spTree>`))
+      return zipSync(z)
+    }
+    const pathOf = async (pathAttrs: string, pts: string) => {
+      const { slide } = await open(deck(pathAttrs, pts))
+      const el = (await slide(0)).els.find((e) => e.t === 'shape' && e.path)
+      return el?.t === 'shape' ? el.path : undefined
+    }
+    // the far corner of a 100 × 50 px box: in EMU without w / h, in the path's own units with them
+    const emu = await pathOf('', '<a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="952500" y="476250"/></a:lnTo><a:close/>')
+    const own = await pathOf(' w="10" h="5"', '<a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="10" y="5"/></a:lnTo><a:close/>')
+    // (it was 9525 times larger: 952500 px)
+    expect(emu).toContain('100.00 50.00')
+    expect(own).toContain('100.00 50.00')
+  })
+})

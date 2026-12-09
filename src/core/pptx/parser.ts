@@ -4,7 +4,7 @@ import { readPptxComments, PptxComments, writePptxComments } from './comments'
 import { cssFont } from '../fonts'
 import { OpcPackage, relOfType, relsOfType, type Rels } from '../opc'
 import { parseTheme, type Theme } from '../theme'
-import { emuToPx } from '../units'
+import { EMU_PER_PX, emuToPx } from '../units'
 import { decodeXml, kid, kids, num, path, textOf, type XEl } from '../xml'
 import { chartKeys, MAX_READ_POINTS, pointBudget, readSavedChart, showable, type ChartModel } from '../xlsx/chart'
 import type { Box, Fill, PParaSpec, PresentationMeta, PRunSet, SlideEl, SlideModel, Stroke, TCell, TextBody, TPara, TRun } from './types'
@@ -1338,8 +1338,9 @@ function customPath(cg: XEl, box: Box): string | undefined {
   const paths = kids(kid(cg, 'pathLst'), 'path')
   let d = ''
   for (const p of paths) {
-    const pw = num(p.a.w) || 1
-    const ph = num(p.a.h) || 1
+    // a path without its own size is in the shape's EMU (it was taken as 1 × 1: the drawing 9525 times too large)
+    const pw = num(p.a.w) || box.w * EMU_PER_PX || 1
+    const ph = num(p.a.h) || box.h * EMU_PER_PX || 1
     const sx = box.w / pw
     const sy = box.h / ph
     const pt = (el: XEl | undefined) => `${(num(el?.a.x, 0)! * sx).toFixed(2)} ${(num(el?.a.y, 0)! * sy).toFixed(2)}`
