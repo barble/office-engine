@@ -710,7 +710,7 @@ function drawCartesian(svg: Svg, m: ChartModel, area: Box, fixed: Box | null, si
       if (sp && shows(sp)) right = 0
     } else {
       left = valW(pp) + titleH(pp?.axis)
-      right = sp ? valW(sp) + titleH(sp.axis) : textWidth(cats.at(-1) ?? '', catT.size) / 3
+      right = sp ? valW(sp) + titleH(sp.axis) : textWidth(cats[cats.length - 1] ?? '', catT.size) / 3
       bottom = (showCats ? catBottom : xPlan ? lineHeight(look(xPlan.axis).size) + 4 : 0) + titleH(xPlan?.axis ?? catAxis)
     }
     inner = { x: area.x + left, y: area.y + topPad, w: Math.max(10, area.w - left - right - 4), h: Math.max(10, area.h - topPad - bottom) }
@@ -1017,7 +1017,7 @@ function drawStock(svg: Svg, m: ChartModel, g: ChartGroup, p: AxisPlan, geo: Geo
     const x = catMid(k)
     if (g.hiLow) svg.line(x, valPos(p, highest(vs)), x, valPos(p, lowest(vs)), linePaint(g.hiLow))
     const open = g.series[0]?.values[k]
-    const close = g.series.at(-1)?.values[k]
+    const close = g.series[g.series.length - 1]?.values[k]
     if (g.upDown && g.series.length > 1 && open !== null && open !== undefined && close !== null && close !== undefined) {
       const bar = close >= open ? g.upDown.up : g.upDown.down
       const w = band / (1 + g.upDown.gapWidth / 100)

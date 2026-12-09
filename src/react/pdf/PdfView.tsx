@@ -587,7 +587,8 @@ function PdfPage({ doc, lib, index, s, top, left, size, label, onSize, onDest, o
       layer.cancel()
       textLayer.current = null
       undo?.()
-      el.replaceChildren()
+      // (replaceChildren is Chrome 86: the text layer is emptied the long way instead)
+      while (el.firstChild) el.removeChild(el.firstChild)
     }
   }, [page, lib, sRef])
   useEffect(() => {
