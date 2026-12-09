@@ -375,3 +375,91 @@ describe('embedded objects (OLE)', () => {
     expect((await none.slide(0)).els.filter((e) => e.t === 'placeholder').map((e) => e.t === 'placeholder' && e.label)).toEqual(['Embedded object'])
   })
 })
+
+describe('groups that are turned, links to slides, sections', () => {
+  const sp = (id: number, x: number, y: number, w: number, h: number, more = '') =>
+    `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="S${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${more}><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr></p:sp>`
+  /** sample.pptx with its parts edited: path → what its text becomes */
+  const edited = (edits: Record<string, (xml: string) => string>): Uint8Array => {
+    const z = unzipSync(bytes('sample.pptx'))
+    for (const [path, f] of Object.entries(edits)) z[path] = strToU8(f(strFromU8(z[path])))
+    return zipSync(z)
+  }
+  const px = (emu: number) => emu / 9525
+
+  test('what a turned or flipped group holds is drawn where the group puts it; moving the group keeps its rotation', async () => {
+    // a group of 2 000 000 × 1 000 000 turned a quarter, a square at its left and one at its lower right
+    const group =
+      '<p:grpSp><p:nvGrpSpPr><p:cNvPr id="20" name="G"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm rot="5400000"><a:off x="1000000" y="1000000"/><a:ext cx="2000000" cy="1000000"/><a:chOff x="1000000" y="1000000"/><a:chExt cx="2000000" cy="1000000"/></a:xfrm></p:grpSpPr>' +
+      sp(21, 1000000, 1000000, 500000, 500000) +
+      sp(22, 2500000, 1500000, 500000, 500000, ' rot="1800000"') +
+      '</p:grpSp>' +
+      // and one flipped left to right, a square at its left
+      '<p:grpSp><p:nvGrpSpPr><p:cNvPr id="30" name="F"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm flipH="1"><a:off x="5000000" y="1000000"/><a:ext cx="2000000" cy="1000000"/><a:chOff x="5000000" y="1000000"/><a:chExt cx="2000000" cy="1000000"/></a:xfrm></p:grpSpPr>' +
+      sp(31, 5000000, 1000000, 500000, 500000, ' rot="1800000"') +
+      '</p:grpSp>'
+    const { engine, slide } = await open(edited({ 'ppt/slides/slide1.xml': (x) => x.replace('</p:spTree>', `${group}</p:spTree>`) }))
+    const m = await slide(0)
+    const boxes = m.els.filter((e) => e.top === 20 || e.top === 30).map((e) => [Math.round(e.box.x * 9525), Math.round(e.box.y * 9525), e.box.rot ?? 0, !!e.box.flipH])
+    expect(boxes).toEqual([
+      // about the centre (2 000 000, 1 500 000): the left square goes to the top, the lower right one to the bottom left
+      [2000000, 500000, 90, false],
+      [1500000, 2000000, 120, false],
+      // mirrored: at the right of its group, flipped, turned the other way
+      [6500000, 1000000, 330, true],
+    ])
+    expect(m.groups?.[20]).toEqual({ x: px(1000000), y: px(1000000), w: px(2000000), h: px(1000000), rot: 90 })
+    expect(m.groups?.[30]?.flipH).toBe(true)
+    // moved by 10 px, as the editor does with the frame of the group
+    const g = m.groups![20]
+    await engine.call('pptx.shapes', [0, [{ op: 'xfrm', top: 20, box: { ...g, x: g.x + 10 } }]])
+    const xml = await (await parts(await saved(engine))).text('ppt/slides/slide1.xml')
+    expect(xml).toContain(`<a:xfrm rot="5400000"><a:off x="${1000000 + 10 * 9525}" y="1000000"/><a:ext cx="2000000" cy="1000000"/><a:chOff x="1000000" y="1000000"/>`)
+    expect((await slide(0)).els.find((e) => e.top === 20)!.box.rot).toBe(90)
+  })
+
+  test('a link to another slide is not an address; a placeholder name with a quote makes a slide that is XML', async () => {
+    const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    const run = (rid: string, text: string) => `<a:r><a:rPr lang="en-US"><a:hlinkClick r:id="${rid}"/></a:rPr><a:t>${text}</a:t></a:r>`
+    const { engine, slide } = await open(
+      edited({
+        'ppt/slides/slide1.xml': (x) => x.replace('<a:r><a:t>office-engine</a:t></a:r>', run('rId80', 'web') + run('rId81', 'slide')),
+        'ppt/slides/_rels/slide1.xml.rels': (x) => x.replace('</Relationships>', `<Relationship Id="rId80" Type="${R}/hyperlink" Target="https://example.org/" TargetMode="External"/><Relationship Id="rId81" Type="${R}/slide" Target="slide3.xml"/></Relationships>`),
+        'ppt/slideLayouts/slideLayout2.xml': (x) => x.replace(/name="Title 1"/, 'name="Title &quot;A&quot; &amp; 1"'),
+      }),
+    )
+    const runs = (await slide(0)).els.flatMap((e) => (e.t === 'shape' ? (e.text?.paras.flatMap((p) => p.runs) ?? []) : []))
+    expect(runs.filter((r) => r.text === 'web' || r.text === 'slide').map((r) => [r.text, r.href, !!r.u])).toEqual([['web', 'https://example.org/', true], ['slide', undefined, true]])
+    await engine.call('pptx.slides', [{ op: 'add', after: 0, layout: 'content' }])
+    const zip = await parts(await saved(engine))
+    const added = zip.zip.list().map((e) => e.name).filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n)).sort().at(-1)!
+    const xml = await zip.text(added)
+    expect(xml).toContain('name="Title &quot;A&quot; &amp; 1"')
+    expect((await open(new Uint8Array(await (await saved(engine)).arrayBuffer()))).info.pptx!.count).toBe(6)
+  })
+
+  test('sections and custom shows follow the list of slides', async () => {
+    const P14 = 'http://schemas.microsoft.com/office/powerpoint/2010/main'
+    const sections = `<p:extLst><p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"><p14:sectionLst xmlns:p14="${P14}"><p14:section name="One" id="{11111111-1111-1111-1111-111111111111}"><p14:sldIdLst><p14:sldId id="256"/><p14:sldId id="257"/></p14:sldIdLst></p14:section><p14:section name="Two" id="{22222222-2222-2222-2222-222222222222}"><p14:sldIdLst><p14:sldId id="258"/><p14:sldId id="259"/><p14:sldId id="260"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst>`
+    const shows = '<p:custShowLst><p:custShow name="Short" id="0"><p:sldLst><p:sld r:id="rId7"/><p:sld r:id="rId9"/></p:sldLst></p:custShow></p:custShowLst>'
+    const { engine } = await open(edited({ 'ppt/presentation.xml': (x) => x.replace('<p:sldSz', `${shows}<p:sldSz`).replace('</p:presentation>', `${sections}</p:presentation>`) }))
+    const lists = async () => {
+      const xml = await (await parts(await saved(engine))).text('ppt/presentation.xml')
+      const order = [...xml.slice(0, xml.indexOf('</p:sldIdLst>')).matchAll(/<p:sldId id="(\d+)"/g)].map((m) => Number(m[1]))
+      const inSections = [...xml.matchAll(/<p14:section name="(\w+)"[^>]*>(.*?)<\/p14:section>/g)].map((m) => [m[1], [...m[2].matchAll(/<p14:sldId id="(\d+)"/g)].map((s) => Number(s[1]))])
+      return { order, inSections, show: [...xml.matchAll(/<p:sld r:id="(\w+)"/g)].map((m) => m[1]) }
+    }
+    // a new slide after the second one: in its section
+    await engine.call('pptx.slides', [{ op: 'add', after: 1 }])
+    expect(await lists()).toEqual({ order: [256, 257, 261, 258, 259, 260], inSections: [['One', [256, 257, 261]], ['Two', [258, 259, 260]]], show: ['rId7', 'rId9'] })
+    // the first slide moved to the end: in the last section; the third of the file (rId9) deleted: out of its section and of the show
+    await engine.call('pptx.slides', [{ op: 'move', from: 0, to: 5 }])
+    await engine.call('pptx.slides', [{ op: 'delete', index: 2 }])
+    expect(await lists()).toEqual({ order: [257, 261, 259, 260, 256], inSections: [['One', [257, 261]], ['Two', [259, 260, 256]]], show: ['rId7'] })
+    // a copy of the first one: after it, in its section; undone: as before
+    await engine.call('pptx.slides', [{ op: 'duplicate', index: 0 }])
+    expect((await lists()).inSections).toEqual([['One', [257, 262, 261]], ['Two', [259, 260, 256]]])
+    await engine.call('pptx.undo', [])
+    expect((await lists()).inSections).toEqual([['One', [257, 261]], ['Two', [259, 260, 256]]])
+  })
+})

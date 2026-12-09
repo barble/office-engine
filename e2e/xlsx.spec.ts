@@ -703,6 +703,31 @@ describe('xlsx paste (QA 19/11/2026, N1-016)', () => {
     await shownIs(v, 'L23', 'd&e')
     expect(v.errors).toEqual([])
   })
+
+  test('a pasted table with cells over several rows and columns: every value in its column', async () => {
+    const v = await open()
+    await v.clickCell('K26')
+    await pasteEvent(v, { 'text/html': '<table><tr><td rowspan="2">a</td><td>b</td><td>c</td></tr><tr><td colspan="2">d</td></tr><tr><td>e</td><td>f</td><td>g</td></tr></table>' })
+    // (d stood under a, and nothing under b)
+    for (const [ref, text] of [['K26', 'a'], ['L26', 'b'], ['M26', 'c'], ['K27', ''], ['L27', 'd'], ['M27', ''], ['K28', 'e'], ['L28', 'f'], ['M28', 'g']]) await shownIs(v, ref, text)
+    expect(v.errors).toEqual([])
+  })
+
+  test('today in a workbook that counts its days from 1904 is today', async () => {
+    const blob = await book({ sheets: [{ name: 'S', rows: rows([['a']]) }], pr: 'date1904="1"' })
+    const b64 = Buffer.from(await blob.arrayBuffer()).toString('base64')
+    const v = await viewer({ src: `data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,${b64}`, name: 'mac.xlsx', editable: true, onSave: true })
+    await v.page.locator('.de-ebar').waitFor()
+    await v.clickCell('B2')
+    await v.page.keyboard.press('ControlOrMeta+;')
+    const today = await v.page.evaluate(() => {
+      const d = new Date()
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    })
+    // (it was the day four years and a day on)
+    await v.waitShown('B2', today)
+    expect(v.errors).toEqual([])
+  })
 })
 
 describe('xlsx sheets and merging (QA 19/11/2026, N1-018, N1-019)', () => {

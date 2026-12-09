@@ -140,7 +140,8 @@ export class DocModel {
 
     const dop = fib.fc(FC.dop)
     this.facingPages = dop.lcb > 0 && !!(this.tbl.u8(dop.fc) & 1)
-    this.mirrorMargins = dop.lcb > 5 && !!(this.tbl.u8(dop.fc + 5) & 0x80)
+    // (fMirrorMargins is bit 5 of byte 6; bit 7 of byte 5 is fRevMarking: a document with its changes tracked)
+    this.mirrorMargins = dop.lcb > 6 && !!(this.tbl.u8(dop.fc + 6) & 0x20)
     this.defaultTab = (dop.lcb > 11 && this.tbl.u16(dop.fc + 10)) || 720
 
     const dg = fib.fc(FC.dggInfo)

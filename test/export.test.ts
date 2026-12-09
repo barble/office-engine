@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { Block, Paragraph } from '../src/core/docx/types'
 import { htmlToParas } from '../src/core/html'
 import { Engine } from '../src/core/worker/engine'
-import { docxToHtml, docxToMarkdown, pictureData } from '../src/react/file/text'
+import { docxToHtml, docxToMarkdown, docxToText, pictureData } from '../src/react/file/text'
 
 const enc = (s: string) => new TextEncoder().encode(s)
 
@@ -63,6 +63,17 @@ describe('a document saved as HTML', () => {
     expect(html).toContain(
       '<ul>\n<li>a</li>\n<li>b\n<ul>\n<li>b.1\n<ul>\n<li>b.1.x</li></ul></li>\n<li>b.2</li></ul></li>\n<li>c</li></ul>\n<ol>\n<li>n1</li></ol>\n<p style="text-align:right">x &lt; y &amp; &quot;z&quot;</p>\n<table>\n<tr><td>A</td><td>B<br>C</td></tr>\n</table>',
     )
+  })
+
+  test('a table with merged cells: every text in its column, as text, Markdown and a web page', () => {
+    const cell = (text: string, colSpan = 1, rowSpan = 1) => ({ blocks: [para(text)], colSpan, rowSpan })
+    // A over two columns, B over two rows; a cell with what Markdown would read as marks
+    const t = { t: 'tbl', rows: [{ cells: [cell('A', 2), cell('B', 1, 2)] }, { cells: [cell('c'), cell('d')] }, { cells: [cell('e'), cell('*f* _g_ [h](i) <b> $1 | 2'), cell('j')] }] } as unknown as Block
+    expect(docxToText([t])).toBe('A\t\tB\nc\td\t\ne\t*f* _g_ [h](i) <b> $1 | 2\tj\n')
+    expect(docxToMarkdown([t])).toContain(
+      ['| A |   | B |', '| --- | --- | --- |', '| c | d |   |', String.raw`| e | \*f\* \_g\_ \[h\](i) \<b\> \$1 \| 2 | j |`].join('\n'),
+    )
+    expect(docxToHtml([t])).toContain('<tr><td colspan="2">A</td><td rowspan="2">B</td></tr>\n<tr><td>c</td><td>d</td></tr>')
   })
 
   test('run formatting: underline, strike, super / subscript, colors, line breaks; deleted text left out', () => {

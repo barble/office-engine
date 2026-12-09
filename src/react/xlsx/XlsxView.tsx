@@ -468,12 +468,25 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
       store.applied(res, meta)
       historyCleared()
       viewer.setDirty(true)
-      if (goTo !== undefined) setActive(Math.max(0, Math.min(goTo, meta.sheets.length - 1)))
+      if (goTo !== undefined) {
+        // the sheet to show: not a hidden one (the last of three deleted, the hidden second was shown, with no tab
+        // of its own): the nearest shown one, before it first
+        const at = Math.max(0, Math.min(goTo, meta.sheets.length - 1))
+        const shown = (i: number) => !!meta.sheets[i] && !meta.sheets[i].hidden
+        let to = at
+        for (let d = 1; !shown(to) && d < meta.sheets.length; d++) to = shown(at - d) ? at - d : shown(at + d) ? at + d : to
+        setActive(to)
+      }
       bump()
     } catch (e) {
       alertError(e)
       setNote((e as Error).message)
     }
+  }
+  /** the sheet whose tab is next to that of sheet `index`, on the left (-1) or the right (1): -1 when there is none */
+  const tabBeside = (index: number, dir: -1 | 1): number => {
+    for (let i = index + dir; i >= 0 && i < meta.sheets.length; i += dir) if (!meta.sheets[i].hidden) return i
+    return -1
   }
   /** renames sheet `index` to what was typed: an empty or taken name is refused with the reason, a name that is cut or changed says so */
   const renameSheet = (index: number, raw: string) => {
@@ -636,8 +649,9 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
           items={[
             { label: str.xlsx.renameSheet, run: () => setRenaming(tabMenu.index) },
             { label: str.xlsx.duplicateSheet, run: () => void bookOp({ op: 'duplicate', index: tabMenu.index }, tabMenu.index + 1) },
-            { label: str.xlsx.moveLeft, disabled: tabMenu.index === 0, run: () => void bookOp({ op: 'move', from: tabMenu.index, to: tabMenu.index - 1 }, tabMenu.index - 1) },
-            { label: str.xlsx.moveRight, disabled: tabMenu.index >= meta.sheets.length - 1, run: () => void bookOp({ op: 'move', from: tabMenu.index, to: tabMenu.index + 1 }, tabMenu.index + 1) },
+            // (to the other side of the tab next to it: over the hidden sheets between them, or nothing would be seen to move)
+            { label: str.xlsx.moveLeft, disabled: tabBeside(tabMenu.index, -1) < 0, run: () => void bookOp({ op: 'move', from: tabMenu.index, to: tabBeside(tabMenu.index, -1) }, tabBeside(tabMenu.index, -1)) },
+            { label: str.xlsx.moveRight, disabled: tabBeside(tabMenu.index, 1) < 0, run: () => void bookOp({ op: 'move', from: tabMenu.index, to: tabBeside(tabMenu.index, 1) }, tabBeside(tabMenu.index, 1)) },
             { label: str.xlsx.deleteSheet, disabled: meta.sheets.length <= 1, run: () => setDeleting(tabMenu.index) },
           ]}
         />
@@ -1817,7 +1831,23 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     return out
   }
 
+  /**
+   * The row or column a jump to `to` (from `from`) ends on: `to`, or when it is hidden the shown one nearest to it on
+   * the way there. (Ctrl+Down in a filtered list went to its last row, filtered out: what was typed next went into a
+   * cell that does not show.)
+   */
+  const shownOn = (axis: Axis, to: number, from: number): number => {
+    const back = to >= from ? -1 : 1
+    let i = to
+    while (axis.size(i) === 0 && i !== from && i + back >= 0 && i + back < axis.count) i += back
+    // (none on the way: the first one past it)
+    while (axis.size(i) === 0 && i - back >= 0 && i - back < axis.count) i -= back
+    return i
+  }
+
   const gotoCell = (r: number, c: number, extend: boolean) => {
+    r = shownOn(rowAxis, r, extend ? sel.fr : sel.ar)
+    c = shownOn(colAxis, c, extend ? sel.fc : sel.ac)
     if (extend) setSelState((p) => ({ ...p, fr: r, fc: c, whole: undefined }))
     else setSel({ ar: r, ac: c, fr: r, fc: c })
     scrollIntoView(r, c)
@@ -2216,7 +2246,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   /** the date (time) of now in the active cell */
   const stamp = (time: boolean) => {
     const d = new Date()
-    const serial = time ? (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400 : Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000) + 25569
+    // (a workbook that counts its days from 1904 is 1462 days behind one that counts from 1900: today, not a day four years on)
+    const serial = time ? (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400 : Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000) + 25569 - (meta.date1904 ? 1462 : 0)
     const at = { r0: act.r, c0: act.c, r1: act.r, c1: act.c }
     lastRun.current = (async () => {
       await run(client.call('xlsx.set', sheet, [{ r: act.r, c: act.c, input: String(serial) }]))

@@ -353,7 +353,8 @@ class SheetHandler implements SaxHandler {
         // (a height past Excel's largest: the largest, not the default)
         const ht = ooxmlCapped(a.ht, 0, MAX_ROW_HEIGHT_PT)
         const x = keep(a, ROW_KEEP)
-        if (hidden || ht !== undefined || x) this.d.rowAttrs.set(this.row, { ht, hidden: hidden || undefined, x })
+        const auto = ht !== undefined && a.customHeight !== '1' && a.customHeight !== 'true'
+        if (hidden || ht !== undefined || x) this.d.rowAttrs.set(this.row, { ht, ...(auto ? { auto } : {}), hidden: hidden || undefined, x })
         this.rowHasHt = hidden || ht !== undefined
         this.rowMaxPt = 0
         if (hidden) this.newSizes.push([this.row, 0])

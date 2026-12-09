@@ -166,6 +166,17 @@ function shiftMerges(ms: Merge[], axis: 'row' | 'col', at: number, delta: number
 }
 
 /**
+ * The last row / column in use after a shift. One inside the rows deleted is gone with them: the last is then the
+ * row before them (not `last + delta`, which left the rows from there to the deleted ones out of every whole-column
+ * reference and of the sheet's dimension).
+ */
+function shiftedLast(last: number, at: number, delta: number, limit: number): number {
+  const end = at - delta
+  const to = delta > 0 ? (last >= at ? last + delta : last) : last >= end ? last + delta : Math.min(last, at - 1)
+  return Math.min(limit - 1, Math.max(-1, to))
+}
+
+/**
  * Moves rows or columns; delta > 0 inserts at `at`, delta < 0 deletes -delta starting at `at`. What an insert pushes
  * past the last row / column is dropped (the caller checks `overflows` first). Returns the formulas of the other
  * sheets it rewrote: undoing puts them back.
@@ -178,7 +189,7 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
     if (delta > 0) d.rows.splice(at, 0, ...new Array<undefined>(delta).fill(undefined))
     else d.rows.splice(at, -delta)
     if (d.rows.length > MAX_ROWS) d.rows.length = MAX_ROWS
-    d.maxRow = Math.min(MAX_ROWS - 1, Math.max(-1, d.maxRow + (d.maxRow >= at ? delta : 0)))
+    d.maxRow = shiftedLast(d.maxRow, at, delta, MAX_ROWS)
     const attrs = new Map<number, RowAttrs>()
     for (const [r, v] of d.rowAttrs) {
       if (delta < 0 && r >= at && r < end) continue
@@ -206,7 +217,7 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
       }
       d.rows[r] = out.length ? out : undefined
     }
-    d.maxCol = Math.min(MAX_COL - 1, Math.max(-1, d.maxCol + (d.maxCol >= at ? delta : 0)))
+    d.maxCol = shiftedLast(d.maxCol, at, delta, MAX_COL)
     const cols: ColInfo[] = []
     for (const ci of d.colInfo) {
       let { min, max } = ci

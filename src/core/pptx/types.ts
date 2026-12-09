@@ -126,6 +126,11 @@ export interface SlideModel {
   h: number
   bg?: Fill
   els: SlideEl[]
+  /**
+   * The frame of each group of the slide, by its id (the `top` of what it holds), with its own rotation and flips:
+   * what moving or sizing the group changes. (What it holds is drawn where the group puts it, each element turned.)
+   */
+  groups?: Record<number, Box>
   notes?: string
   hidden?: boolean
   /** the text of its title placeholder */

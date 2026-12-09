@@ -1,5 +1,5 @@
 import { cssColor } from '../../core/color'
-import type { Block, Inline, Paragraph, RunStyle, Table } from '../../core/docx/types'
+import type { Block, Inline, Paragraph, RunStyle, Table, TableCell } from '../../core/docx/types'
 import { findMath, mathSource } from '../../core/math/scan'
 import { texMathml } from '../../core/math/tex'
 import { codeText } from '../../core/plainmerge'
@@ -20,12 +20,40 @@ const cellText = (blocks: Block[]) =>
     .replace(/\s+/g, ' ')
     .trim()
 
+/**
+ * The texts of a table, each in its column: a cell over several columns or rows has its text in the first of them,
+ * and the others are there, empty. (Left out, every cell after a merged one stood a column too far left.)
+ */
+function tableGrid(t: Table, text: (blocks: Block[]) => string): string[][] {
+  /** rows below the one being read that a cell above still covers, by column */
+  const covered: number[] = []
+  return t.rows.map((row) => {
+    const line: string[] = []
+    const under = () => {
+      while (covered[line.length] > 0) {
+        covered[line.length]--
+        line.push('')
+      }
+    }
+    for (const c of row.cells) {
+      under()
+      const at = line.length
+      const span = Math.max(1, c.colSpan || 1)
+      line.push(text(c.blocks))
+      for (let k = 1; k < span; k++) line.push('')
+      if (c.rowSpan > 1) for (let k = 0; k < span; k++) covered[at + k] = c.rowSpan - 1
+    }
+    under()
+    return line
+  })
+}
+
 /** Plain text: one line per paragraph, list markers kept, table cells separated by tabs. */
 export function docxToText(blocks: Block[]): string {
   const out: string[] = []
   for (const b of blocks) {
     if (b.t === 'p') out.push((b.marker ? b.marker.text + (b.marker.tab ? '\t' : ' ') : '') + plain(b.runs))
-    else if (b.t === 'tbl') for (const row of b.rows) out.push(row.cells.map((c) => cellText(c.blocks)).join('\t'))
+    else if (b.t === 'tbl') for (const row of tableGrid(b, cellText)) out.push(row.join('\t'))
   }
   return out.join('\n') + '\n'
 }
@@ -125,7 +153,8 @@ function mdInline(runs: Inline[], heading = false, images?: Pictures): string {
 }
 
 function mdTable(t: Table): string {
-  const rows = t.rows.map((r) => r.cells.map((c) => cellText(c.blocks).replace(/\|/g, '\\|') || ' '))
+  // (the text of a cell is text: its *, _, [ and < escaped as in a paragraph, a $ too, and the | that would end the cell)
+  const rows = tableGrid(t, (blocks) => mdEsc(cellText(blocks)).replace(/\u0003/g, '\\$').replace(/\|/g, '\\|')).map((r) => r.map((c) => c || ' '))
   if (!rows.length) return ''
   const n = Math.max(...rows.map((r) => r.length))
   const line = (r: string[]) => `| ${Array.from({ length: n }, (_, k) => r[k] ?? ' ').join(' | ')} |`
@@ -331,7 +360,8 @@ export function docxBodyHtml(blocks: Block[], images?: Pictures): string {
     endCode()
     if (b.t === 'tbl') {
       closeTo(0)
-      out.push(`<table>\n${b.rows.map((r) => `<tr>${r.cells.map((c) => `<td>${cellHtml(c.blocks, images)}</td>`).join('')}</tr>`).join('\n')}\n</table>`)
+      const span = (c: TableCell) => `${c.colSpan > 1 ? ` colspan="${c.colSpan}"` : ''}${c.rowSpan > 1 ? ` rowspan="${c.rowSpan}"` : ''}`
+      out.push(`<table>\n${b.rows.map((r) => `<tr>${r.cells.map((c) => `<td${span(c)}>${cellHtml(c.blocks, images)}</td>`).join('')}</tr>`).join('\n')}\n</table>`)
       continue
     }
     if (b.t !== 'p') continue

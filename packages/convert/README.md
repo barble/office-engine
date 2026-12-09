@@ -24,20 +24,20 @@ cat notes.md | office-convert - --name notes.md -t html -o - > notes.html
 office-convert serve -p 3000                    # the HTTP service
 ```
 
-| Option            | Default                                                    |
-|-------------------|------------------------------------------------------------|
-| `-t, --to`        | the Office format the file opens as (.doc → .docx, .csv → .xlsx) |
-| `-o, --out`       | next to each input; a file (one input, `-` for stdout) or a directory |
-| `--sheet`         | CSV / TSV: the sheet the file was saved on; an index or a name |
-| `--encoding`      | text files: a guess (UTF-8, UTF-16, Windows-1252…)         |
-| `-f, --force`     | existing files are not overwritten; an input never is, under any name |
-| `-j, --jobs`      | files at once: the number of CPUs                          |
-| `--timeout`       | 120 s per file (0: no limit)                               |
-| `--max-size`      | 100 MB per file                                            |
-| `--slides`        | PDF: every slide; `1-3,5` for those                        |
-| `--hidden`        | PDF: hidden slides are left out, also when `--slides` names them |
-| `--fonts`         | PDF: a font file or folder to set text in, before the system's (again for more) |
-| `--no-system-fonts` | PDF: the system's fonts are used                         |
+| Option              | Default                                                                         |
+| ------------------- | ------------------------------------------------------------------------------- |
+| `-t, --to`          | the Office format the file opens as (.doc → .docx, .csv → .xlsx)                |
+| `-o, --out`         | next to each input; a file (one input, `-` for stdout) or a directory           |
+| `--sheet`           | CSV / TSV: the sheet the file was saved on; its name, or its index from 0       |
+| `--encoding`        | text files: a guess (UTF-8, UTF-16, Windows-1252…)                              |
+| `-f, --force`       | existing files are not overwritten; an input never is, under any name           |
+| `-j, --jobs`        | files at once: the number of CPUs                                               |
+| `--timeout`         | 120 s per file (0: no limit)                                                    |
+| `--max-size`        | 100 MB per file                                                                 |
+| `--slides`          | PDF: every slide; `1-3,5` for those                                             |
+| `--hidden`          | PDF: hidden slides are left out, also when `--slides` names them                |
+| `--fonts`           | PDF: a font file or folder to set text in, before the system's (again for more) |
+| `--no-system-fonts` | PDF: the system's fonts are used                                                |
 
 The exit status is 1 when a file failed (the others are still written), 2 for a wrong command line.
 

@@ -4,6 +4,7 @@ import type { Block, DocxMeta, HFSetResult, Paragraph } from '../src/core/docx/t
 import { ZipArchive } from '../src/core/zip'
 import { BlobSource } from '../src/core/source'
 import { rebuildZip } from '../src/core/zipwrite'
+import { bareDocx } from './docx-builder'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
 const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
@@ -37,12 +38,40 @@ describe('documents without a section (no body sectPr)', () => {
     expect(re.meta.page.cols).toBe(2)
   })
 
+  test('one margin set: the section gets every margin, as Word needs them', async () => {
+    const { engine } = await open(await noSect())
+    await engine.call('docx.page', [{ mt: 36 }])
+    const xml = await mainXml((await engine.call('save', [])) as Blob)
+    const mar = /<w:pgMar\b[^>]*\/>/.exec(xml)![0]
+    expect(mar).toContain('w:top="720"')
+    for (const side of ['right', 'bottom', 'left', 'header', 'footer', 'gutter']) expect([side, new RegExp(` w:${side}="\\d+"`).test(mar)]).toEqual([side, true])
+  })
+
   test('a new header is still referenced', async () => {
     const { engine } = await open(await noSect())
     await engine.call('docx.hf', [{ parts: { header: [{ text: 'Hello' }] }, titlePg: true }])
     const re = await open((await engine.call('save', [])) as Blob)
     expect(lineOf(re.meta.header?.[0])).toBe('Hello')
     expect(re.meta.titlePg).toBe(true)
+  })
+})
+
+describe('page number fields', () => {
+  test('a field with switches, and SECTIONPAGES, are written as they were when their paragraph is edited', async () => {
+    const fld = (instr: string) => `<w:fldSimple w:instr=" ${instr} "><w:r><w:t>1</w:t></w:r></w:fldSimple>`
+    const complex = '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE  \\* roman  \\* MERGEFORMAT </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>i</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>'
+    const body = `<w:p><w:r><w:t>Page </w:t></w:r>${fld('PAGE \\* ROMAN')}<w:r><w:t> of </w:t></w:r>${fld('SECTIONPAGES')}<w:r><w:t>, </w:t></w:r>${complex}<w:r><w:t>, </w:t></w:r>${fld('NUMPAGES')}<w:r><w:t>, </w:t></w:r>${fld('PAGE \\* roman \\h DDEAUTO')}</w:p>`
+    const { engine, blocks } = await open(await bareDocx(body))
+    const p = blocks.find((b): b is Paragraph => b.t === 'p')!
+    expect(p.runs.filter((r) => r.t === 'field').map((r) => r.t === 'field' && [r.kind, r.instr])).toEqual([['PAGE', 'PAGE \\* ROMAN'], ['NUMPAGES', 'SECTIONPAGES'], ['PAGE', 'PAGE \\* roman \\* MERGEFORMAT'], ['NUMPAGES', undefined], ['PAGE', undefined]])
+    // a word typed at its start: the paragraph is written from the model
+    const first = p.runs[0] as Inline & { t: 'text' }
+    const edited: Paragraph = { ...p, edited: true, runs: [{ ...first, text: 'On page ' }, ...p.runs.slice(1)] }
+    await engine.call('docx.edit', [{ anchor: p.pid!, list: [paraSpec([edited])] }])
+    const xml = await mainXml((await engine.call('save', [])) as Blob)
+    expect([...xml.matchAll(/w:instr="([^"]*)"/g)].map((m) => m[1])).toEqual([' PAGE \\* ROMAN ', ' SECTIONPAGES ', ' PAGE \\* roman \\* MERGEFORMAT ', ' NUMPAGES ', ' PAGE '])
+    expect(xml).toContain('On page ')
+    expect(xml).not.toContain('DDEAUTO')
   })
 })
 

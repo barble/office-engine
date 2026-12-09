@@ -9,12 +9,13 @@ import { relOfType } from '../opc'
 import { cssFont } from '../fonts'
 import {
   clone, el, getAttr, isNode, kidOf, kidsOf, local, parseRaw, prefixOf, removeKids, rootEl, serialize, setAttr, setOrdered, walkOoxml,
-  escText, type RChild, type RNode,
+  escAttr, escText, type RChild, type RNode,
 } from '../raw'
 import type { Theme } from '../theme'
 import { DOCX_UNDERSTOOD, kid, parseXml, type XEl } from '../xml'
 import { Numbering } from './numbering'
 import { fixCommentMarks, markEnd, markStart, numbering as commentNumbering, writeDocxComments } from './comments'
+import { PAGE_FIELD } from './spec'
 import type { DocxDocument, GenRun } from './parser'
 import { fontName, HIGHLIGHT, readPPr, readRPr } from './styles'
 import type {
@@ -476,7 +477,7 @@ export async function setStyleLook(doc: DocxDocument, id: string, asked: StyleLo
 
 /** Finds (or creates in numbering.xml) a list definition of the given kind. */
 async function ensureList(doc: DocxDocument, kind: 'bullet' | 'number'): Promise<string> {
-  const found = doc.numbering.findList(kind)
+  const found = doc.numbering.findList(kind, (style) => doc.styles.para(style).ps.outline !== undefined)
   if (found) return found
   const rel = relOfType(doc.rels, 'numbering')
   const path = rel?.target ?? 'word/numbering.xml'
@@ -698,7 +699,9 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
         if (run.obj === 'field') {
           let rPr = baseRPr(undefined)
           if (run.set) applyRunSet((rPr ??= el(W + 'rPr')), run.set, W)
-          body += `<${W}fldSimple ${W}instr=" ${run.kind} ">${runXml(rPr, `<${W}t>1</${W}t>`)}</${W}fldSimple>`
+          // (the instruction of the file, when it is one of a page number: checked here too, a spec may come from a peer)
+          const instr = typeof run.instr === 'string' && PAGE_FIELD.test(run.instr) ? run.instr : run.kind
+          body += `<${W}fldSimple ${W}instr=" ${escAttr(instr)} ">${runXml(rPr, `<${W}t>1</${W}t>`)}</${W}fldSimple>`
           map.push({ d: run.set })
         } else if (run.obj === 'image') {
           body += imageRunXml(W, run.rid, run.w, run.h, run.name, run.alt)
@@ -991,6 +994,21 @@ function rawCells(tr: RNode): RNode[] {
   return out
 }
 
+/** the tables a cell holds (not those inside them), in the order the reader gives them (see `DocxParser.blocks`) */
+function rawTables(tc: RNode | undefined): RNode[] {
+  const out: RNode[] = []
+  const rec = (n: RNode | undefined) => {
+    for (const c of kidsOf(n)) {
+      const l = local(c.q)
+      if (l === 'tbl') out.push(c)
+      else if (l === 'sdt') rec(kidOf(c, 'sdtContent'))
+      else if (l === 'customXml' || l === 'ins' || l === 'smartTag' || l === 'sdtContent') rec(c)
+    }
+  }
+  rec(tc)
+  return out
+}
+
 /**
  * Regenerates a whole table from the editor model, reusing original row/cell properties. `paras` receives the XML each
  * paragraph of the cells is written as, in document order.
@@ -1063,11 +1081,24 @@ export async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec
       if (!cell) break
       const span = Math.max(1, Math.min(cell.colSpan, nCols - g))
       let content = ''
-      for (const p of cell.paras) {
+      // the tables of the file the cell holds, copied where they stand between its paragraphs
+      const kept = (at: number, last = false) => {
+        let xml = ''
+        for (const t of cell.tables ?? []) {
+          if (last ? t.at < at : t.at !== at) continue
+          const node = rawTables(rawCells(rows[t.src[0]] ?? ({ c: [] } as unknown as RNode))[t.src[1]])[t.src[2]]
+          if (node) xml += serialize(node)
+        }
+        return xml
+      }
+      for (const [k, p] of cell.paras.entries()) {
         const x = await paraXml(doc, p)
         paras.push({ spec: p, ...x })
-        content += x.xml
+        content += kept(k) + x.xml
       }
+      const after = kept(cell.paras.length, true)
+      // (a cell ends with a paragraph: Word does not open a file where one ends with a table)
+      if (after) content += `${after}<${W}p/>`
       out += `<${W}tc>${tcPrFor(cell.src, g, span, cell.rowSpan > 1 ? 'restart' : undefined, cell.shd, cell)}${content || `<${W}p/>`}</${W}tc>`
       if (cell.rowSpan > 1) cont[g] = { left: cell.rowSpan - 1, span, src: cell.src, cell }
       g += span
@@ -1212,8 +1243,11 @@ function applyPageSet(sect: RNode, set: PageSet, page: PageSetup) {
     setOrdered(sect, sz, 'pgSz', SECT_ORDER)
   }
   if (set.mt !== undefined || set.mr !== undefined || set.mb !== undefined || set.ml !== undefined) {
-    const mar = kidOf(sect, 'pgMar') ?? el(W + 'pgMar', { [W + 'header']: tw(page.header), [W + 'footer']: tw(page.footer), [W + 'gutter']: '0' })
+    // (a section that had no margins of its own gets all of them: Word does not open a file where one is missing)
+    const whole = { [W + 'top']: tw(page.mt), [W + 'right']: tw(page.mr), [W + 'bottom']: tw(page.mb), [W + 'left']: tw(page.ml), [W + 'header']: tw(page.header), [W + 'footer']: tw(page.footer), [W + 'gutter']: '0' }
+    const mar = kidOf(sect, 'pgMar') ?? el(W + 'pgMar', whole)
     for (const [k, v] of [['top', set.mt], ['right', set.mr], ['bottom', set.mb], ['left', set.ml]] as const) if (v !== undefined) setAttr(mar, W + k, tw(v))
+    for (const [k, v] of Object.entries(whole)) if (getAttr(mar, k) === undefined) setAttr(mar, k, v)
     setOrdered(sect, mar, 'pgMar', SECT_ORDER)
   }
   if (set.cols !== undefined || set.colGap !== undefined) {

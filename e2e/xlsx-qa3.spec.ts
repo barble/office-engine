@@ -1,5 +1,6 @@
 /** QA round 3 regressions of the spreadsheet editor */
 import { describe, expect, test } from 'bun:test'
+import { book, rows } from '../test/xlsx-builder'
 import { useBrowser, viewer, xlsxSheet, type Viewer } from './harness'
 
 useBrowser()
@@ -109,6 +110,48 @@ describe('QA 3: what cannot be undone says so', () => {
     await v.page.waitForTimeout(300)
     expect(await tabs()).toEqual(before.slice(0, -1))
     expect([await undo.isDisabled(), await redo.isDisabled()]).toEqual([true, true])
+    expect(v.errors).toEqual([])
+  })
+})
+
+describe('sheets next to a hidden one', () => {
+  const open3 = async () => {
+    const sheet = (name: string, state?: string) => ({ name, rows: rows([[`on ${name}`]]), state })
+    const blob = await book({ sheets: [sheet('First'), sheet('Secret', 'hidden'), sheet('Last')] })
+    const b64 = Buffer.from(await blob.arrayBuffer()).toString('base64')
+    const v = await viewer({ src: `data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,${b64}`, name: 'three.xlsx', editable: true, onSave: true })
+    await v.page.locator('.de-ebar').waitFor()
+    return v
+  }
+  const tabs = (v: Viewer) => v.page.locator('.de-tab[role=tab]').allInnerTexts()
+  const current = (v: Viewer) => v.page.locator('.de-tab[role=tab][aria-selected=true]').allInnerTexts()
+
+  test('the last sheet deleted: the sheet shown is the one before the hidden one, not the hidden one', async () => {
+    const v = await open3()
+    const last = v.page.locator('.de-tab[role=tab]').last()
+    await last.click()
+    await v.waitShown('A1', 'on Last')
+    await last.click({ button: 'right' })
+    await v.page.locator('.de-ctx [role=menuitem]', { hasText: 'Delete sheet' }).click()
+    await v.page.locator('[role=alertdialog] button', { hasText: 'Delete' }).click()
+    // (the hidden sheet was shown, and no tab was the current one)
+    await v.waitShown('A1', 'on First')
+    expect(await tabs(v)).toEqual(['First'])
+    expect(await current(v)).toEqual(['First'])
+    expect(v.errors).toEqual([])
+  })
+
+  test('a tab moved left goes to the other side of the tab beside it, over the hidden sheet between them', async () => {
+    const v = await open3()
+    const last = v.page.locator('.de-tab[role=tab]').last()
+    await last.click({ button: 'right' })
+    await v.page.locator('.de-ctx [role=menuitem]', { hasText: 'Move left' }).click()
+    await v.page.waitForFunction(() => [...document.querySelectorAll('.de-tab[role=tab]')].map((t) => (t as HTMLElement).innerText.trim()).join() === 'Last,First')
+    expect(await current(v)).toEqual(['Last'])
+    await v.waitShown('A1', 'on Last')
+    // the first tab has nothing to its left
+    await v.page.locator('.de-tab[role=tab]').first().click({ button: 'right' })
+    expect(await v.page.locator('.de-ctx [role=menuitem]', { hasText: 'Move left' }).isDisabled()).toBe(true)
     expect(v.errors).toEqual([])
   })
 })
