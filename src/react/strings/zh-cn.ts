@@ -198,6 +198,7 @@ export const zhCn: Strings = {
     center: '居中',
     alignRight: '右对齐',
     justify: '两端对齐',
+    alignDistribute: '分散对齐',
     bullets: '项目符号',
     numbers: '编号',
     indentLess: '减少缩进',

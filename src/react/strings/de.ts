@@ -194,6 +194,7 @@ export const de: Strings = {
     center: 'Zentriert',
     alignRight: 'Rechtsbündig',
     justify: 'Blocksatz',
+    alignDistribute: 'Verteilt',
     bullets: 'Aufzählungszeichen',
     numbers: 'Nummerierung',
     indentLess: 'Einzug verkleinern',

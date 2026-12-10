@@ -202,6 +202,7 @@ export const en = {
     center: 'Center',
     alignRight: 'Align right',
     justify: 'Justify',
+    alignDistribute: 'Distribute',
     bullets: 'Bulleted list',
     numbers: 'Numbered list',
     indentLess: 'Decrease indent',
