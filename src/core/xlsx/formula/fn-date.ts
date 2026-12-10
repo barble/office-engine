@@ -22,9 +22,13 @@ function addMonths(start: number, months: number, eom: boolean): number {
   const m = (total % 12) + 1
   const d = eom ? daysInMonth(y, m) : Math.min(p.d, daysInMonth(y, m))
   const s = ymdToSerial(y, m, d)
-  if (s < 0) throw ERR.NUM
+  // (past 31/12/9999 there is no date: EDATE(2958465, 1) gave a serial no cell can show)
+  if (s < 0 || s > lastDay()) throw ERR.NUM
   return s
 }
+
+/** the serial of 31/12/9999, the last date (of the workbook's calendar, 1900 or 1904) */
+const lastDay = () => ymdToSerial(9999, 12, 31)
 
 const WEEKDAY_START: Record<number, [number, number]> = {
   // type: [day the week starts on (0=Sun), number of the first day]
@@ -96,7 +100,7 @@ export const DATE: Record<string, FnDef> = {
     if (yy >= 0 && yy < 1900) yy += 1900
     if (yy < 0 || yy > 9999) throw ERR.NUM
     const s = ymdToSerial(yy, Math.trunc(num(m)), Math.trunc(num(d)))
-    if (s < 0) throw ERR.NUM
+    if (s < 0 || s > lastDay()) throw ERR.NUM
     return s
   }),
   TIME: S(3, 3, ([h, m, s]) => {

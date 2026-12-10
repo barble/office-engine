@@ -3,7 +3,7 @@
  * HTML-like labels (as text). Laid out by the layered layout, like `dot`.
  * https://graphviz.org/doc/info/lang.html
  */
-import { GraphBuilder, renderGraph, type Dir, type GEdge, type GNode, type Graph, type Head, type NodeStyle, type Rendered, type Section, type Shape } from './graph'
+import { GraphBuilder, MAX_EDGES, renderGraph, tooLarge, type Dir, type GEdge, type GNode, type Graph, type Head, type NodeStyle, type Rendered, type Section, type Shape } from './graph'
 import { color, DiagramError, labelText } from './svg'
 import { dict } from '../dict'
 
@@ -54,6 +54,10 @@ function tokenize(src: string): Tok[] {
       while (i < n && src[i] !== '"') {
         if (src[i] === '\\' && src[i + 1] === '"') {
           v += '"'
+          i += 2
+        } else if (src[i] === '\\' && src[i + 1] === '\\') {
+          // an escaped backslash, kept as written: the quote after `"C:\\"` ends the string
+          v += '\\\\'
           i += 2
         } else if (src[i] === '\\' && src[i + 1] === '\n') i += 2
         else v += src[i++]
@@ -337,7 +341,11 @@ export function parseDot(src: string): Graph[] {
           continue
         }
         const attrs = { ...scope.edge, ...a }
-        for (let k = 0; k + 1 < ends.length; k++) for (const from of ends[k]) for (const to of ends[k + 1]) edges.push({ e: { from, to }, attrs })
+        for (let k = 0; k + 1 < ends.length; k++) for (const from of ends[k]) for (const to of ends[k + 1]) {
+          // `{a b …} -> {c d …}` is an edge from each to each: billions from a short line. (A strict graph keeps one
+          // of the edges between two nodes: more are read than are drawn.)
+          if (edges.push({ e: { from, to }, attrs }) > 8 * MAX_EDGES) throw tooLarge(nodeAttrs.size, edges.length)
+        }
       }
     }
     const setGraph = (scope: Scope, a: Record<string, string>) => {

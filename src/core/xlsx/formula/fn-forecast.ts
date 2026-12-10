@@ -7,7 +7,7 @@ import { serialToYmd } from './dates'
 import { A, type Ev, type FnDef } from './fn'
 import { normInv } from './special'
 import { ERR, FormulaError, type Value } from './types'
-import { num, UnionV, type Val } from './values'
+import { maxOf, minOf, num, UnionV, type Val } from './values'
 
 interface Series {
   /** the values at every step, the missing ones filled in */
@@ -36,13 +36,13 @@ const AGG: Record<number, (xs: number[]) => number> = {
   1: (xs) => xs.reduce((s, x) => s + x, 0) / xs.length,
   2: (xs) => xs.length,
   3: (xs) => xs.length,
-  4: (xs) => Math.max(...xs),
+  4: maxOf,
   5: (xs) => {
     const s = [...xs].sort((a, b) => a - b)
     const h = s.length >> 1
     return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2
   },
-  6: (xs) => Math.min(...xs),
+  6: minOf,
   7: (xs) => xs.reduce((s, x) => s + x, 0),
 }
 
@@ -78,6 +78,8 @@ function series(values: Val, timeline: Val, ev: Ev, completion: number, aggregat
   let step = Infinity
   for (let i = 1; i < times.length; i++) step = Math.min(step, times[i] - times[i - 1])
   const n = Math.round((times[times.length - 1] - times[0]) / step) + 1
+  // up to 30 % of the points may be missing (known before the timeline is laid out: two times far apart ask for 1e9 points)
+  if (!(n - times.length <= 0.3 * n)) throw ERR.NUM
   const y = new Array<number>(n).fill(NaN)
   for (let i = 0; i < times.length; i++) {
     const k = (times[i] - times[0]) / step
@@ -85,9 +87,6 @@ function series(values: Val, timeline: Val, ev: Ev, completion: number, aggregat
     if (Math.abs(k - Math.round(k)) > 1e-6) throw ERR.NUM
     y[Math.round(k)] = agg(groups[i])
   }
-  // up to 30 % of the points may be missing
-  const missing = y.filter(Number.isNaN).length
-  if (missing > 0.3 * n) throw ERR.NUM
   for (let i = 0; i < n; i++) {
     if (!Number.isNaN(y[i])) continue
     if (completion === 0) y[i] = 0

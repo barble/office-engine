@@ -39,8 +39,7 @@ const dialog = (v: Viewer) => v.page.locator('.de-dialog')
 /** the cell is selected and what the worker says of it is in: its button shows, or not */
 const select = async (v: Viewer, ref: string) => {
   await v.clickCell(ref)
-  await v.page.waitForFunction((r) => document.querySelector('.de-fx-ref')?.textContent === r, ref)
-  await v.page.waitForTimeout(300)
+  await v.page.waitForFunction((r) => (document.querySelector('.de-fx') as HTMLElement | null)?.dataset.shown === r, ref, { timeout: 10_000 })
 }
 
 describe('xlsx: data validation', () => {

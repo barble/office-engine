@@ -162,6 +162,25 @@ describe('xlsx: filter', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('Ctrl+Down and Ctrl+End in a filtered list end on a row that shows, not on the last row, filtered out', async () => {
+    const v = await open({ tail: FILE, hidden: [3, 5, 6, 7] })
+    await button(v, 1).waitFor()
+    const at = () => v.page.locator('.de-fx-ref').innerText()
+    await v.clickCell('A1')
+    await v.page.keyboard.press('ControlOrMeta+ArrowDown')
+    // (it was A7: Plum, which the filter hides)
+    await v.page.waitForFunction(() => document.querySelector('.de-fx-ref')?.textContent !== 'A1')
+    expect(await at()).toBe('A4')
+    await v.page.keyboard.press('ControlOrMeta+End')
+    await v.page.waitForFunction(() => document.querySelector('.de-fx-ref')?.textContent !== 'A4')
+    expect(await at()).toBe('C4')
+    // what is typed goes into the cell that shows
+    await v.page.keyboard.type('41')
+    await v.page.keyboard.press('Enter')
+    await v.waitShown('C4', '41')
+    expect(v.errors).toEqual([])
+  })
+
   test('rows deleted from a filtered selection are those it shows', async () => {
     const v = await open({ tail: FILE, hidden: [3, 5, 6, 7] })
     await button(v, 1).waitFor()

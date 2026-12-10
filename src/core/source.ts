@@ -112,7 +112,14 @@ export class HttpRangeSource implements ByteSource {
   }
 
   static async open(url: string, opts: HttpSourceOptions = {}): Promise<ByteSource> {
-    const name = decodeURIComponent(url.split(/[?#]/)[0].split('/').pop() || '') || undefined
+    const last = url.split(/[?#]/)[0].split('/').pop() || ''
+    // (a name with a % that is no escape, "100%.docx", is the name as written: it threw, and the file did not open)
+    let name: string | undefined
+    try {
+      name = decodeURIComponent(last) || undefined
+    } catch {
+      name = last || undefined
+    }
     const init: RequestInit = { headers: { ...opts.headers }, credentials: opts.credentials, signal: opts.signal }
     let size = -1
     try {
@@ -141,7 +148,26 @@ export class HttpRangeSource implements ByteSource {
     return new BlobSource(await readWithProgress(res, opts.onProgress), name)
   }
 
+  /**
+   * The bytes [start, endExcl). An answer cut short (a proxy, a connection that dropped) is asked for again from where
+   * it ended, as the stream does: its missing end was read as zeros.
+   */
   private async fetchRange(start: number, endExcl: number): Promise<Uint8Array> {
+    const first = await this.fetchOnce(start, endExcl)
+    if (first.length >= endExcl - start) return first
+    const out = new Uint8Array(endExcl - start)
+    out.set(first)
+    for (let at = start + first.length; at < endExcl; ) {
+      const got = await this.fetchOnce(at, endExcl)
+      if (!got.length) throw new Error(`The answer ended early (range ${at}-${endExcl - 1})`)
+      const n = Math.min(got.length, endExcl - at)
+      out.set(got.subarray(0, n), at - start)
+      at += n
+    }
+    return out
+  }
+
+  private async fetchOnce(start: number, endExcl: number): Promise<Uint8Array> {
     const res = await fetch(this.url, {
       headers: { ...this.opts.headers, Range: `bytes=${start}-${endExcl - 1}` },
       credentials: this.opts.credentials,
@@ -160,14 +186,22 @@ export class HttpRangeSource implements ByteSource {
       if (runStart < 0) return
       const a = runStart
       const b = endBlock
-      const p = this.fetchRange(a * this.blockSize, Math.min((b + 1) * this.blockSize, this.size)).then((buf) => {
-        for (let k = a; k <= b; k++) {
-          const off = (k - a) * this.blockSize
-          this.cache.set(k, buf.subarray(off, Math.min(off + this.blockSize, buf.length)))
-          this.inflight.delete(k)
-        }
-        this.evict()
-      })
+      const p = this.fetchRange(a * this.blockSize, Math.min((b + 1) * this.blockSize, this.size)).then(
+        (buf) => {
+          for (let k = a; k <= b; k++) {
+            const off = (k - a) * this.blockSize
+            this.cache.set(k, buf.subarray(off, Math.min(off + this.blockSize, buf.length)))
+            this.inflight.delete(k)
+          }
+          this.evict()
+        },
+        (e) => {
+          // a request that failed is not remembered: the next read asks again (it was given the failure for good,
+          // after the network came back too)
+          for (let k = a; k <= b; k++) if (this.inflight.get(k) === p) this.inflight.delete(k)
+          throw e
+        },
+      )
       for (let k = a; k <= b; k++) this.inflight.set(k, p)
       waits.push(p)
       runStart = -1

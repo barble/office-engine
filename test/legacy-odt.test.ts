@@ -618,10 +618,9 @@ describe('OpenDocument text → DOCX', () => {
   })
 
   test('damaged and hostile input fails cleanly or stays bounded', async () => {
-    // a package without office:text
-    const noText = await odt({ body: '' })
-    const broken = new TextDecoder().decode(noText)
-    expect(broken.length).toBeGreaterThan(0)
+    // a package without office:text (it was turned into a string, and its length checked)
+    const noText = await writeZip(new Map([['mimetype', 'application/vnd.oasis.opendocument.text'], ['content.xml', `<office:document-content ${NS}><office:body/></office:document-content>`]]), 'application/vnd.oasis.opendocument.text')
+    await expect(open(new Uint8Array(await noText.arrayBuffer()))).rejects.toThrow(/OpenDocument text/)
     const spreadsheet = await writeZip(
       new Map([
         ['mimetype', 'application/vnd.oasis.opendocument.text'],

@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import { cellFormat } from '../edit/format'
+import { isDateFormat } from '../../core/xlsx/numfmt'
 import type { BorderKind, FmtPatch } from '../../core/xlsx/types'
 import { MOD } from '../common/ContextMenu'
 import { EditorBar } from '../common/Slots'
@@ -72,13 +73,25 @@ const FUNCS = ['SUM', 'AVERAGE', 'COUNT', 'MAX', 'MIN']
 
 export type MergeMode = 'all' | 'across' | 'down' | 'unmerge'
 
-/** number format with one decimal place more / less (Google Sheets .0 / .00 buttons) */
-function decimals(fmt: string, d: number): string {
+/**
+ * Number format with one decimal place more / less (Google Sheets .0 / .00 buttons), in each of its sections. A date
+ * or a time is left as it is (it became `0.0`, the date shown as its serial number).
+ */
+export function decimals(fmt: string, d: number): string {
+  if (isDateFormat(fmt)) return fmt
   const base = fmt === 'General' || fmt === '@' ? '0' : fmt
-  const m = /0(\.0*)?/.exec(base)
-  if (!m) return d > 0 ? '0.0' : '0'
-  const n = Math.max(0, (m[1] ? m[1].length - 1 : 0) + d)
-  return base.slice(0, m.index) + '0' + (n ? '.' + '0'.repeat(n) : '') + base.slice(m.index + m[0].length)
+  const one = (sec: string) => {
+    const m = /0(\.0*)?/.exec(sec)
+    if (!m) return null
+    const n = Math.max(0, (m[1] ? m[1].length - 1 : 0) + d)
+    return sec.slice(0, m.index) + '0' + (n ? '.' + '0'.repeat(n) : '') + sec.slice(m.index + m[0].length)
+  }
+  // (the sections, split at the semicolons outside quotes and brackets)
+  const sections = base.match(/(?:"[^"]*"|\[[^\]]*\]|\\.|[^;"\[\\])+|(?<=;)(?=;|$)|^(?=;)/g) ?? [base]
+  const out = sections.map(one)
+  // no digit to change in any section (text, `@`): a number format
+  if (out.every((x) => x === null)) return d > 0 ? '0.0' : '0'
+  return out.map((x, i) => x ?? sections[i]).join(';')
 }
 
 const CUSTOM = '\u0000custom'

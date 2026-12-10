@@ -66,7 +66,7 @@ export function choose(n: number, k: number): number {
   if (k < 0 || k > n) return 0
   k = Math.min(k, n - k)
   let r = 1
-  for (let i = 1; i <= k; i++) r = (r * (n - k + i)) / i
+  for (let i = 1; i <= k && r !== Infinity; i++) r = (r * (n - k + i)) / i
   return Math.round(r) === r || r > 2 ** 53 ? r : Math.round(r)
 }
 

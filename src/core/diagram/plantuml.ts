@@ -8,29 +8,81 @@ import { parseDot } from './dot'
 import { GraphBuilder, type GEdge, type Head, type Rendered, type Section, type Shape } from './graph'
 import { renderModel, type Model } from './model'
 import { SequenceBuilder, type MsgHead, type PKind } from './sequence'
-import { color, DiagramError, labelText } from './svg'
+import { color, DiagramError, labelText, withoutTags } from './svg'
 import { dict } from '../dict'
 
 /** the diagrams of a file: the text of each @startX … @endX block (the whole text when there is none) */
 export function plantUmlBlocks(src: string): { kind: string; lines: string[] }[] {
   const text = src.replace(/^﻿/, '').replace(/\r\n?/g, '\n')
   const out: { kind: string; lines: string[] }[] = []
-  const re = /^[ \t]*@start(\w+)[^\n]*\n([\s\S]*?)^[ \t]*@end\1\b/gm
-  let m: RegExpExecArray | null
-  while ((m = re.exec(text))) out.push({ kind: m[1].toLowerCase(), lines: m[2].split('\n') })
+  const lines = text.split('\n')
+  // Read line by line: the pattern `@start(\w+)…[\s\S]*?@end\1` reads on to the end of the text from every
+  // @start that no @end closes (20 000 of them took seconds, 200 000 would take minutes). As it did, a block is of
+  // the longest beginning of its word that an @end below names (`@startumlx … @enduml` is a block of uml).
+  const ends = new Map<string, number[]>()
+  for (const [k, l] of lines.entries()) {
+    const word = /^[ \t]*@end(\w+)/.exec(l)?.[1]
+    if (!word) continue
+    const at = ends.get(word)
+    if (at) at.push(k)
+    else ends.set(word, [k])
+  }
+  const lengths = [...new Set([...ends.keys()].map((w) => w.length))].sort((a, b) => b - a)
+  /** the first of the lines (in order) after line `i` */
+  const after = (at: number[] | undefined, i: number): number => {
+    if (!at || at[at.length - 1] <= i) return -1
+    let lo = 0
+    let hi = at.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (at[mid] > i) hi = mid
+      else lo = mid + 1
+    }
+    return at[lo]
+  }
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const word = /^[ \t]*@start(\w+)/.exec(lines[i])?.[1]
+    if (!word) continue
+    for (const len of lengths) {
+      if (len > word.length) continue
+      const end = after(ends.get(word.slice(0, len)), i)
+      if (end < 0) continue
+      // (as the text between the two lines splits: an empty line after its last)
+      out.push({ kind: word.slice(0, len).toLowerCase(), lines: [...lines.slice(i + 1, end), ''] })
+      i = end
+      break
+    }
+  }
   if (!out.length) out.push({ kind: 'uml', lines: text.split('\n') })
   return out
 }
 
 export function parsePlantUml(src: string): Model[] {
-  return plantUmlBlocks(src).map(({ kind, lines }) => parseBlock(kind, lines))
+  const blocks = plantUmlBlocks(src)
+  let size = 0
+  for (const b of blocks) if (b.kind !== 'dot') for (const l of b.lines) size += l.length + 1
+  if (size > MAX_TEXT) throw new DiagramError('The diagram is too large to draw')
+  return blocks.map(({ kind, lines }) => parseBlock(kind, lines))
 }
 
 export const renderPlantUml = (src: string): Rendered[] => parsePlantUml(src).map(renderModel)
 
+/**
+ * How long a PlantUML text, and one line of it, may be. The lines are read with patterns, many of which take the
+ * square of a long run of spaces or dashes to say it is not theirs: a megabyte on one line kept the worker for hours.
+ */
+const MAX_TEXT = 500_000
+const MAX_LINE = 4000
+const tooLong = (line: string) => new DiagramError(`PlantUML: a line is too long to read (${line.length} characters, ${MAX_LINE} at most): “${line.trim().slice(0, 40)}…”`)
+const checked = (lines: string[]): string[] => {
+  for (const l of lines) if (l.length > MAX_LINE) throw tooLong(l)
+  return lines
+}
+
 function parseBlock(kind: string, raw: string[]): Model {
+  // (DOT is read character by character, and written on one line as often as not)
   if (kind === 'dot') return { t: 'graph', graph: parseDot(raw.join('\n'))[0] }
-  const { lines, title, dir } = clean(preprocess(raw))
+  const { lines, title, dir } = clean(checked(preprocess(checked(raw))))
   // kinds PlantUML writes inside @startuml: they would otherwise be read as a description diagram and come out empty or bogus
   const inner =
     lines.find((l) => /^(nwdiag|blockdiag|actdiag|packetdiag|rackdiag|seqdiag)\s*\{/.test(l))?.match(/^\w+/)?.[0] ??
@@ -77,6 +129,9 @@ function nameAlias(rest: string): { id: string; label: string } {
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
+/** characters the definitions of a text may put into it, in all */
+const MAX_EXPANDED = 2_000_000
+
 /** `!define`, `!$var`, `!undef`, `!if` / `!ifdef` / `!ifndef` / `!else` / `!endif`: expanded in place (other `!` lines are left for `clean`) */
 function preprocess(raw: string[]): string[] {
   if (!raw.some((l) => l.trimStart().startsWith('!'))) return raw
@@ -84,16 +139,30 @@ function preprocess(raw: string[]): string[] {
   const stack: { on: boolean; taken: boolean }[] = []
   const out: string[] = []
   const unq = (v: string) => v.trim().replace(/^(["'])(.*)\1$/, '$2')
+  // the names defined, as one pattern: made again after a definition, not for every line
+  let names: RegExp | null = null
+  const define = (name: string, d: { params?: string[]; body: string }) => {
+    defs.set(name, d)
+    names = null
+  }
+  // What the definitions put into the text, in all: a name that stands for a thousand of another, four deep, is a
+  // text of 10^12 characters from a few lines.
+  let made = 0
+  const put = (text: string) => {
+    made += text.length
+    if (made > MAX_EXPANDED) throw new DiagramError('PlantUML: the text its definitions make is too large to draw')
+    return text
+  }
   const expand = (t: string): string => {
     for (let pass = 0; pass < 4 && defs.size; pass++) {
-      const names = [...defs.keys()].sort((a, b) => b.length - a.length).map(esc)
+      names ??= new RegExp(`(?<![\\w$])(${[...defs.keys()].sort((a, b) => b.length - a.length).map(esc).join('|')})(?![\\w])(\\([^)]*\\))?`, 'g')
       const before = t
-      t = t.replace(new RegExp(`(?<![\\w$])(${names.join('|')})(?![\\w])(\\([^)]*\\))?`, 'g'), (all, name: string, args?: string) => {
+      t = t.replace(names, (all, name: string, args?: string) => {
         const d = defs.get(name)!
-        if (!d.params) return d.body + (args ?? '')
+        if (!d.params) return put(d.body + (args ?? ''))
         if (!args) return all
         const vals = args.slice(1, -1).split(',').map((x) => unq(x))
-        return d.params.reduce((b, p, k) => b.replace(new RegExp(`(?<![\\w$])${esc(p)}(?!\\w)`, 'g'), () => vals[k] ?? ''), d.body)
+        return put(d.params.reduce((b, p, k) => b.replace(new RegExp(`(?<![\\w$])${esc(p)}(?!\\w)`, 'g'), () => vals[k] ?? ''), d.body))
       })
       if (t === before) break
     }
@@ -143,26 +212,30 @@ function preprocess(raw: string[]): string[] {
     } else if (/^!endif\b/i.test(t)) stack.pop()
     else if (!on()) continue
     else if ((m = /^!(\$[\w]+)\s*(\?)?=\s*(.*)$/.exec(t))) {
-      if (!m[2] || !defs.has(m[1])) defs.set(m[1], { body: unq(expand(m[3])) })
-    } else if ((m = /^!define\s+(\w+)\(([^)]*)\)\s*(.*)$/i.exec(t))) defs.set(m[1], { params: m[2].split(',').map((x) => x.trim()).filter(Boolean), body: m[3] })
-    else if ((m = /^!define\s+(\w+)\s*(.*)$/i.exec(t))) defs.set(m[1], { body: m[2] })
-    else if ((m = /^!undef\s+(\S+)/i.exec(t))) defs.delete(m[1])
+      if (!m[2] || !defs.has(m[1])) define(m[1], { body: unq(expand(m[3])) })
+    } else if ((m = /^!define\s+(\w+)\(([^)]*)\)\s*(.*)$/i.exec(t))) define(m[1], { params: m[2].split(',').map((x) => x.trim()).filter(Boolean), body: m[3] })
+    else if ((m = /^!define\s+(\w+)\s*(.*)$/i.exec(t))) define(m[1], { body: m[2] })
+    else if ((m = /^!undef\s+(\S+)/i.exec(t))) {
+      defs.delete(m[1])
+      names = null
+    }
     else out.push(line)
   }
   return out
 }
 
+const CREOLE_TAG = /^<\/?(?:b|i|u|s|font|color|size|back|code|plain|strike|w|sub|sup)\b/i
+
 /** creole / HTML markup out of a label */
 export function pText(s: string): string {
-  return labelText(
+  const text = withoutTags(
     s
       .trim()
       .replace(/^"(.*)"$/s, '$1')
-      .replace(/\*\*(.+?)\*\*|\/\/(.+?)\/\/|""(.+?)""|__(.+?)__|~~(.+?)~~|--(.+?)--/g, (...m) => m.slice(1, 7).find((x) => x !== undefined) ?? '')
-      .replace(/<\/?(?:b|i|u|s|font|color|size|back|code|plain|strike|w|sub|sup)\b[^>]*>/gi, '')
-      .replace(/<&[\w-]+>/g, '')
-      .replace(/\\t/g, '  '),
+      .replace(/\*\*(.+?)\*\*|\/\/(.+?)\/\/|""(.+?)""|__(.+?)__|~~(.+?)~~|--(.+?)--/g, (...m) => m.slice(1, 7).find((x) => x !== undefined) ?? ''),
+    CREOLE_TAG,
   )
+  return labelText(text.replace(/<&[\w-]+>/g, '').replace(/\\t/g, '  '))
 }
 
 /** comments, skinparams, legends, headers out; the title and the direction */
@@ -347,7 +420,10 @@ function sequence(lines: string[]) {
   return b.s
 }
 
-const ARROW = /^(\[|\]|[\w.$À-￿]+|"[^"]+")?\s*(<<?|[\\/]{1,2})?(-{1,2}|\.{1,2})(?:\[[^\]]*\])?(-?)(>>?|[\\/]{1,2})?\s*([ox])?\s*(\[|\]|[\w.$À-￿]+|"[^"]+")?\s*(\+\+|--|\*\*|!!)?\s*(?::\s*(.*))?$/u
+// In the patterns of this file, a part that may be absent takes the white space before it: `(?:\s*x)?(?:\s*y)?\s*$`,
+// not `\s*(x)?\s*(y)?$`. Written the second way, a run of spaces is shared out between the `\s*` in every way there
+// is before the line is given up: with five of them, a line of 800 spaces took half a minute.
+const ARROW = /^(\[|\]|[\w.$À-￿]+|"[^"]+")?\s*(<<?|[\\/]{1,2})?(-{1,2}|\.{1,2})(?:\[[^\]]*\])?(-?)(>>?|[\\/]{1,2})?(?:\s*([ox]))?(?:\s*(\[|\]|[\w.$À-￿]+|"[^"]+"))?(?:\s*(\+\+|--|\*\*|!!))?(?:\s*:\s*(.*))?\s*$/u
 
 function seqMessage(l: string) {
   // "o->", "x<-": lost / found markers before the arrow
@@ -390,9 +466,14 @@ const MARKS: Record<string, Head> = dict({
   '{': 'many', '}': 'many', '>>': 'open', '<<': 'open', '|o': 'zero-one', 'o|': 'zero-one', '||': 'one', '}o': 'zero-many', 'o{': 'zero-many', '}|': 'one-many', '|{': 'one-many',
 })
 
-const END = String.raw`\[\*\]|\[[^\]]+\]|\([^)]*\)|:[^:]+:|"[^"]+"|\(\)\s*"[^"]+"|\(\)\s*[\w.]+|[\w.$À-￿-]+`
+/**
+ * An end of a link. A name may have dashes and dots inside, not at its ends: those are the line's (`A--B` is A and
+ * B, not `A-` and B), and a run of dashes is not shared out between two names and the line in every way there is.
+ */
+const NAME = String.raw`[\w$À-￿](?:[\w.$À-￿-]*[\w$À-￿])?`
+const END = String.raw`\[\*\]|\[[^\]]+\]|\([^)]*\)|:[^:]+:|"[^"]+"|\(\)\s*"[^"]+"|\(\)\s*\w(?:[\w.]*\w)?|${NAME}`
 const LINK = new RegExp(
-  String.raw`^(${END})\s*(?:"([^"]*)"\s*)?((?:<\||<<|\}o|\}\||\|o|\|\||[<*o#x+^}])?)([-.=~]+)(?:\[([^\]]*)\])?((?:up|down|left|right|u|d|l|r|le|ri|do)?)([-.=~]*)(?:\[([^\]]*)\])?((?:\|>|>>|o\{|\|\{|o\||\|\||[>*#+^{]|[ox](?=\s|\[|\(|"|:|$))?)\s*(?:"([^"]*)"\s*)?(${END})\s*(?::\s*(.*))?$`,
+  String.raw`^(${END})(?:\s*"([^"]*)")?\s*((?:<\||<<|\}o|\}\||\|o|\|\||[<*o#x+^}])?)([-.=~]+)(?:\[([^\]]*)\])?((?:up|down|left|right|u|d|l|r|le|ri|do)?)([-.=~]*)(?:\[([^\]]*)\])?((?:\|>|>>|o\{|\|\{|o\||\|\||[>*#+^{]|[ox](?=\s|\[|\(|"|:|$))?)(?:\s*"([^"]*)")?\s*(${END})\s*(?::\s*(.*))?$`,
   'u',
 )
 
@@ -457,7 +538,7 @@ function description(lines: string[], dir?: 'LR' | 'TB') {
       continue
     }
     // note
-    if ((m = /^note\s+(left|right|top|bottom)(?:\s+of)?\s+(\S+?)\s*(?:#\w+)?\s*(?::\s*(.*))?$/i.exec(l))) {
+    if ((m = /^note\s+(left|right|top|bottom)(?:\s+of)?\s+(\S+?)(?:\s*#\w+)?(?:\s*:\s*(.*))?\s*$/i.exec(l))) {
       const target = element(m[2])
       const nid = `__note${notes++}`
       if (m[3] !== undefined) {
@@ -481,7 +562,7 @@ function description(lines: string[], dir?: 'LR' | 'TB') {
       continue
     }
     // container: package "Name" { / rectangle System {
-    if ((m = /^(package|namespace|rectangle|node|folder|frame|cloud|database|component|card|storage|artifact|file|stack|queue|agent|hexagon|together)\s*(?:"([^"]*)"|([^\s{<#]+))?\s*(?:as\s+(\S+))?\s*(<<[^>]*>>)?\s*(#\S+)?\s*\{$/.exec(l))) {
+    if ((m = /^(package|namespace|rectangle|node|folder|frame|cloud|database|component|card|storage|artifact|file|stack|queue|agent|hexagon|together)(?:\s*(?:"([^"]*)"|([^\s{<#]+)))?(?:\s*as\s+(\S+))?(?:\s*(<<[^>]*>>))?(?:\s*(#\S+))?\s*\{$/.exec(l))) {
       const kind = m[1].toLowerCase()
       const label = m[2] ?? m[3] ?? ''
       const cid = m[4] ?? (m[3] || m[2] || `__group${anon++}`)
@@ -494,7 +575,7 @@ function description(lines: string[], dir?: 'LR' | 'TB') {
       continue
     }
     // class-like declaration
-    if ((m = /^(abstract\s+class|abstract|class|interface|enum|annotation|struct|protocol|entity|exception|metaclass|stereotype|object|map|json)\s+("[^"]+"|[^\s{<#"]+)(?:\s+as\s+("[^"]+"|[^\s{<#]+))?(?:\s*<([^>]+)>)?\s*(<<.+?>>)?\s*(#\S+)?\s*(\{)?\s*(\})?$/.exec(l)) && CLASSES.has(m[1].toLowerCase().replace(/\s+/, ' '))) {
+    if ((m = /^(abstract\s+class|abstract|class|interface|enum|annotation|struct|protocol|entity|exception|metaclass|stereotype|object|map|json)\s+("[^"]+"|[^\s{<#"]+)(?:\s+as\s+("[^"]+"|[^\s{<#]+))?(?:\s*<([^>]+)>)?(?:\s*(<<.+?>>))?(?:\s*(#\S+))?(?:\s*(\{))?(?:\s*(\}))?\s*$/.exec(l)) && CLASSES.has(m[1].toLowerCase().replace(/\s+/, ' '))) {
       const kind = m[1].toLowerCase().replace(/\s+/, ' ')
       const { id: cid, label } = nameAlias(m[3] ? `${m[2]} as ${m[3]}` : m[2])
       const generic = m[4] ? `<${m[4]}>` : ''
@@ -625,7 +706,7 @@ function state(lines: string[], dir?: 'LR' | 'TB') {
     }
     if (l === '--' || l === '||') continue
     let m: RegExpExecArray | null
-    if ((m = /^state\s+("[^"]+"|[^\s{<#"]+)(?:\s+as\s+("[^"]+"|[^\s{<#]+))?\s*(<<(\w+)>>)?\s*(#\S+)?\s*(\{)?$/i.exec(l))) {
+    if ((m = /^state\s+("[^"]+"|[^\s{<#"]+)(?:\s+as\s+("[^"]+"|[^\s{<#]+))?(?:\s*(<<(\w+)>>))?(?:\s*(#\S+))?(?:\s*(\{))?\s*$/i.exec(l))) {
       const { id, label } = nameAlias(m[2] ? `${m[1]} as ${m[2]}` : m[1])
       const kind = m[4]?.toLowerCase()
       if (m[6]) {
@@ -655,7 +736,8 @@ function state(lines: string[], dir?: 'LR' | 'TB') {
       }
       continue
     }
-    if ((m = /^(\[\*\]|"[^"]+"|[\w.$À-￿]+)\s*(-+|\.+)(?:\[[^\]]*\])?((?:up|down|left|right|u|d|l|r)?)(-*|\.*)(?:\[[^\]]*\])?>\s*(\[\*\]|"[^"]+"|[\w.$À-￿]+)\s*(?::\s*(.*))?$/u.exec(l))) {
+    // (the name before the line does not end with a dot: the dots are the line's, `A..>B` is A and B)
+    if ((m = /^(\[\*\]|"[^"]+"|[\w$À-￿](?:[\w.$À-￿]*[\w$À-￿])?)\s*(-+|\.+)(?:\[[^\]]*\])?((?:up|down|left|right|u|d|l|r)?)(-*|\.*)(?:\[[^\]]*\])?>\s*(\[\*\]|"[^"]+"|[\w.$À-￿]+)\s*(?::\s*(.*))?$/u.exec(l))) {
       let a = st(m[1], false)
       let z = st(m[5], true)
       let rev = false
@@ -692,7 +774,11 @@ function activity(raw: string[]) {
   for (let k = 0; k < raw.length; k++) {
     let l = raw[k]
     if (/^:/.test(l) && !/[;|<>/\]}]$/.test(l)) {
-      while (k + 1 < raw.length && !/[;|<>/\]}]$/.test(l)) l += '\n' + raw[++k]
+      // (the end is looked for in the line added, not in all the text so far again)
+      for (let end = false; !end && k + 1 < raw.length; end = /[;|<>/\]}]$/.test(raw[k])) {
+        l += '\n' + raw[++k]
+        if (l.length > MAX_LINE) throw tooLong(l)
+      }
     }
     lines.push(l)
   }
@@ -788,7 +874,7 @@ function activity(raw: string[]) {
           back = node('round', pText(bm[1]))
           i++
         }
-        const e = /^repeat\s*while\s*(\(.*?\))?\s*(?:is\s*\((.*?)\))?\s*(?:not\s*\((.*?)\))?$/i.exec(lines[i++] ?? '')
+        const e = /^repeat\s*while(?:\s*(\(.*?\)))?(?:\s*is\s*\((.*?)\))?(?:\s*not\s*\((.*?)\))?\s*$/i.exec(lines[i++] ?? '')
         const d = node('diamond', e?.[1] ? cond(e[1]) : '')
         link(body, d)
         if (back) {
@@ -816,13 +902,13 @@ function activity(raw: string[]) {
           link(out, j)
           cur = [{ from: j }]
         } else cur = out
-      } else if ((m = /^(?:partition|group|package|rectangle|card)\s+(?:"([^"]*)"|(\S[^{]*?))\s*(?:#\S+)?\s*\{?$/i.exec(l))) {
+      } else if ((m = /^(?:partition|group|package|rectangle|card)\s+(?:"([^"]*)"|(\S[^{]*?))(?:\s*#\S+)?\s*\{?$/i.exec(l))) {
         const name = (m[1] ?? m[2]).trim()
         const cid = `__p${n++}`
         b.cluster(cid, pText(name), here())
         scope.push(cid)
       } else if (l === '}' || /^end\s*group$/i.test(l)) scope.pop()
-      else if ((m = /^(floating\s+)?[rh]?note\s+(?:left|right|top|bottom)\b\s*(?:#\w+)?\s*(?::\s*(.*))?$/i.exec(l))) {
+      else if ((m = /^(floating\s+)?[rh]?note\s+(?:left|right|top|bottom)\b(?:\s*#\w+)?(?:\s*:\s*(.*))?\s*$/i.exec(l))) {
         let text = m[2]
         if (text === undefined) {
           const buf: string[] = []
@@ -859,7 +945,10 @@ function tree(lines: string[], wbs: boolean): TreeNode {
     // ":multi\nline;" nodes
     if (text.startsWith(':')) {
       text = text.slice(1)
-      while (!/;\s*$/.test(text) && k + 1 < lines.length) text += '\n' + lines[++k]
+      for (let end = /;\s*$/.test(text); !end && k + 1 < lines.length; end = /;\s*$/.test(lines[k])) {
+        text += '\n' + lines[++k]
+        if (text.length > MAX_LINE) throw tooLong(text)
+      }
       text = text.replace(/;\s*$/, '')
     }
     const depth = m[1].length

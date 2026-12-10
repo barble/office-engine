@@ -16,6 +16,7 @@ import type {
   Block, CellBorders, DocxMeta, HeaderFooters, HFKind, Inline, ListMarker, PageSet, PageSetup, Paragraph, ParaStyle, PTab, RunSet, RunStyle, SrcRef, Table, TrackMark, TableCell, TableRow,
 } from './types'
 import { DEFAULT_PAGE, RUN_OBJECTS, RUN_TEXT } from './types'
+import { PAGE_FIELD } from './spec'
 
 interface FieldState {
   instr: string
@@ -62,6 +63,8 @@ export interface ConvHooks {
   note?(kind: 'foot' | 'end', id: string | undefined): string | undefined
   /** the chart read from the chart part at `target`, where it could be */
   chart?(target: string): ChartModel | undefined
+  /** a section ends in the paragraph being read: its properties */
+  section?(sectPr: XEl): void
 }
 
 const sameMarks = (a: string[] | undefined, b: string[] | undefined) => (a?.length ?? 0) === (b?.length ?? 0) && (!a || a.every((x, i) => b![i] === x))
@@ -70,6 +73,11 @@ function fieldKind(instr: string): 'PAGE' | 'NUMPAGES' | undefined {
   const m = /^\s*(PAGE|NUMPAGES|SECTIONPAGES)\b/i.exec(instr)
   if (!m) return undefined
   return m[1].toUpperCase() === 'PAGE' ? 'PAGE' : 'NUMPAGES'
+}
+
+function fieldInstr(instr: string): { instr: string } | undefined {
+  const text = instr.trim().replace(/\s+/g, ' ')
+  return PAGE_FIELD.test(text) && !/^(PAGE|NUMPAGES)$/i.test(text) ? { instr: text } : undefined
 }
 
 function sameRecord(a: object | undefined, b: object | undefined): boolean {
@@ -391,7 +399,10 @@ export class Converter {
       if (rec.ro) p.ro = true
       out.push(p)
     }
-    if (d.sectPr) out.push({ t: 'sect', page: pageSetup(d.sectPr), kind: kid(d.sectPr, 'type')?.a.val ?? 'nextPage' })
+    if (d.sectPr) {
+      this.hooks.section?.(d.sectPr)
+      out.push({ t: 'sect', page: pageSetup(d.sectPr), kind: kid(d.sectPr, 'type')?.a.val ?? 'nextPage' })
+    }
   }
 
   /** source reference + user formatting (+ comment marks) of a run element */
@@ -424,7 +435,7 @@ export class Converter {
           const kind = fieldKind(c.a.instr ?? '')
           const r = kid(c, 'r')
           const s = merge(base, readRPr(kid(r, 'rPr'), this.theme))
-          if (kind) sink.push({ t: 'field', kind, s, ...this.srcOf(c) })
+          if (kind) sink.push({ t: 'field', kind, ...fieldInstr(c.a.instr ?? ''), s, ...this.srcOf(c) })
           else if (this.cur && !desc(c, 'drawing') && !desc(c, 'pict')) {
             // a field (DATE, MERGEFIELD…) shows its result and stays whole: one object, written back as it is
             const text = textOfRuns(c)
@@ -520,11 +531,11 @@ export class Converter {
             f.kind = fieldKind(f.instr)
             const link = /HYPERLINK\s+(?:\\l\s+)?"([^"]+)"/.exec(f.instr)
             if (link) f.href = /\\l/.test(f.instr) ? '#' + link[1] : link[1]
-            if (f.kind && !inInstr(this.fields.length - 1)) sink.push({ t: 'field', kind: f.kind, s, src })
+            if (f.kind && !inInstr(this.fields.length - 1)) sink.push({ t: 'field', kind: f.kind, ...fieldInstr(f.instr), s, src })
           } else if (type === 'end') {
             if (f && f.phase === 'instr') {
               const kind = fieldKind(f.instr)
-              if (kind && !inInstr(this.fields.length - 1)) sink.push({ t: 'field', kind, s, src })
+              if (kind && !inInstr(this.fields.length - 1)) sink.push({ t: 'field', kind, ...fieldInstr(f.instr), s, src })
             }
             this.fields.pop()
           }
@@ -716,6 +727,9 @@ export class Converter {
         const blocks: Block[] = []
         for (const c of tc.c) if (c.n !== 'tcPr') this.blocks(c, blocks)
         this.tableLayer = prev
+        // (the tables it holds are found again in the XML by their place, when the table around them is written)
+        let nested = 0
+        for (const b of blocks) if (b.t === 'tbl') b.nest = [ri, tci, nested++]
         const cm = readMargins(kid(tcPr, 'tcMar'))
         const va = kid(tcPr, 'vAlign')?.a.val
         const tcW = kid(tcPr, 'tcW')
@@ -1057,8 +1071,14 @@ export class DocxDocument {
     let ords = new Map<XEl, number>()
     // the places charts are shown at share a budget of points: one past it keeps its label
     const shown = pointBudget()
+    // The headers and footers the sections so far name, by kind: a section that names none of a kind has the one of
+    // the section before it ("link to previous": Word writes the reference once, in the first section).
+    const carried = new Map<string, string>()
     const hooks: ConvHooks = {
       item: () => item,
+      section: (sectPr) => {
+        for (const tag of ['headerReference', 'footerReference']) for (const r of kids(sectPr, tag)) if (r.a['r:id']) carried.set(`${tag}:${r.a.type ?? 'default'}`, r.a['r:id'])
+      },
       para: (el, rec) => {
         const ord = ords.get(el)
         if (ord === undefined) return undefined
@@ -1155,7 +1175,7 @@ export class DocxDocument {
     const meta: DocxMeta = { page: { ...this.page }, ...baseMeta, final: true }
     if (sect) {
       meta.sectKind = kid(sect, 'type')?.a.val ?? 'nextPage'
-      const ref = (tag: string, type: string) => kids(sect, tag).find((r) => (r.a.type ?? 'default') === type)?.a['r:id']
+      const ref = (tag: string, type: string) => kids(sect, tag).find((r) => (r.a.type ?? 'default') === type)?.a['r:id'] ?? carried.get(`${tag}:${type}`)
       meta.titlePg = !!kid(sect, 'titlePg') && kid(sect, 'titlePg')?.a.val !== '0' && kid(sect, 'titlePg')?.a.val !== 'false'
       this.titlePg = meta.titlePg
       // first-page parts are known even when "different first page" is off (turning it on shows them)

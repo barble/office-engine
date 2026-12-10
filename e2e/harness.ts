@@ -313,8 +313,8 @@ export class Viewer {
   async formula(ref: string) {
     await this.clickCell(ref)
     await this.page.waitForFunction((r) => document.querySelector('.de-fx-ref')?.textContent === r, ref)
-    // the cell detail (formula) is fetched from the engine
-    await this.page.waitForTimeout(300)
+    // the cell detail (formula) is fetched from the engine: the bar says whose it shows (a fixed wait read it early on a slow machine)
+    await this.page.waitForFunction((r) => (document.querySelector('.de-fx') as HTMLElement | null)?.dataset.shown === r, ref, { timeout: 10_000 })
     return this.page.locator('.de-fx-input').inputValue()
   }
 }

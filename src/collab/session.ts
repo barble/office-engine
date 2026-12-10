@@ -54,12 +54,14 @@ export interface Adapter<Op> {
 
 export type CollabStatus = 'connecting' | 'syncing' | 'live' | 'offline' | 'error'
 
-interface Item<Op> {
+export interface Item<Op> {
   op: Op | null
   applied: boolean
   undo?: unknown
   /** pending `submit` of a pessimistic op */
   done?: (v: unknown) => void
+  /** … and what ends it when the session stops before the op was sequenced */
+  fail?: (e: Error) => void
 }
 
 export interface SessionEvents {
@@ -77,6 +79,27 @@ export interface SessionOptions {
   logWindow?: number
   /** sequence number the opened file already contains: a snapshot (default 0, the original upload) */
   base?: number
+  /**
+   * What the session that had this document before handed over (see `handoff`): the batches it applied and its
+   * changes not yet sequenced. The session goes on from there: started from `base`, it had the room's whole history
+   * applied again to a document that held it already.
+   */
+  resume?: Promise<SessionState<unknown>> | SessionState<unknown>
+}
+
+/** what a session hands to the one that takes over its document */
+export interface SessionState<Op = unknown> {
+  room: string
+  base: number
+  rev: number
+  site: number
+  joined: boolean
+  counter: number
+  log: Entry<Op>[]
+  inflight: { id: string; base: number; items: Item<Op>[] } | null
+  buffer: Item<Op>[]
+  /** the session had stopped: the document is no longer the room's */
+  error?: string
 }
 
 const notNull = <T>(x: T | null): x is T => x !== null
@@ -118,6 +141,8 @@ export class CollabSession<Op = unknown> {
   ) {
     this.rev = opts.base ?? 0
     this.queue = Promise.resolve(adapter.ready?.()).catch((e) => this.fail((e as Error).message))
+    const resume = opts.resume
+    if (resume) this.queue = this.queue.then(() => resume).then((st) => (this.adopt(st as SessionState<Op>) ? transport.connect() : undefined))
     transport.onMessage = (m) => this.enqueue(() => this.onMessage(m))
     transport.onStatus = (s) => {
       if (s === 'open') {
@@ -134,7 +159,50 @@ export class CollabSession<Op = unknown> {
         if (this.status !== 'error') this.setStatus(this.joined ? 'offline' : 'connecting')
       }
     }
-    transport.connect()
+    if (!resume) transport.connect()
+  }
+
+  /** takes over from the session before (see `SessionOptions.resume`); false when this one cannot go on */
+  private adopt(st: SessionState<Op>): boolean {
+    if (this.closed || this.status === 'error') return false
+    const pending = !!st.inflight || st.buffer.length > 0
+    if (!st.joined && !pending && !st.error) return true
+    if (st.error) {
+      this.fail(st.error)
+      return false
+    }
+    if (st.room !== this.opts.room || st.base !== (this.opts.base ?? 0)) {
+      this.fail('The document holds the changes of another shared document: reopen it to join this one')
+      return false
+    }
+    this.rev = st.rev
+    this.site = st.site
+    this.joined = st.joined
+    this.counter = st.counter
+    this.log = st.log
+    this.inflight = st.inflight
+    this.buffer = st.buffer
+    return true
+  }
+
+  /**
+   * What the next session on this document needs to go on from here: the batches applied, and the local changes not
+   * yet sequenced (their callers were answered by `close`). Taken once what was queued was processed.
+   */
+  handoff(): SessionState<Op> {
+    const copy = (it: Item<Op>): Item<Op> => ({ op: it.op, applied: it.applied, undo: it.undo, ...(it.done ? { done: () => {} } : {}) })
+    return {
+      room: this.opts.room,
+      base: this.opts.base ?? 0,
+      rev: this.rev,
+      site: this.site,
+      joined: this.joined,
+      counter: this.counter,
+      log: [...this.log],
+      inflight: this.inflight && { ...this.inflight, items: this.inflight.items.map(copy) },
+      buffer: this.buffer.map(copy),
+      ...(this.status === 'error' ? { error: this.error ?? 'Collaboration stopped' } : {}),
+    }
   }
 
   // ---------------------------------------------------------------- public API
@@ -154,8 +222,9 @@ export class CollabSession<Op = unknown> {
     return new Promise((resolve, reject) =>
       this.enqueue(async () => {
         if (this.status === 'error') return reject(new Error(this.error ?? 'Collaboration stopped'))
+        if (this.closed) return reject(new Error('Collaboration closed'))
         if (this.adapter.pessimistic?.(op)) {
-          this.buffer.push({ op, applied: false, done: resolve })
+          this.buffer.push({ op, applied: false, done: resolve, fail: reject })
         } else {
           let res: ApplyResult
           try {
@@ -209,6 +278,7 @@ export class CollabSession<Op = unknown> {
     this.closed = true
     clearTimeout(this.presenceTimer)
     this.transport.close()
+    this.abandon('Collaboration closed')
     this.listeners.clear()
   }
 
@@ -216,6 +286,11 @@ export class CollabSession<Op = unknown> {
 
   private emit<K extends keyof SessionEvents>(event: K, data: SessionEvents[K]) {
     for (const fn of this.listeners.get(event) ?? []) (fn as (d: SessionEvents[K]) => void)(data)
+  }
+
+  /** (read through a call: the status changes while the batches of a welcome are applied) */
+  private statusNow(): CollabStatus {
+    return this.status
   }
 
   private setStatus(s: CollabStatus) {
@@ -227,7 +302,23 @@ export class CollabSession<Op = unknown> {
   private fail(message: string) {
     this.error = message
     this.setStatus('error')
+    this.abandon(message)
     this.emit('error', new Error(message))
+  }
+
+  /**
+   * The ops that wait for the hub before they are applied will not be: their callers are told (a row insert, a slide
+   * added, a style made: the call that asked for it waited for an answer that never came).
+   */
+  private abandon(message: string) {
+    for (const it of [...(this.inflight?.items ?? []), ...this.buffer]) {
+      const fail = it.fail
+      if (!fail) continue
+      // (still an op that waits for the hub: it is applied when sequenced, with no one to answer)
+      it.done = () => {}
+      it.fail = undefined
+      fail(new Error(message))
+    }
   }
 
   private enqueue(fn: () => Promise<void> | void) {
@@ -252,7 +343,12 @@ export class CollabSession<Op = unknown> {
         this.peers.clear()
         for (const p of m.peers) this.peers.set(p.site, checkedPeer(p))
         this.emit('peers', [...this.peers.values()])
-        for (const b of m.log) await this.onBatch(b)
+        for (const b of m.log) {
+          await this.onBatch(b)
+          // a batch that cannot be merged stopped the session: it does not go live again with the rest unread (the
+          // document stayed editable, and what was typed forked from the room's)
+          if (this.statusNow() === 'error') return
+        }
         if (this.inflight) {
           // not sequenced before the connection dropped: its ops were rebased onto everything up to
           // `rev` meanwhile, so that is their base now (the hub ignores it if the first send arrived)
@@ -315,9 +411,29 @@ export class CollabSession<Op = unknown> {
     }
     for (const e of this.log) {
       if (e.seq <= b.base || e.site === b.site) continue
-      for (const p of e.ops) ops = ops.map((o) => (o === null ? null : this.adapter.transform(o, p)))
+      ops = this.over(ops, e.ops)
     }
     return ops.filter(notNull)
+  }
+
+  /**
+   * The ops of one batch (each made after the ones before it) adjusted to apply after `prior`, sequenced first. A
+   * prior op goes through the ops of the batch one by one, as the later ones see it: two keys typed one after the
+   * other, and another site's key typed between the two places, gave the second key after it. The sender (`remote`)
+   * and every other client (`canonical`) compute the same: the room agrees.
+   */
+  private over(ops: (Op | null)[], prior: Op[]): (Op | null)[] {
+    let out = ops
+    for (const r of prior) {
+      let seen: Op | null = r
+      out = out.map((o) => {
+        if (o === null || seen === null) return o
+        const next = this.adapter.transform(o, seen)
+        seen = this.adapter.transform(seen, o)
+        return next
+      })
+    }
+    return out
   }
 
   private async revertAll(items: Item<Op>[]) {
@@ -373,11 +489,10 @@ export class CollabSession<Op = unknown> {
       for (const op of ops) await this.applyRemote(op)
       return
     }
-    const next = pending.map((it) => {
-      let o = it.op
-      for (const r of ops) if (o !== null) o = this.adapter.transform(o, r)
-      return o
-    })
+    const next = this.over(
+      pending.map((it) => it.op),
+      ops,
+    )
     const applied = pending.filter((it) => it.applied && it.op).map((it) => it.op as Op)
     const rebase = next.some((o, i) => o !== pending[i].op) || (applied.length > 0 && (this.adapter.conflicts?.(applied, ops) ?? true))
     if (rebase) await this.revertAll(pending)

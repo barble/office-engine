@@ -24,20 +24,20 @@ cat notes.md | office-convert - --name notes.md -t html -o - > notes.html
 office-convert serve -p 3000                    # the HTTP service
 ```
 
-| Option            | Default                                                    |
-|-------------------|------------------------------------------------------------|
-| `-t, --to`        | the Office format the file opens as (.doc → .docx, .csv → .xlsx) |
-| `-o, --out`       | next to each input; a file (one input, `-` for stdout) or a directory |
-| `--sheet`         | CSV / TSV: the sheet the file was saved on; an index or a name |
-| `--encoding`      | text files: a guess (UTF-8, UTF-16, Windows-1252…)         |
-| `-f, --force`     | existing files are not overwritten; an input never is, under any name |
-| `-j, --jobs`      | files at once: the number of CPUs                          |
-| `--timeout`       | 120 s per file (0: no limit)                               |
-| `--max-size`      | 100 MB per file                                            |
-| `--slides`        | PDF: every slide; `1-3,5` for those                        |
-| `--hidden`        | PDF: hidden slides are left out, also when `--slides` names them |
-| `--fonts`         | PDF: a font file or folder to set text in, before the system's (again for more) |
-| `--no-system-fonts` | PDF: the system's fonts are used                         |
+| Option              | Default                                                                         |
+| ------------------- | ------------------------------------------------------------------------------- |
+| `-t, --to`          | the Office format the file opens as (.doc → .docx, .csv → .xlsx)                |
+| `-o, --out`         | next to each input; a file (one input, `-` for stdout) or a directory           |
+| `--sheet`           | CSV / TSV: the sheet the file was saved on; its name, or its index from 0       |
+| `--encoding`        | text files: a guess (UTF-8, UTF-16, Windows-1252…)                              |
+| `-f, --force`       | existing files are not overwritten; an input never is, under any name           |
+| `-j, --jobs`        | files at once: the number of CPUs                                               |
+| `--timeout`         | 120 s per file (0: no limit)                                                    |
+| `--max-size`        | 100 MB per file                                                                 |
+| `--slides`          | PDF: every slide; `1-3,5` for those                                             |
+| `--hidden`          | PDF: hidden slides are left out, also when `--slides` names them                |
+| `--fonts`           | PDF: a font file or folder to set text in, before the system's (again for more) |
+| `--no-system-fonts` | PDF: the system's fonts are used                                                |
 
 The exit status is 1 when a file failed (the others are still written), 2 for a wrong command line.
 
@@ -45,11 +45,9 @@ The exit status is 1 when a file failed (the others are still written), 2 for a 
 
 | Input                                                                  | Opens as | Can be written as            |
 |------------------------------------------------------------------------|----------|------------------------------|
-| .docx .docm .dotx, .doc, .rtf, .odt .ott .fodt, .pages, .eml .msg*, .md, .txt, .html, .mmd .puml .dot, source files | `docx` | `docx`, `txt`, `md`, `html` |
+| .docx .docm .dotx, .doc, .rtf, .odt .ott .fodt, .pages, .eml .msg, .md, .txt, .html, .mmd .puml .dot, source files | `docx` | `docx`, `txt`, `md`, `html` |
 | .xlsx .xlsm .xltx, .xls, .ods .ots .fods, .numbers, .csv .tsv         | `xlsx`   | `xlsx`, `csv`, `tsv`         |
 | .pptx .pptm .potx .ppsx, .ppt, .odp .otp .fodp, .key, .vsdx           | `pptx`   | `pptx`, `pdf`, `txt`         |
-
-\* once e-mail messages are in the engine ([#55](https://github.com/p10node/office-engine/pull/55)).
 
 PDF of a document or a workbook is refused with `not-implemented` until #48 and #47. The service tells this from the file's bytes before it waits for a thread or the font list, so a busy server still answers `501`. That early look runs on the server's own thread and is kept small: a ZIP of up to 4,096 entries whose parts naming the kind are up to 1 MB each, an old Office file up to 32 MB. A larger file waits its turn like any other, and the engine refuses it in a thread.
 
@@ -79,14 +77,17 @@ curl -F files=@deck.pptx -F nativePageRanges=1-3 http://localhost:3000/forms/lib
 
 One file gives the converted file, several a ZIP. Gotenberg's headers are read: `Gotenberg-Output-Filename` names the result, `Gotenberg-Trace` comes back (a new id when there is none). What a file lost on the way (more columns than a sheet holds…) is in `Office-Convert-Warning` headers, percent-encoded.
 
-| Status | When                                                                 |
-|--------|----------------------------------------------------------------------|
-| 400    | no file, too many files, a format the file cannot be written as, slides that are not there, what Gotenberg's route is asked for and does not do yet |
-| 405    | not a POST                                                           |
-| 413    | the request is larger than `MAX_SIZE`, or the converted file would be larger than 1 GB |
-| 422    | the file cannot be read: damaged, encrypted, not a format the engine knows (`400` on Gotenberg's route, as Gotenberg answers) |
+| Status | When                                                                                                                                                                        |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 400    | no file, too many files, a format the file cannot be written as, slides that are not there, what Gotenberg's route is asked for and does not do yet                         |
+| 404    | a path the service does not have                                                                                                                                            |
+| 405    | not a POST                                                                                                                                                                  |
+| 413    | the request is larger than `MAX_SIZE`, or the converted file would be larger than 1 GB                                                                                      |
+| 422    | the file cannot be read: damaged, encrypted, not a format the engine knows (`400` on Gotenberg's route, as Gotenberg answers)                                               |
+| 499    | the client went away before the answer (nothing is sent)                                                                                                                    |
+| 500    | a conversion thread failed (it is started again for the next file)                                                                                                          |
 | 501    | PDF of a document or a spreadsheet (#48, #47); answered before the file is converted when its bytes say what it is (an Office or OpenDocument file, RTF), whatever its name |
-| 503    | the file took longer than `TIMEOUT`, or every thread is busy and the queue is full (`Retry-After`) |
+| 503    | the file took longer than `TIMEOUT`, or every thread is busy and the queue is full (`Retry-After`)                                                                          |
 
 Settings, as flags of `office-convert serve` or environment variables: `PORT` (3000), `HOST` (0.0.0.0), `WORKERS` (the number of CPUs), `TIMEOUT` (120 s), `MAX_SIZE` (100 MB per request), `MAX_FILES` (20 per request), `FONTS` (font files or folders for PDF, before the system's), `SYSTEM_FONTS=0` (not the system's). Each conversion runs on a worker thread: one past its time, or whose client hung up, ends with its thread, and when one file of a request fails the others are given up. At most 100 files, and 1 GB of them, wait for a thread, and 1 GB of request bodies are held at once (`maxPending` of `createHandler`); more is answered `503`. A gzip-compressed file unpacks to 1 GB at most. The engine's own limits for crafted files (ZIP entries, unpacked sizes, cells, chart points) apply as in the browser.
 

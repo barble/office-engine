@@ -105,7 +105,15 @@ export interface Rendered {
   h: number
 }
 
-/** Builds a graph: nodes are created on first mention and refined by later ones. */
+export const MAX_NODES = 3000
+export const MAX_EDGES = 6000
+
+export const tooLarge = (nodes: number, edges: number) => new DiagramError(`The diagram is too large to draw (${nodes} nodes, ${edges} edges)`)
+
+/**
+ * Builds a graph: nodes are created on first mention and refined by later ones. One that passes what is drawn is
+ * given up while it is built: `a & b & … --> c & d & …` asks for an edge from each to each, billions from a short line.
+ */
 export class GraphBuilder {
   readonly g: Graph
   private byId = new Map<string, GNode>()
@@ -128,7 +136,7 @@ export class GraphBuilder {
     if (!n) {
       n = { id, label: id, shape: this.defShape, cluster }
       this.byId.set(id, n)
-      this.g.nodes.push(n)
+      if (this.g.nodes.push(n) > MAX_NODES) throw tooLarge(this.g.nodes.length, this.g.edges.length)
     }
     for (const [k, v] of Object.entries(patch)) if (v !== undefined) (n as unknown as Record<string, unknown>)[k] = v
     return n
@@ -137,7 +145,7 @@ export class GraphBuilder {
   edge(e: GEdge, cluster?: string): GEdge {
     if (!this.clusterIds.has(e.from)) this.node(e.from, {}, cluster)
     if (!this.clusterIds.has(e.to)) this.node(e.to, {}, cluster)
-    this.g.edges.push(e)
+    if (this.g.edges.push(e) > MAX_EDGES) throw tooLarge(this.g.nodes.length, this.g.edges.length)
     return e
   }
 
@@ -566,12 +574,9 @@ function edgeColor(e: GEdge) {
 
 const MARGIN = 16
 
-const MAX_NODES = 3000
-const MAX_EDGES = 6000
-
 export function renderGraph(g: Graph): Rendered {
   if (!g.nodes.length) throw new DiagramError('The diagram has no nodes')
-  if (g.nodes.length > MAX_NODES || g.edges.length > MAX_EDGES) throw new DiagramError(`The diagram is too large to draw (${g.nodes.length} nodes, ${g.edges.length} edges)`)
+  if (g.nodes.length > MAX_NODES || g.edges.length > MAX_EDGES) throw tooLarge(g.nodes.length, g.edges.length)
   const dir = g.dir
   const across = dir === 'TB' || dir === 'BT'
   const svg = new Svg()

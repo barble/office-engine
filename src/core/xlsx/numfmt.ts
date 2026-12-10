@@ -27,14 +27,26 @@ export function pickSection(n: number, count: number, isEmpty: (i: number) => bo
   return count > 1 && isEmpty(idx) ? null : idx
 }
 
+/**
+ * The formats a file names by number alone (ECMA-376 18.8.30). Those of the accounting and currency styles are among
+ * them (a cell of the Comma or Currency style has 43 or 44), and those a Chinese, Japanese or Korean Excel writes for
+ * dates and times: without them such a cell showed its bare number.
+ */
 export const BUILTIN_FORMATS: Record<number, string> = {
   0: 'General', 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00', 9: '0%', 10: '0.00%', 11: '0.00E+00',
+  5: '"$"#,##0_);("$"#,##0)', 6: '"$"#,##0_);[Red]("$"#,##0)', 7: '"$"#,##0.00_);("$"#,##0.00)', 8: '"$"#,##0.00_);[Red]("$"#,##0.00)',
   12: '# ?/?', 13: '# ??/??', 14: 'm/d/yyyy', 15: 'd-mmm-yy', 16: 'd-mmm', 17: 'mmm-yy', 18: 'h:mm AM/PM',
   19: 'h:mm:ss AM/PM', 20: 'h:mm', 21: 'h:mm:ss', 22: 'm/d/yyyy h:mm', 37: '#,##0 ;(#,##0)',
   38: '#,##0 ;[Red](#,##0)', 39: '#,##0.00;(#,##0.00)', 40: '#,##0.00;[Red](#,##0.00)', 45: 'mm:ss',
+  41: '_(* #,##0_);_(* \\(#,##0\\);_(* "-"_);_(@_)', 42: '_("$"* #,##0_);_("$"* \\(#,##0\\);_("$"* "-"_);_(@_)',
+  43: '_(* #,##0.00_);_(* \\(#,##0.00\\);_(* "-"??_);_(@_)', 44: '_("$"* #,##0.00_);_("$"* \\(#,##0.00\\);_("$"* "-"??_);_(@_)',
   46: '[h]:mm:ss', 47: 'mmss.0', 48: '##0.0E+0', 49: '@',
-  // common locale-dependent ids
-  27: 'yyyy"年"m"月"', 30: 'm/d/yy', 31: 'yyyy"年"m"月"d"日"', 50: 'yyyy"年"m"月"', 57: 'yyyy"年"m"月"', 58: 'm"月"d"日"',
+  // The ids of East Asian locales. 23–26: the currency formats again. Dates and times as a Chinese Excel has them
+  // (the ones with 上午/下午 on a 24-hour clock: the engine has no token for the two words).
+  23: '"$"#,##0_);("$"#,##0)', 24: '"$"#,##0_);[Red]("$"#,##0)', 25: '"$"#,##0.00_);("$"#,##0.00)', 26: '"$"#,##0.00_);[Red]("$"#,##0.00)',
+  27: 'yyyy"年"m"月"', 28: 'm"月"d"日"', 29: 'm"月"d"日"', 30: 'm/d/yy', 31: 'yyyy"年"m"月"d"日"', 32: 'h"时"mm"分"', 33: 'h"时"mm"分"ss"秒"',
+  34: 'h"时"mm"分"', 35: 'h"时"mm"分"ss"秒"', 36: 'yyyy"年"m"月"', 50: 'yyyy"年"m"月"', 51: 'm"月"d"日"', 52: 'yyyy"年"m"月"', 53: 'm"月"d"日"',
+  54: 'm"月"d"日"', 55: 'h"时"mm"分"', 56: 'h"时"mm"分"ss"秒"', 57: 'yyyy"年"m"月"', 58: 'm"月"d"日"',
 }
 
 type Tok =

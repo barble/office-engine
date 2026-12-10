@@ -124,6 +124,12 @@ function ipmtOf(r: number, per: number, n: number, pv: number, f: number, t: num
 const ppmtOf = (r: number, per: number, n: number, pv: number, f: number, t: number) =>
   pmtOf(r, n, pv, f, t) - ipmtOf(r, per, n, pv, f, t)
 
+/**
+ * Periods one call may walk through (a schedule of payments, a depreciation): past it the result is #NUM!. The count
+ * comes from an argument, and a worker cannot stop a loop of 1e15 turns.
+ */
+const MAX_PERIODS = 1_000_000
+
 function cum(a: Value[], principal: boolean): number {
   const r = num(a[0])
   const n = int(a[1])
@@ -132,6 +138,7 @@ function cum(a: Value[], principal: boolean): number {
   const e = int(a[4])
   const t = int(a[5])
   need(r > 0 && n > 0 && pv > 0 && s >= 1 && e >= s && e <= n && (t === 0 || t === 1))
+  need(e - s < MAX_PERIODS)
   let sum = 0
   for (let i = s; i <= e; i++) sum += principal ? ppmtOf(r, i, n, pv, 0, t) : ipmtOf(r, i, n, pv, 0, t)
   return fin(sum)
@@ -157,7 +164,7 @@ function dated(a: Val[], ev: Ev, vi: number, di: number): [number[], number[]] {
 /** DB: declining balance with the rate rounded to 3 decimals, partial first and last year */
 function db(cost: number, salv: number, life: number, period: number, month: number): number {
   need(cost >= 0 && salv >= 0 && life > 0 && period > 0 && month >= 1 && month <= 12)
-  need(period <= (month < 12 ? life + 1 : life))
+  need(period <= (month < 12 ? life + 1 : life) && period <= MAX_PERIODS)
   if (cost === 0) return 0
   const rate = Math.round((1 - Math.pow(salv / cost, 1 / life)) * 1000) / 1000
   let total = 0
@@ -173,6 +180,7 @@ function db(cost: number, salv: number, life: number, period: number, month: num
 
 /** VDB / DDB core: declining balance over [s, e], switching to straight line over the rest of the life when larger */
 function vdb(cost: number, salv: number, life: number, s: number, e: number, f: number, noSwitch: boolean): number {
+  need(e <= MAX_PERIODS)
   let bal = cost
   let total = 0
   for (let i = 0; i < Math.ceil(e); i++) {
@@ -566,7 +574,7 @@ export const FINANCIAL: Record<string, FnDef> = {
     const { cost, salv, period, rate, yf: y0 } = amorArgs(a)
     const life = 1 / rate
     // Microsoft: lives of 0-3 and 4-5 years have no coefficient
-    need(life >= 3 && !(life > 4 && life < 5))
+    need(life >= 3 && !(life > 4 && life < 5) && period <= MAX_PERIODS)
     const k = life <= 4 ? 1.5 : life <= 6 ? 2 : 2.5
     const r = rate * k
     let c = cost

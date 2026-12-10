@@ -24,10 +24,22 @@ describe('csv', () => {
     ])
   })
 
+  test('a link whose address has parentheses in pairs', () => {
+    expect(markdownToHtml('see [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) here')).toContain('<a href="https://en.wikipedia.org/wiki/Foo_(bar)">Foo</a> here')
+    expect(markdownToHtml('[a](https://x.y/p "t") and [b](https://x.y/(q))')).toContain('<a href="https://x.y/p">a</a> and <a href="https://x.y/(q)">b</a>')
+    // (a text of unclosed ones is read once)
+    const t = performance.now()
+    markdownToHtml('[a](x('.repeat(50_000))
+    expect(performance.now() - t).toBeLessThan(3000)
+  })
+
   test('separator detection', () => {
     expect(detectSeparator('a;b;c\n1;2;3')).toBe(';')
     expect(detectSeparator('a\tb\n1\t2')).toBe('\t')
     expect(detectSeparator('a,b\n1,2')).toBe(',')
+    // the separators inside quoted fields are text
+    expect(detectSeparator('"Doe, Jane";"x, y";z\n1;2;3')).toBe(';')
+    expect(detectSeparator('"a;b;c",d\n1,2')).toBe(',')
     expect(parseCsv('a\tb\n1\t2')).toEqual([
       ['a', 'b'],
       ['1', '2'],

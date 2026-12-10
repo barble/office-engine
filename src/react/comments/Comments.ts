@@ -104,7 +104,16 @@ export class CommentsCtl {
   private touchTimer?: ReturnType<typeof setTimeout>
   private placedCache: { rev: number; host: CommentHost | null; out: PlacedThread[] } | null = null
 
-  constructor(readonly client: DocumentClient) {
+  constructor(readonly client: DocumentClient) {}
+
+  /**
+   * Starts listening to the document's comments (and reads them, the first time). Done by an effect, undone by
+   * `dispose` and done again: React runs an effect twice in development, and a controller that listened from its
+   * constructor and was disposed by the first cleanup heard of no comment of a collaborator afterwards.
+   */
+  attach() {
+    if (this.offs.length) return
+    const client = this.client
     this.offs.push(
       client.on('comment', ({ id, c }) => {
         if (c) this.list.set(id, c)
@@ -123,10 +132,12 @@ export class CommentsCtl {
       .catch((e: Error) => console.warn('[office-engine] comments not loaded:', e.message))
   }
 
+  /** stops listening (the views that subscribed unsubscribe themselves) */
   dispose() {
     this.offs.forEach((f) => f())
+    this.offs = []
     clearTimeout(this.touchTimer)
-    this.subs.clear()
+    this.touchTimer = undefined
   }
 
   // ---------------------------------------------------------------- store

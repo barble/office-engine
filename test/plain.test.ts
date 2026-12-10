@@ -29,6 +29,17 @@ async function paras(engine: Engine, events: { event: string; data: any }[]) {
   return blocks.filter((b): b is Paragraph => b.t === 'p')
 }
 
+describe('numbered lists of Markdown and web pages', () => {
+  test('a list a code block cuts goes on counting; a list that starts at 3 is 3; an <ol start> too', async () => {
+    const md = await open(enc('1. step\n2. two\n\n```sh\nx\n```\n\n3. next\n\ntext\n\n7. seven\n8. eight\n'), 'steps.md')
+    const items = (await paras(md.engine, md.events)).filter((p) => p.marker).map((p) => [textOf(p), p.marker!.text])
+    // (the rest after the code was "1.", and "7." was "1." too)
+    expect(items).toEqual([['step', '1.'], ['two', '2.'], ['next', '3.'], ['seven', '7.'], ['eight', '8.']])
+    const html = await open(enc('<ol start="4"><li>d<li>e</ol><ol><li>a</ol>'), 'list.html')
+    expect((await paras(html.engine, html.events)).filter((p) => p.marker).map((p) => p.marker!.text)).toEqual(['4.', '5.', '1.'])
+  })
+})
+
 describe('plain sources open as Office files', () => {
   test('CSV file: a workbook, sheet named after the file, editable and saved as xlsx', async () => {
     const file = new File(['name,qty\nApple,12\n"Pear, green",3\n'], 'fruits.csv', { type: 'text/csv' })

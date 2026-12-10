@@ -78,6 +78,15 @@ async function load(bytes: Uint8Array, chunk: number, opts: { sep?: string; type
   return d
 }
 
+describe('a field that looks like a number', () => {
+  test('a number past what a double holds is text, not Infinity in the workbook', () => {
+    expect(fieldValue('1e999')).toBeNull()
+    expect(fieldValue('-1e999')).toBeNull()
+    expect(fieldValue('1e308')).toBe(1e308)
+    expect(fieldValue('12,5', true)).toBe(12.5)
+  })
+})
+
 describe('delimited text streamed into a sheet', () => {
   const SAMPLE = 'id,name,note,ok\r\n1,"Pear, green","say ""hi""",TRUE\n2,Apple,"multi\nline",false\r\n\n3,,x,\r4,"a""b"c,,\n"",7,"",008\n5,last line,no break,true'
 

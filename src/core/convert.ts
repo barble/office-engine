@@ -34,7 +34,8 @@ const rootRels = (target: string) =>
 
 /** Separator of a delimited text file: tab, semicolon (European CSV) or comma. */
 export function detectSeparator(text: string): string {
-  const line = text.slice(0, 4096).split(/\r?\n/, 1)[0]
+  // (what is between quotes is a field's text: "Doe, Jane";"x, y";z has two semicolons, not four commas)
+  const line = text.slice(0, 4096).split(/\r?\n/, 1)[0].replace(/"(?:[^"]|"")*"/g, '')
   const count = (ch: string) => line.split(ch).length - 1
   const tabs = count('\t')
   const semis = count(';')
@@ -106,7 +107,10 @@ export function fieldValue(v: string, decimalComma = false): number | boolean | 
       const c = t.charCodeAt(i)
       if (c >= 48 && c <= 57) digits++
     }
-    return digits <= 15 ? Number(t) : null
+    // (1e999 is a number of no cell: "Infinity" written into the workbook, which Excel calls damaged)
+    if (digits > 15) return null
+    const x = Number(t)
+    return Number.isFinite(x) ? x : null
   }
   if ((n === 4 || n === 5) && (c0 === 116 || c0 === 84 || c0 === 102 || c0 === 70)) {
     const l = t.toLowerCase()
@@ -238,6 +242,8 @@ export interface ImportPara {
   list?: 'bullet' | 'number'
   /** nesting of the list item (0: first level) */
   level?: number
+  /** a numbered list that does not count from 1: the number of its first item */
+  start?: number
   align?: 'center'
   image?: ImportImage
   /** a table in place of the paragraph (`runs` is not used) */
@@ -270,6 +276,9 @@ const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 
 /** a space-like character (JS `\s`) */
 const isSp = (c: string) => /\s/.test(c)
+/** the character at `i` / that ends before `i`, whole when it is of two units (a letter past U+FFFF is a letter) */
+const charAt = (s: string, i: number): string | undefined => (i < s.length ? String.fromCodePoint(s.codePointAt(i)!) : undefined)
+const charBefore = (s: string, i: number): string => (i >= 2 && /[\udc00-\udfff]/.test(s[i - 1]) && /[\ud800-\udbff]/.test(s[i - 2]) ? s.slice(i - 2, i) : s[i - 1])
 
 /**
  * Emphasis spans in one left-to-right pass. `close[k][i]` is the first index >= i where a valid closer of mark k starts, so
@@ -281,7 +290,7 @@ function spans(s: string, marks: string[], prefix: RegExp | null, closeOk: (next
   if (!marks.some((m) => s.includes(m))) return s
   const close = marks.map((m) => {
     const a = new Int32Array(n + 2).fill(-1)
-    for (let i = n - 1; i >= 0; i--) a[i] = i >= 1 && s.startsWith(m, i) && !isSp(s[i - 1]) && closeOk(s[i + m.length]) ? i : a[i + 1]
+    for (let i = n - 1; i >= 0; i--) a[i] = i >= 1 && s.startsWith(m, i) && !isSp(s[i - 1]) && closeOk(charAt(s, i + m.length)) ? i : a[i + 1]
     return a
   })
   let out = ''
@@ -289,7 +298,7 @@ function spans(s: string, marks: string[], prefix: RegExp | null, closeOk: (next
   let p = 0
   while (p < n) {
     let hit = false
-    if (!prefix || p === 0 || (p - 1 >= last && prefix.test(s[p - 1]))) {
+    if (!prefix || p === 0 || (p - 1 >= last && prefix.test(charBefore(s, p)))) {
       for (let k = 0; k < marks.length && !hit; k++) {
         const m = marks[k]
         if (!s.startsWith(m, p) || p + m.length >= n || isSp(s[p + m.length])) continue
@@ -323,13 +332,19 @@ function links(s: string, image: boolean, repl: (text: string, url: string) => s
     if (q < 0) break
     const u = q + 2
     if ((image || q > t) && s[q + 1] === '(' && u < s.length && s[u] !== ')' && !isSp(s[u])) {
-      const r = find(')', u, memo.r)
+      // the address: its parentheses in pairs, as in https://en.wikipedia.org/wiki/Foo_(bar) (it ended at the first
+      // `)`, which left one in the text). Looked through for 2048 characters at most: a text of `[a](x(x(…` stays linear.
+      let e = u
+      let depth = 0
+      for (const stop = Math.min(s.length, u + 2048); e < stop && !isSp(s[e]); e++) {
+        if (s[e] === '(') depth++
+        else if (s[e] === ')' && depth-- === 0) break
+      }
+      const r = s[e] === ')' ? e : find(')', e, memo.r)
       if (r < 0) {
         // no `)` anywhere after: nothing later can match either
         break
       }
-      let e = u
-      while (e < r && !isSp(s[e])) e++
       out += s.slice(last, p) + repl(s.slice(t, q), s.slice(u, e))
       last = r + 1
       p = s.indexOf(open, last)
@@ -345,6 +360,16 @@ const NOT_WORD = /[^\p{L}\p{N}_]/u
 /** what follows an underscore that closes emphasis: the end, or no part of a word */
 const endsWord = (c: string | undefined) => c === undefined || NOT_WORD.test(c)
 
+/** bold, italic and strikethrough of a text without a line terminator */
+function emph(s: string): string {
+  s = spans(s, ['**'], null, () => true, (x) => `<b>${x}</b>`)
+  // underscores mark only at the edges of words (letters of any script): snake__case__name and tên_biến are text
+  s = spans(s, ['__'], NOT_WORD, endsWord, (x) => `<b>${x}</b>`)
+  s = spans(s, ['*'], /[^*\w]/, (c) => c !== '*', (x) => `<i>${x}</i>`)
+  s = spans(s, ['_'], NOT_WORD, endsWord, (x) => `<i>${x}</i>`)
+  return spans(s, ['~~'], null, () => true, (x) => `<s>${x}</s>`)
+}
+
 /** inline Markdown: code, links, bold, italic, strikethrough (input already HTML-escaped) */
 function mdInline(s: string): string {
   const code: string[] = []
@@ -355,22 +380,12 @@ function mdInline(s: string): string {
   s = links(s, true, (t) => t)
   // (the address checked as it will be, its escaped punctuation put back: "javascript\:" is a script link)
   s = links(s, false, (t, u) => (safeHref(u.replace(/\u0001(\d+)\u0001/g, (_, n: string) => lit[Number(n)] ?? '')) ? `<a href="${u}">${t}</a>` : t))
-  if (/[\n\r\u2028\u2029]/.test(s)) {
-    // `.` stops at a line terminator, which the one-pass scanner does not model: the plain regexes (a line never has one here)
-    s = s
-      .replace(/\*\*(?=\S)(.+?)(?<=\S)\*\*/g, '<b>$1</b>')
-      .replace(/(^|[^\p{L}\p{N}_])__(?=\S)(.+?)(?<=\S)__(?![\p{L}\p{N}_])/gu, '$1<b>$2</b>')
-      .replace(/(^|[^*\w])\*(?=\S)(.+?)(?<=\S)\*(?!\*)/g, '$1<i>$2</i>')
-      .replace(/(^|[^\p{L}\p{N}_])_(?=\S)(.+?)(?<=\S)_(?![\p{L}\p{N}_])/gu, '$1<i>$2</i>')
-      .replace(/~~(?=\S)(.+?)(?<=\S)~~/g, '<s>$1</s>')
-  } else {
-    s = spans(s, ['**'], null, () => true, (x) => `<b>${x}</b>`)
-    // underscores mark only at the edges of words (letters of any script): snake__case__name and tên_biến are text
-    s = spans(s, ['__'], NOT_WORD, endsWord, (x) => `<b>${x}</b>`)
-    s = spans(s, ['*'], /[^*\w]/, (c) => c !== '*', (x) => `<i>${x}</i>`)
-    s = spans(s, ['_'], NOT_WORD, endsWord, (x) => `<i>${x}</i>`)
-    s = spans(s, ['~~'], null, () => true, (x) => `<s>${x}</s>`)
-  }
+  // A span does not go over a line terminator: the marks are looked for between two of them. (A line has none; a text
+  // given whole may, and a line separator in a megabyte of `**a ` was read with the patterns `spans` stands for.)
+  s = s
+    .split(/([\n\r\u2028\u2029])/)
+    .map((part, k) => (k % 2 ? part : emph(part)))
+    .join('')
   return s.replace(/\u0000(\d+)\u0000/g, (_, i: string) => `<code>${code[Number(i)]}</code>`).replace(/\u0001(\d+)\u0001/g, (_, i: string) => lit[Number(i)])
 }
 
@@ -467,7 +482,9 @@ export function markdownToHtml(md: string): string {
       const kind = li[1] ? 'ul' : 'ol'
       if (list !== kind) {
         closeList()
-        out.push(`<${kind}>`)
+        // a numbered list counts from its first number: "3. x", or the rest of a list a code block cut ("2. next")
+        const n = kind === 'ol' ? Number(li[2]) : 1
+        out.push(`<${kind}${n !== 1 && n <= 32767 ? ` start="${n}"` : ''}>`)
         list = kind
       }
       out.push(`<li>${mathInline(li[3].replace(/^\[[ xX]\]\s+/, (m) => (m[1] === ' ' ? '☐ ' : '☑ ')))}</li>`)
@@ -539,7 +556,7 @@ function headingStyles(): string {
   return x
 }
 
-function numberingXml(nums: ('bullet' | 'number')[]): string {
+function numberingXml(nums: { kind: 'bullet' | 'number'; start?: number }[]): string {
   const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
   const BULLETS = ['•', '◦', '▪']
   const FORMATS = ['decimal', 'lowerLetter', 'lowerRoman']
@@ -554,9 +571,9 @@ function numberingXml(nums: ('bullet' | 'number')[]): string {
   x += `<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/>${lvls('bullet')}</w:abstractNum>`
   x += `<w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="hybridMultilevel"/>${lvls('number')}</w:abstractNum>`
   // one instance per list, numbered lists restart at 1
-  nums.forEach((kind, k) => {
+  nums.forEach(({ kind, start }, k) => {
     x += `<w:num w:numId="${k + 1}"><w:abstractNumId w:val="${kind === 'bullet' ? 0 : 1}"/>`
-    if (kind === 'number') x += '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride>'
+    if (kind === 'number') x += `<w:lvlOverride w:ilvl="0"><w:startOverride w:val="${start ?? 1}"/></w:lvlOverride>`
     x += '</w:num>'
   })
   return x + '</w:numbering>'
@@ -608,7 +625,7 @@ class BodyWriter {
   readonly links: string[] = []
   /** pictures (diagrams as SVG text, pictures as bytes): their part names and data */
   readonly media: { name: string; data: string | Uint8Array }[] = []
-  readonly nums: ('bullet' | 'number')[] = []
+  readonly nums: { kind: 'bullet' | 'number'; start?: number }[] = []
   /** code paragraph styles by language: their ids */
   readonly codeIds = new Map<string, string>()
   /** an equation was written (the document declares Office Math) */
@@ -652,7 +669,7 @@ class BodyWriter {
       else if (p.heading && p.heading >= 1 && p.heading <= 6) pPr += `<w:pStyle w:val="Heading${p.heading}"/>`
       else if (list) pPr += '<w:pStyle w:val="ListParagraph"/>'
       if (list) {
-        if (list !== prevList) this.nums.push(list)
+        if (list !== prevList || p.start !== undefined) this.nums.push({ kind: list, ...(p.start !== undefined && list === 'number' ? { start: p.start } : {}) })
         pPr += `<w:numPr><w:ilvl w:val="${Math.max(0, Math.min(8, p.level ?? 0))}"/><w:numId w:val="${this.nums.length}"/></w:numPr>`
       }
       prevList = list

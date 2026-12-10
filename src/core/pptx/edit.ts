@@ -363,9 +363,9 @@ async function newSlideXml(pres: PptxPresentation, layoutPath: string | undefine
       const type = getAttr(ph, 'type')
       if (type && ['dt', 'ftr', 'sldNum'].includes(type)) continue
       const name = getAttr(kidOf(kidOf(sp, 'nvSpPr'), 'cNvPr') ?? sp, 'name') ?? `Placeholder ${id}`
-      const phXml = `<p:ph${type ? ` type="${type}"` : ''}${getAttr(ph, 'idx') ? ` idx="${getAttr(ph, 'idx')}"` : ''}/>`
+      const phXml = `<p:ph${type ? ` type="${escAttr(type)}"` : ''}${getAttr(ph, 'idx') ? ` idx="${escAttr(getAttr(ph, 'idx')!)}"` : ''}/>`
       shapes +=
-        `<p:sp><p:nvSpPr><p:cNvPr id="${id++}" name="${escText(name)}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr>${phXml}</p:nvPr></p:nvSpPr>` +
+        `<p:sp><p:nvSpPr><p:cNvPr id="${id++}" name="${escAttr(name)}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr>${phXml}</p:nvPr></p:nvSpPr>` +
         `<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US" dirty="0"/></a:p></p:txBody></p:sp>`
     }
   }
@@ -374,6 +374,48 @@ async function newSlideXml(pres: PptxPresentation, layoutPath: string | undefine
     `<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>` +
     `${shapes}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>`
   )
+}
+
+/** the first element of that local name under `n`, however deep */
+function findEl(n: RNode, name: string): RNode | undefined {
+  for (const c of kidsOf(n)) {
+    if (local(c.q) === name) return c
+    const deep = findEl(c, name)
+    if (deep) return deep
+  }
+  return undefined
+}
+
+/**
+ * The sections of the presentation, after its list of slides changed: a slide that is gone leaves its section, a new
+ * or moved one (`placed`, its id) joins the section of the slide before it (of the one after it, when it is the
+ * first). Without this a deleted slide stayed in its section, a new one was in none, and a moved one in a section it
+ * no longer stood in: PowerPoint asks to repair such a file.
+ */
+function syncSections(root: RNode, lst: RNode, placed?: string): void {
+  const sectionLst = findEl(root, 'sectionLst')
+  const sections = sectionLst ? kidsOf(sectionLst, 'section') : []
+  if (!sections.length) return
+  const order = kidsOf(lst, 'sldId').map((x) => getAttr(x, 'id') ?? '')
+  const was = new Map<string, RNode>()
+  for (const sec of sections) for (const e of kidsOf(kidOf(sec, 'sldIdLst'), 'sldId')) {
+    const id = getAttr(e, 'id')
+    if (id && id !== placed && !was.has(id)) was.set(id, sec)
+  }
+  const of: RNode[] = []
+  for (const [k, id] of order.entries()) {
+    // (the first slide, new: the section of the first slide that has one)
+    of[k] = was.get(id) ?? of[k - 1] ?? order.slice(k + 1).map((x) => was.get(x)).find((x) => x) ?? sections[0]
+  }
+  for (const sec of sections) {
+    const P = prefixOf(sec.q)
+    const ids = order.filter((_, k) => of[k] === sec)
+    const list = el(P + 'sldIdLst', {}, ids.map((id) => el(P + 'sldId', { id })))
+    const old = kidOf(sec, 'sldIdLst')
+    if (old) sec.c[sec.c.indexOf(old)] = list
+    else sec.c.unshift(list)
+    sec.self = false
+  }
 }
 
 async function insertSlidePart(pres: PptxPresentation, after: number, xml: string, rels: string): Promise<void> {
@@ -390,6 +432,7 @@ async function insertSlidePart(pres: PptxPresentation, after: number, xml: strin
   const at = after < 0 ? 0 : lst.c.indexOf(items[Math.min(after, items.length - 1)]) + 1
   lst.c.splice(at, 0, entry)
   lst.self = false
+  syncSections(root, lst, String(id))
   pres.pkg.setPart(pres.mainPath, serialize(nodes))
 }
 
@@ -472,10 +515,16 @@ async function applySlideOp(pres: PptxPresentation, op: SlideOp): Promise<Presen
     case 'delete': {
       const s = slides[op.index]
       if (!s || slides.length <= 1) break
-      const { nodes, lst } = await presNodes(pres)
+      const { nodes, root, lst } = await presNodes(pres)
       const rels = await pres.pkg.rels(pres.mainPath)
       const entry = kidsOf(lst, 'sldId').find((x) => rels.get(getAttr(x, 'r:id') ?? '')?.target === s.path)
       if (entry) lst.c.splice(lst.c.indexOf(entry), 1)
+      syncSections(root, lst)
+      // a custom show names its slides by their relationship, which goes with the slide
+      for (const show of kidsOf(kidOf(root, 'custShowLst'), 'custShow')) {
+        const list = kidOf(show, 'sldLst')
+        if (list) list.c = list.c.filter((c) => !(isNode(c) && rels.get(getAttr(c, 'r:id') ?? '')?.target === s.path))
+      }
       pres.pkg.setPart(pres.mainPath, serialize(nodes))
       const srels = await pres.pkg.rels(s.path)
       const notes = relOfType(srels, 'notesSlide')?.target
@@ -496,7 +545,7 @@ async function applySlideOp(pres: PptxPresentation, op: SlideOp): Promise<Presen
       break
     }
     case 'move': {
-      const { nodes, lst } = await presNodes(pres)
+      const { nodes, root, lst } = await presNodes(pres)
       const items = kidsOf(lst, 'sldId')
       const item = items[op.from]
       if (!item || op.to < 0 || op.to >= items.length) break
@@ -504,6 +553,7 @@ async function applySlideOp(pres: PptxPresentation, op: SlideOp): Promise<Presen
       const rest = kidsOf(lst, 'sldId')
       const at = op.to >= rest.length ? lst.c.length : lst.c.indexOf(rest[op.to])
       lst.c.splice(at, 0, item)
+      syncSections(root, lst, getAttr(item, 'id'))
       pres.pkg.setPart(pres.mainPath, serialize(nodes))
       break
     }

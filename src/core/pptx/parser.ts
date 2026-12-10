@@ -4,7 +4,7 @@ import { readPptxComments, PptxComments, writePptxComments } from './comments'
 import { cssFont } from '../fonts'
 import { OpcPackage, relOfType, relsOfType, type Rels } from '../opc'
 import { parseTheme, type Theme } from '../theme'
-import { emuToPx } from '../units'
+import { EMU_PER_PX, emuToPx } from '../units'
 import { decodeXml, kid, kids, num, path, textOf, type XEl } from '../xml'
 import { chartKeys, MAX_READ_POINTS, pointBudget, readSavedChart, showable, type ChartModel } from '../xlsx/chart'
 import type { Box, Fill, PParaSpec, PresentationMeta, PRunSet, SlideEl, SlideModel, Stroke, TCell, TextBody, TPara, TRun } from './types'
@@ -458,6 +458,7 @@ export class PptxPresentation {
       h: this.meta.h,
       bg: r.background(),
       els,
+      ...(Object.keys(r.groups).length ? { groups: r.groups } : {}),
       hidden: slide.root.a.show === '0' || slide.root.a.show === 'false',
       title: r.title,
       notes: await this.notesOf(slide.rels),
@@ -653,6 +654,37 @@ function clrMapOf(root: XEl, inherited: Record<string, string>): Record<string, 
 type Xform = (b: Box) => Box
 const identity: Xform = (b) => b
 
+/**
+ * A box of a group that is flipped or turned: where the group puts it, and how it is turned itself. The group turns
+ * about its own centre; a flip mirrors where the box is, flips it, and turns it the other way.
+ */
+function turnedWith(b: Box, g: Box): Box {
+  const gx = g.x + g.w / 2
+  const gy = g.y + g.h / 2
+  let dx = b.x + b.w / 2 - gx
+  let dy = b.y + b.h / 2 - gy
+  let rot = b.rot ?? 0
+  let flipH = !!b.flipH
+  let flipV = !!b.flipV
+  if (g.flipH) {
+    dx = -dx
+    flipH = !flipH
+    rot = -rot
+  }
+  if (g.flipV) {
+    dy = -dy
+    flipV = !flipV
+    rot = -rot
+  }
+  const a = ((g.rot ?? 0) * Math.PI) / 180
+  const out: Box = { x: gx + dx * Math.cos(a) - dy * Math.sin(a) - b.w / 2, y: gy + dx * Math.sin(a) + dy * Math.cos(a) - b.h / 2, w: b.w, h: b.h }
+  rot = (((rot + (g.rot ?? 0)) % 360) + 360) % 360
+  if (rot) out.rot = rot
+  if (flipH) out.flipH = true
+  if (flipV) out.flipV = true
+  return out
+}
+
 function readXfrm(x: XEl | undefined): Box | undefined {
   if (!x) return undefined
   const off = kid(x, 'off')
@@ -676,6 +708,8 @@ class SlideRenderer {
   title: string | undefined
   /** chart frames walked: their placeholders and their chart parts, read after the walk */
   readonly charts: { el: SlideEl & { t: 'placeholder' }; target: string }[] = []
+  /** the frames of the slide's own groups, by id (see `SlideModel.groups`) */
+  readonly groups: Record<number, Box> = {}
   constructor(
     private pres: PptxPresentation,
     private slide: Part,
@@ -941,12 +975,14 @@ class SlideRenderer {
           let text = textOf(kid(c, 't'))
           if (c.n === 'fld' && c.a.type === 'slidenum') text = String(this.index + 1)
           const hrefId = path(c, 'rPr', 'hlinkClick')?.a['r:id']
-          const href = hrefId ? rels.get(hrefId)?.target : undefined
+          const link = hrefId ? rels.get(hrefId) : undefined
+          // (a link to another slide is a part of the file, not an address: it looks like a link and leads nowhere)
+          const href = link?.external ? link.target : undefined
           runs.push({
             text,
             sz: (rp.sz ?? 18) * fontScale,
-            b: rp.b, i: rp.i, u: rp.u || !!href, strike: rp.strike,
-            color: rp.color ?? (href ? this.theme.colors.hlink : undefined),
+            b: rp.b, i: rp.i, u: rp.u || !!link, strike: rp.strike,
+            color: rp.color ?? (link ? this.theme.colors.hlink : undefined),
             font: rp.font, baseline: rp.baseline, caps: rp.caps, href, hl: rp.hl, src,
             ...(c.n === 'fld' ? { fld: true } : {}),
           })
@@ -1136,7 +1172,15 @@ class SlideRenderer {
     const cy = emuToPx(num(chOff?.a.y, 0))
     const sx = chExt && num(chExt.a.cx) ? num(ext.a.cx, 0)! / num(chExt.a.cx, 1)! : 1
     const sy = chExt && num(chExt.a.cy) ? num(ext.a.cy, 0)! / num(chExt.a.cy, 1)! : 1
-    const local: Xform = (b) => xf({ ...b, x: ox + (b.x - cx) * sx, y: oy + (b.y - cy) * sy, w: b.w * sx, h: b.h * sy })
+    const frame = readXfrm(x)!
+    const turns = !!(frame.rot || frame.flipH || frame.flipV)
+    const local: Xform = (b) => {
+      const placed = { ...b, x: ox + (b.x - cx) * sx, y: oy + (b.y - cy) * sy, w: b.w * sx, h: b.h * sy }
+      return xf(turns ? turnedWith(placed, frame) : placed)
+    }
+    // a group of the slide itself (not one inside another): the frame the editor moves and sizes
+    const id = Number(kid(el.c[0], 'cNvPr')?.a.id)
+    if (part === this.slide && top !== undefined && id === top) this.groups[top] = xf(frame)
     this.walk(part, el, local, out, skipPh, top)
   }
 
@@ -1294,8 +1338,9 @@ function customPath(cg: XEl, box: Box): string | undefined {
   const paths = kids(kid(cg, 'pathLst'), 'path')
   let d = ''
   for (const p of paths) {
-    const pw = num(p.a.w) || 1
-    const ph = num(p.a.h) || 1
+    // a path without its own size is in the shape's EMU (it was taken as 1 × 1: the drawing 9525 times too large)
+    const pw = num(p.a.w) || box.w * EMU_PER_PX || 1
+    const ph = num(p.a.h) || box.h * EMU_PER_PX || 1
     const sx = box.w / pw
     const sy = box.h / ph
     const pt = (el: XEl | undefined) => `${(num(el?.a.x, 0)! * sx).toFixed(2)} ${(num(el?.a.y, 0)! * sy).toFixed(2)}`

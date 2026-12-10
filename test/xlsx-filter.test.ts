@@ -173,10 +173,10 @@ describe('xlsx filter', () => {
   test('a protected sheet refuses the filter unless it allows it, and never lets it be put on or off', async () => {
     const tail = (extra: string) => `<sheetProtection sheet="1"${extra}/><autoFilter ref="A1:C7"/>`
     const locked = await open(tail(''))
-    expect(op(locked, { op: 'filterBy', col: 0, shown: ['Lime'] })).rejects.toThrow(/protected: filtering is not allowed/)
+    await expect(op(locked, { op: 'filterBy', col: 0, shown: ['Lime'] })).rejects.toThrow(/protected: filtering is not allowed/)
     const allowed = await open(tail(' autoFilter="0"'))
     expect(layoutHidden(await op(allowed, { op: 'filterBy', col: 0, shown: ['Lime'] }))).toEqual([1, 2, 3, 4, 6])
-    expect(op(allowed, { op: 'filter', range: null })).rejects.toThrow(/protected/)
+    await expect(op(allowed, { op: 'filter', range: null })).rejects.toThrow(/protected/)
     // a sheet with a protection and no filter: the filter goes after the protection, as the schema orders them
     const o = await openBook(await book({ sheets: [{ name: 'Data', rows: rows(GRID), tail: '<mergeCells count="1"><mergeCell ref="E1:F1"/></mergeCells>' }] }))
     await op(o, { op: 'filter', range: ALL })
@@ -199,8 +199,8 @@ describe('xlsx filter', () => {
       '<tableColumns count="3"><tableColumn id="1" name="Fruit"/><tableColumn id="2" name="Color"/><tableColumn id="3" name="Qty"/></tableColumns></table>'
     const rels = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>'
     const o = await open('<tableParts count="1"><tablePart r:id="rId1"/></tableParts>', { parts: { 'xl/tables/table1.xml': table, 'xl/worksheets/_rels/sheet1.xml.rels': rels } })
-    expect(op(o, { op: 'filter', range: ALL })).rejects.toThrow(/part of a table/)
-    expect(op(o, { op: 'filter', range: { r0: 6, c0: 2, r1: 9, c1: 5 } })).rejects.toThrow(/part of a table/)
+    await expect(op(o, { op: 'filter', range: ALL })).rejects.toThrow(/part of a table/)
+    await expect(op(o, { op: 'filter', range: { r0: 6, c0: 2, r1: 9, c1: 5 } })).rejects.toThrow(/part of a table/)
     expect(await (await o.save()).text('xl/worksheets/sheet1.xml')).not.toContain('ref="A1:C7"')
   })
 

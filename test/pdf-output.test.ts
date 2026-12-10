@@ -427,7 +427,7 @@ describe('slides as pages', () => {
     // named, a hidden slide is still left out: a list of slides does not show what was hidden
     expect(await count({ slides: [0, 1] })).toBe('1')
     expect(await count({ slides: [1], hidden: true })).toBe('1')
-    expect(engine.call('pdf', [{ slides: [1] }])).rejects.toThrow('Every slide asked for is hidden')
+    await expect(engine.call('pdf', [{ slides: [1] }])).rejects.toThrow('Every slide asked for is hidden')
   })
 
   test('a page as SVG', () => {
@@ -446,7 +446,7 @@ describe('review: hostile input, copied text, licenses', () => {
     let svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><rect id="a0" width="1" height="1"/>'
     for (let i = 1; i <= 20; i++) svg += `<g id="a${i}"><use href="#a${i - 1}"/><use href="#a${i - 1}"/></g>`
     svg += '</defs><use href="#a20"/></svg>'
-    expect(svgItems(svg, book())).rejects.toThrow(/is not drawn/)
+    await expect(svgItems(svg, book())).rejects.toThrow(/is not drawn/)
     const loop = await svgItems('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><g id="g"><rect width="1" height="1"/><use href="#g"/></g></svg>', book())
     const flat = (items: DrawItem[]): DrawItem[] => items.flatMap((i) => (i.t === 'group' ? flat(i.items) : [i]))
     expect(flat(loop).length).toBe(2)
@@ -457,7 +457,7 @@ describe('review: hostile input, copied text, licenses', () => {
     // 16 MB of zeros behind a 1 × 1 picture
     const raw = await deflate(new Uint8Array(16 * 1024 * 1024))
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, ...chunk('IHDR', [0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]), ...chunk('IDAT', raw), ...chunk('IEND', [])])
-    expect(decodePng(png)).rejects.toThrow(/much longer than its pixels/)
+    await expect(decodePng(png)).rejects.toThrow(/much longer than its pixels/)
     const gif = Uint8Array.from(atob('R0lGODlhAQABAPAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw=='), (c) => c.charCodeAt(0))
     // the frame (its descriptor at byte 27) says 9000 × 9000
     gif.set([0x28, 0x23, 0x28, 0x23], 32)
@@ -568,8 +568,8 @@ describe('review: hostile input, copied text, licenses', () => {
     expect(warnings).toEqual(['A picture could not be read: gone'])
     const engine = new Engine(() => {})
     await engine.open(new Uint8Array(readFileSync('playground/public/samples/sample.pptx')), { name: 'sample.pptx' })
-    expect(engine.call('pdf', [{ slides: [] }])).rejects.toThrow('No slides were asked for')
-    expect(writePdf([])).rejects.toThrow(/at least one page/)
+    await expect(engine.call('pdf', [{ slides: [] }])).rejects.toThrow('No slides were asked for')
+    await expect(writePdf([])).rejects.toThrow(/at least one page/)
   })
 
   test('a cropped, flipped picture shows its cropped part mirrored in the frame', async () => {
@@ -594,7 +594,7 @@ describe('re-check: budgets, names, boxes', () => {
     for (let i = 0; i < 4000; i++) d += ` L${i % 10} ${i % 7}`
     let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><clipPath id="c"><path d="${d}"/></clipPath><rect id="r" width="1" height="1" clip-path="url(#c)"/></defs>`
     for (let i = 0; i < 251; i++) svg += '<use href="#r"/>'
-    expect(svgItems(svg + '</svg>', book())).rejects.toThrow(/path segments is not drawn/)
+    await expect(svgItems(svg + '</svg>', book())).rejects.toThrow(/path segments is not drawn/)
   })
 
   test('a picture part that throws, or rejects with anything, is left out', async () => {
@@ -658,7 +658,7 @@ describe('re-check: budgets, names, boxes', () => {
     const raw = await deflate(new Uint8Array([0, 7]))
     const png = (data: Uint8Array) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, ...chunk('IHDR', [0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]), ...chunk('IDAT', data), ...chunk('IEND', [])])
     expect([...(await decodePng(png(raw))).color]).toEqual([7])
-    expect(decodePng(png(raw.subarray(0, raw.length - 4)))).rejects.toThrow(/damaged/)
+    await expect(decodePng(png(raw.subarray(0, raw.length - 4)))).rejects.toThrow(/damaged/)
   })
 
   test('a line can end after an ideograph of two UTF-16 units', async () => {

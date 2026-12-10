@@ -292,6 +292,34 @@ describe('Word 97 binary → DOCX', () => {
     expect(runOf(paras[0], 'first')!.s.b).toBeFalsy()
   })
 
+  test('a piece sprm with the value 0 is applied: bold off over a bold run', async () => {
+    const d = new DocBuilder()
+    d.splitPieces = true
+    // isprm 0x55 is sprmCFBold
+    d.piecePrm0 = [0x55, 0]
+    d.p('Ünïcödé first half')
+    d.p([{ text: 'ascii second half', c: C.bold() }])
+    const { paras } = await open(d.build())
+    expect(runOf(paras[1], 'second')!.s.b).toBeFalsy()
+    // the same run without the piece's sprm is bold
+    const plain = new DocBuilder()
+    plain.p([{ text: 'ascii second half', c: C.bold() }])
+    expect(runOf((await open(plain.build())).paras[0], 'second')!.s.b).toBe(true)
+  })
+
+  test('mirrored margins are read from their own bit, not from the one that says changes are tracked', async () => {
+    const settings = async (set: (d: DocBuilder) => void) => {
+      const d = new DocBuilder()
+      set(d)
+      d.p('text')
+      const { engine } = await open(d.build())
+      const zip = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+      return zip.text('word/settings.xml')
+    }
+    expect(await settings((d) => (d.mirrorMargins = true))).toContain('<w:mirrorMargins/>')
+    expect(await settings((d) => (d.revMarking = true))).not.toContain('<w:mirrorMargins/>')
+  })
+
   test('tracked changes', async () => {
     const d = new DocBuilder()
     d.authors = ['Alice', 'Bob']

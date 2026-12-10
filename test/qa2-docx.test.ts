@@ -357,6 +357,17 @@ describe('P3-035 / P3-036 list styles and legal numbering', () => {
     const file = await mkDocx(li(2, 0, 'A') + li(2, 1, 'A.i') + li(2, 0, 'B'), { 'word/numbering.xml': numbering, 'word/styles.xml': styles })
     expect(marks((await openDocx(file)).blocks)).toEqual(['A)', 'i.', 'B)'])
   })
+  test('lvlRestart: a level that never counts again, one that counts again after a level above', async () => {
+    // (it was read and not used: every deeper level counted from 1 again after any item above it)
+    const numbering = (restart: string) =>
+      `<?xml version="1.0"?><w:numbering ${WNS}><w:abstractNum w:abstractNumId="0">${lvl(0, 'decimal', '%1.')}${lvl(1, 'decimal', '%1.%2')}${lvl(2, 'lowerLetter', '%3)', restart)}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`
+    const body = li(1, 0, 'a') + li(1, 1, 'b') + li(1, 2, 'x') + li(1, 1, 'c') + li(1, 2, 'y') + li(1, 0, 'd') + li(1, 1, 'e') + li(1, 2, 'z')
+    const of = async (restart: string) => marks((await openDocx(await mkDocx(body, { 'word/numbering.xml': numbering(restart) }))).blocks)
+    expect(await of('')).toEqual(['1.', '1.1', 'a)', '1.2', 'a)', '2.', '2.1', 'a)'])
+    expect(await of('<w:lvlRestart w:val="0"/>')).toEqual(['1.', '1.1', 'a)', '1.2', 'b)', '2.', '2.1', 'c)'])
+    // after the first level only: an item of the second does not start it again
+    expect(await of('<w:lvlRestart w:val="1"/>')).toEqual(['1.', '1.1', 'a)', '1.2', 'b)', '2.', '2.1', 'a)'])
+  })
   test('isLgl turns every number of the level into an Arabic one', async () => {
     const numbering = `<?xml version="1.0"?><w:numbering ${WNS}><w:abstractNum w:abstractNumId="0">${lvl(0, 'upperRoman', 'Chapter %1')}${lvl(1, 'lowerLetter', '%1.%2', '<w:isLgl/>')}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`
     const file = await mkDocx(li(1, 0, 'a') + li(1, 1, 'b') + li(1, 0, 'c') + li(1, 1, 'd'), { 'word/numbering.xml': numbering })

@@ -83,19 +83,21 @@ export function geomPath(geom: string, w: number, h: number, adj: Adj): string {
       return regular(w, h, 10)
     case 'dodecagon':
       return regular(w, h, 12)
+    // the inner radius, from the shape's `adj` (a 50000th of the outer one), the defaults of the presets
     case 'star4':
-      return star(w, h, 4, 0.38)
     case 'star5':
-      return star(w, h, 5, 0.38)
     case 'star6':
-      return star(w, h, 6, 0.5)
+    case 'star7':
     case 'star8':
-      return star(w, h, 8, 0.6)
     case 'star10':
     case 'star12':
     case 'star16':
     case 'star24':
-      return star(w, h, Number(geom.slice(4)), 0.7)
+    case 'star32': {
+      const n = Number(geom.slice(4))
+      const def = ({ 4: 12500, 5: 19098, 6: 28868, 7: 34601, 8: 38250, 10: 42533 } as Record<number, number>)[n] ?? 37500
+      return star(w, h, n, Math.min(1, 2 * a(adj, 'adj', def)))
+    }
     case 'homePlate': {
       const o = ss * a(adj, 'adj', 50000)
       return poly([[0, 0], [w - o, 0], [w, h / 2], [w - o, h], [0, h]])
@@ -139,10 +141,20 @@ export function geomPath(geom: string, w: number, h: number, adj: Adj): string {
       const o = ss * a(adj, 'adj1', 16667)
       return poly([[o, 0], [w - o, 0], [w, o], [w, h], [0, h], [0, o]])
     }
-    case 'round1Rect':
+    case 'round1Rect': {
+      // the top right corner only
+      const r = Math.min(ss / 2, ss * a(adj, 'adj', 16667))
+      return `M0 0 H${f(w - r)} A${f(r)} ${f(r)} 0 0 1 ${f(w)} ${f(r)} V${f(h)} H0 Z`
+    }
     case 'round2SameRect': {
-      const r = ss * a(adj, 'adj1', 16667) || ss * a(adj, 'adj', 16667)
-      return `M${f(r)} 0 H${f(w - r)} A${f(r)} ${f(r)} 0 0 1 ${f(w)} ${f(r)} V${f(h)} H0 V${f(r)} A${f(r)} ${f(r)} 0 0 1 ${f(r)} 0 Z`
+      // the two top corners (adj1), the two bottom ones (adj2, none by default)
+      const r = Math.min(ss / 2, ss * a(adj, 'adj1', 16667))
+      const q = Math.min(ss / 2, ss * a(adj, 'adj2', 0))
+      return (
+        `M${f(r)} 0 H${f(w - r)} A${f(r)} ${f(r)} 0 0 1 ${f(w)} ${f(r)} V${f(h - q)}` +
+        (q ? ` A${f(q)} ${f(q)} 0 0 1 ${f(w - q)} ${f(h)} H${f(q)} A${f(q)} ${f(q)} 0 0 1 0 ${f(h - q)}` : ` H0`) +
+        ` V${f(r)} A${f(r)} ${f(r)} 0 0 1 ${f(r)} 0 Z`
+      )
     }
     case 'can':
     case 'flowChartMagneticDisk': {

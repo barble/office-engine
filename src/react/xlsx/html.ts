@@ -13,12 +13,27 @@ export function htmlToTsv(html: string): string {
   const table = doc.querySelector('table')
   if (!table) return text(doc.body)
   const lines: string[] = []
+  /** rows below the one being read that a cell above still covers, by column */
+  const covered: number[] = []
   for (const tr of Array.from(table.rows)) {
     const vals: string[] = []
-    for (const td of Array.from(tr.cells)) {
-      vals.push(tsvCell(text(td)))
-      for (let i = 1; i < Math.min(100, td.colSpan || 1); i++) vals.push('')
+    // (a cell over several rows keeps its column in those below: without this the cells after it stood a column left)
+    const under = () => {
+      while (covered[vals.length] > 0) {
+        covered[vals.length]--
+        vals.push('')
+      }
     }
+    for (const td of Array.from(tr.cells)) {
+      under()
+      const at = vals.length
+      const across = Math.min(100, td.colSpan || 1)
+      vals.push(tsvCell(text(td)))
+      for (let i = 1; i < across; i++) vals.push('')
+      const down = Math.min(10_000, td.rowSpan || 1)
+      if (down > 1) for (let i = 0; i < across; i++) covered[at + i] = down - 1
+    }
+    under()
     lines.push(vals.join('\t'))
   }
   return lines.join('\n')

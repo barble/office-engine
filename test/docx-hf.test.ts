@@ -42,6 +42,25 @@ describe('docx headers / footers', () => {
     expect(lineOf(re.meta.header?.[0])).toBe(lineOf(meta.header?.[0]))
   })
 
+  test('a last section that names no header has the one of the section before it', async () => {
+    const zip = await ZipArchive.open(new BlobSource(Bun.file(S('sample.docx')) as unknown as Blob))
+    const { rebuildZip } = await import('../src/core/zipwrite')
+    const xml = await zip.text('word/document.xml')
+    const refs = xml.match(/<w:(header|footer)Reference [^>]*\/>/g)!
+    expect(refs.length).toBeGreaterThan(1)
+    // the references in a first section that ends after the first paragraph; the last section linked to it (none of its own)
+    const linked = xml
+      .replace(/<w:(header|footer)Reference [^>]*\/>/g, '')
+      .replace('</w:p>', `</w:p><w:p><w:pPr><w:sectPr>${refs.join('')}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:pPr></w:p>`)
+    const src = await rebuildZip(zip, new Map([['word/document.xml', linked]]), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+    const whole = await open(new Blob([await Bun.file(S('sample.docx')).arrayBuffer()]))
+    const { meta } = await open(src)
+    // (there was no header and no footer on any page)
+    expect(meta.header?.map(lineOf)).toEqual(whole.meta.header!.map(lineOf))
+    expect(meta.footer?.map(lineOf)).toEqual(whole.meta.footer!.map(lineOf))
+    expect(meta.header!.length).toBeGreaterThan(0)
+  })
+
   test('a document without headers gets new parts, references and "different first page"', async () => {
     const { engine, meta } = await open(await blank())
     expect(meta.header).toBeUndefined()

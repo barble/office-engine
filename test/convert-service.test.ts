@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { BusyError, convert, ConvertError, Converter, createHandler, findFonts, pageRanges, TimeoutError, withGenerics } from '../packages/convert/src/index'
 import { testFont } from './font-builder'
+import { book, rows } from './xlsx-builder'
 import { rowsToXlsx } from '../src/core/convert'
 import { Engine } from '../src/core/worker/engine'
 import { ZipArchive } from '../src/core/zip'
@@ -70,6 +71,18 @@ describe('convert', () => {
     expect(await convert(S('sample.xlsx'), { to: 'pdf' }).catch((e) => e.message)).toContain('#47')
     expect(await convert(S('sample.xlsx'), { to: 'csv', sheet: 'No such sheet' }).catch((e) => e.code)).toBe('unsupported')
     expect(await convert(S('sample.xlsx'), { to: 'csv', sheet: 0.5 }).catch((e) => e.code)).toBe('unsupported')
+  })
+
+  test('a sheet is asked for by its name, also one that is a number; else by its index', async () => {
+    const wb = new Uint8Array(await (await book({ sheets: ['2023', '2024', '1', 'Notes'].map((name) => ({ name, rows: rows([[`sheet ${name}`]]) })) })).arrayBuffer())
+    const csv = async (sheet: string | number) => text((await convert(wb, { name: 'years.xlsx', to: 'csv', sheet })).data).trim()
+    expect(await csv('2024')).toBe('sheet 2024')
+    expect(await csv('1')).toBe('sheet 1')
+    expect(await csv('Notes')).toBe('sheet Notes')
+    // no sheet of that name: the index, from 0
+    expect(await csv('0')).toBe('sheet 2023')
+    expect(await csv(3)).toBe('sheet Notes')
+    expect(await convert(wb, { name: 'years.xlsx', to: 'csv', sheet: '7' }).catch((e) => e.code)).toBe('unsupported')
   })
 
   test('what is written, and what a gzip-compressed file unpacks to, is limited', async () => {
@@ -456,9 +469,9 @@ describe('PDF: review', () => {
     const other = pool.convert(S('sample.pptx'), { to: 'pdf' })
     expect(pool.load.queued).toBe(2)
     ac.abort(new Error('gone'))
-    expect(waiting).rejects.toThrow('gone')
+    await expect(waiting).rejects.toThrow('gone')
     await pool.close()
-    expect(other).rejects.toThrow('closed')
+    await expect(other).rejects.toThrow('closed')
     // (a closed converter does not start the search; a list found late changes nothing)
     found?.(fonts)
     const failing = new Converter({ workers: 1, fonts: () => { throw new Error('no folders') } })
@@ -514,7 +527,7 @@ describe('PDF: re-check', () => {
     let found!: (l: typeof fonts) => void
     const pool = new Converter({ workers: 1, bytes: 1, fonts: () => new Promise((r) => (found = r)) })
     const first = pool.convert(new Uint8Array(2), { to: 'pdf' }).catch((e) => e)
-    expect(pool.convert(new Uint8Array(2), { to: 'pdf' })).rejects.toBeInstanceOf(BusyError)
+    await expect(pool.convert(new Uint8Array(2), { to: 'pdf' })).rejects.toBeInstanceOf(BusyError)
     // (the font list is asked for a moment later)
     await new Promise((r) => setTimeout(r, 0))
     found(fonts)

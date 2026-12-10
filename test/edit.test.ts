@@ -5,6 +5,7 @@ import type { Block, EditResult, Paragraph, StyleSetResult } from '../src/core/d
 import { ZipArchive } from '../src/core/zip'
 import { BlobSource } from '../src/core/source'
 import { rebuildZip, writeZip } from '../src/core/zipwrite'
+import { book, rows } from './xlsx-builder'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
 const file = (n: string) => Bun.file(S(n)) as unknown as Blob
@@ -66,7 +67,6 @@ describe('docx write-back', () => {
     const re = await openDocx(saved)
     const rps = paras(re.blocks)
     const p1 = rps.find((p) => textOf(p).startsWith('Hello, café'))!
-    expect(p1).toBeDefined()
     const r0 = p1.runs[0] as any
     expect(r0.s.b).toBe(true)
     expect(textOf(p1)).toContain('example.com')
@@ -178,6 +178,28 @@ describe('pptx write-back', () => {
     // other slides untouched
     const s0: any = await re.call('pptx.slide', [0])
     expect(s0.els.some((e: any) => e.text?.paras[0]?.runs[0]?.text === 'office-engine')).toBe(true)
+  })
+})
+
+describe('docx: a new numbered list next to numbered headings', () => {
+  test('the list of the headings is not the one a new list item joins', async () => {
+    const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    const zip = await ZipArchive.open(new BlobSource(file('sample.docx')))
+    // a list whose first level numbers the headings, before every other list of the file
+    const lvl = '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading1"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/></w:lvl>'
+    const numbering = (await zip.text('word/numbering.xml'))
+      .replace('<w:abstractNum ', `<w:abstractNum w:abstractNumId="90"><w:multiLevelType w:val="multilevel"/>${lvl}</w:abstractNum><w:abstractNum `)
+      .replace('<w:num ', '<w:num w:numId="90"><w:abstractNumId w:val="90"/></w:num><w:num ')
+    const { engine, blocks } = await openDocx(await rebuildZip(zip, new Map([['word/numbering.xml', numbering]]), DOCX))
+    const target = paras(blocks).find((p) => textOf(p).startsWith('This document shows'))!
+    const res = (await engine.call('docx.edit', [{ anchor: target.pid, list: [{ ...paraSpec([{ ...target, edited: true }]), pd: { list: 'number' } }], want: true }])) as EditResult
+    expect((res.blocks[target.pid!][0] as Paragraph).lst).toBe('number')
+    const xml = await partText((await engine.call('save', [])) as Blob, 'word/document.xml')
+    const at = xml.indexOf('This document shows')
+    const numId = /<w:numId w:val="(\d+)"\/>/.exec(xml.slice(xml.lastIndexOf('<w:p>', at) < 0 ? xml.lastIndexOf('<w:p ', at) : Math.max(xml.lastIndexOf('<w:p>', at), xml.lastIndexOf('<w:p ', at)), at))?.[1]
+    expect(numId).toBeDefined()
+    // (it was 90: the paragraph took the number of a heading, and the headings after it moved on by one)
+    expect(numId).not.toBe('90')
   })
 })
 
@@ -517,7 +539,52 @@ describe('xlsx formulas + structure', () => {
   }, 60000)
 })
 
+describe('xlsx: the last row and column in use after a delete', () => {
+  test('rows deleted over the last one in use: the rows before them stay in whole-column references and in the saved sheet', async () => {
+    // A1:A10 hold 1…10, C1 their sum; the rows 8…12 go: 8, 9, 10 with them, and two rows past the last
+    const grid = Array.from({ length: 10 }, (_, k) => [k + 1])
+    const { engine, cell } = await openXlsx(await book({ sheets: [{ name: 'S', head: '<dimension ref="A1:A10"/>', rows: rows(grid) }] }))
+    await engine.call('xlsx.set', [0, [{ r: 0, c: 2, input: '=SUM(A:A)' }, { r: 1, c: 2, input: '=COUNT(A:A)' }]])
+    expect((await cell(0, 2))[1]).toBe('55')
+    const res: any = await engine.call('xlsx.sheetOp', [0, { op: 'deleteRows', at: 7, n: 5 }])
+    expect(res.layout.rows).toBeGreaterThanOrEqual(7)
+    expect((await cell(0, 2))[1]).toBe('28')
+    expect((await cell(1, 2))[1]).toBe('7')
+    const zip = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+    const xml = await zip.text('xl/worksheets/sheet1.xml')
+    expect(/<dimension ref="([^"]*)"/.exec(xml)?.[1]).toBe('A1:C7')
+    expect([...xml.matchAll(/<row r="(\d+)"/g)].map((m) => Number(m[1]))).toEqual([1, 2, 3, 4, 5, 6, 7])
+    // undone: the ten rows again
+    await engine.call('xlsx.undo', [])
+    expect((await cell(0, 2))[1]).toBe('55')
+  })
+
+  test('columns deleted over the last one in use', async () => {
+    const { engine, cell } = await openXlsx(await book({ sheets: [{ name: 'S', head: '<dimension ref="A1:J1"/>', rows: rows([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [null]]) }] }))
+    await engine.call('xlsx.set', [0, [{ r: 2, c: 0, input: '=SUM(1:1)' }]])
+    expect((await cell(2, 0))[1]).toBe('55')
+    await engine.call('xlsx.sheetOp', [0, { op: 'deleteCols', at: 7, n: 5 }])
+    expect((await cell(2, 0))[1]).toBe('28')
+    const zip = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+    expect(/<dimension ref="([^"]*)"/.exec(await zip.text('xl/worksheets/sheet1.xml'))?.[1]).toBe('A1:G3')
+  })
+})
+
 describe('xlsx row heights', () => {
+  test('a height Excel fitted to a row stays a fitted one when the rows are written again; a height set here is a custom one', async () => {
+    const sheet = '<row r="1" ht="45"><c r="A1"><v>1</v></c></row><row r="2" ht="30" customHeight="1"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row><row r="4" ht="20"><c r="A4"><v>4</v></c></row>'
+    const { engine } = await openXlsx(await book({ sheets: [{ name: 'S', rows: sheet }] }))
+    // a row put in above them (every row is written again), the third given a height, the fourth hidden and shown
+    await engine.call('xlsx.sheetOp', [0, { op: 'insertRows', at: 0, n: 1 }])
+    await engine.call('xlsx.sheetOp', [0, { op: 'rowHeight', r0: 3, r1: 3, px: 40 }])
+    await engine.call('xlsx.sheetOp', [0, { op: 'hideRows', a: 4, b: 4, hidden: true }])
+    await engine.call('xlsx.sheetOp', [0, { op: 'hideRows', a: 4, b: 4, hidden: false }])
+    const zip = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+    const xml = await zip.text('xl/worksheets/sheet1.xml')
+    const rowsOut = [...xml.matchAll(/<row r="(\d+)"([^>]*)>/g)].map((m) => [Number(m[1]), m[2].replace(/ spans="[^"]*"/, '').trim()])
+    expect(rowsOut).toEqual([[2, 'ht="45"'], [3, 'ht="30" customHeight="1"'], [4, 'ht="30" customHeight="1"'], [5, 'ht="20"']])
+  })
+
   test('rows grown by a large font keep their height after inserting rows', async () => {
     const mem = new Blob([await Bun.file(S('sample.xlsx')).arrayBuffer()])
     const { engine, events } = await openXlsx(mem)

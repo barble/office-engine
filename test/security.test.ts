@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { colorOf, cssColor, cssPaint, customIndexed, drawingColor, fileHex, officeHex, sheetColor } from '../src/core/color'
 import { cssFont, docxFonts, familyKey, fontFamilies, fontsFor } from '../src/core/fonts'
 import type { Block } from '../src/core/docx/types'
-import { parseRaw } from '../src/core/raw'
+import { getAttr, parseRaw, rootEl, serialize, setAttr, textContent } from '../src/core/raw'
 import { Cfb } from '../src/core/legacy/cfb'
 import { writeCfb } from './cfb-writer'
 import { BlobSource, BufferSource } from '../src/core/source'
@@ -15,7 +15,12 @@ import { parseTheme } from '../src/core/theme'
 import { Engine } from '../src/core/worker/engine'
 import { MAX_XML_DEPTH, parseXml, type XEl } from '../src/core/xml'
 import { ZIP_LIMITS, ZipArchive } from '../src/core/zip'
-import { rebuildZip } from '../src/core/zipwrite'
+import { evaluateFormula, FormulaError, FormulaSyntaxError, parseFormula, type CellProvider, type Value } from '../src/core/xlsx/formula'
+import { DiagramError, renderDiagrams, sniffDiagram, type DiagramLang } from '../src/core/diagram'
+import { parseMermaid } from '../src/core/diagram/mermaid'
+import { parsePlantUml, plantUmlBlocks } from '../src/core/diagram/plantuml'
+import { labelText } from '../src/core/diagram/svg'
+import { rebuildZip, writeZip } from '../src/core/zipwrite'
 import { CollabHub } from '../src/collab/hub'
 import { isSharedCall } from '../src/collab/docx'
 import { CollabSession, type Adapter } from '../src/collab/session'
@@ -112,6 +117,12 @@ describe('colors given to CSS', () => {
     expect(officeHex('ff0000')).toBe('FF0000')
     expect(officeHex('#f00')).toBe('FF0000')
     for (const bad of ['#' + URL_COLOR, '"/><x a="', '#80ff0000', 'red', 'auto', '', null, undefined]) expect(officeHex(bad)).toBeUndefined()
+  })
+
+  test('DrawingML preset colors: the colors of CSS by name, dk / lt / med for dark / light / medium', () => {
+    // (23 were known: dkBlue, ltCoral and the others were black)
+    const preset = (val: string) => drawingColor(el('prstClr', { val }), {})
+    expect(['dkBlue', 'ltCoral', 'medAquamarine', 'dkSlateGray', 'cornflowerBlue', 'ltGray', 'red', 'nonsense'].map(preset)).toEqual(['#00008b', '#f08080', '#66cdaa', '#2f4f4f', '#6495ed', '#d3d3d3', '#ff0000', '#000000'])
   })
 
   test('DrawingML colors: srgbClr, sysClr, theme and placeholder colors', () => {
@@ -226,12 +237,12 @@ describe('ZIP reader limits', () => {
   const u32 = (n: number) => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255]
 
   /** a ZIP of stored (or as-given) entries; `size`: the unpacked size the directory announces */
-  function zip(files: { name: string; data?: Uint8Array; method?: number; size?: number }[], patch?: (eocd: number[]) => void): Uint8Array {
+  function zip(files: { name: string; raw?: number[]; data?: Uint8Array; method?: number; size?: number }[], patch?: (eocd: number[]) => void): Uint8Array {
     const enc = new TextEncoder()
     const local: number[] = []
     const central: number[] = []
     for (const f of files) {
-      const name = [...enc.encode(f.name)]
+      const name = f.raw ?? [...enc.encode(f.name)]
       const data = [...(f.data ?? new Uint8Array())]
       const size = f.size ?? data.length
       const head = [...u16(20), ...u16(0), ...u16(f.method ?? 0), ...u16(0), ...u16(0), ...u32(0), ...u32(data.length), ...u32(size), ...u16(name.length), ...u16(0)]
@@ -245,6 +256,30 @@ describe('ZIP reader limits', () => {
   const archive = (bytes: Uint8Array) => ZipArchive.open(new BufferSource(bytes))
   const deflated = async (bytes: Uint8Array) =>
     new Uint8Array(await new Response(new Blob([bytes as BlobPart]).stream().pipeThrough(new CompressionStream('deflate-raw') as unknown as TransformStream<Uint8Array, Uint8Array>)).arrayBuffer())
+
+  test('names of an archive that does not say they are UTF-8: code page 437 when they are not UTF-8', async () => {
+    // ä and ö in code page 437 (read as UTF-8, both were "�.png": the package named one part twice, and was refused)
+    const z = await archive(zip([{ name: '', raw: [0x84, 0x2e, 0x70, 0x6e, 0x67], data: new Uint8Array([1]) }, { name: '', raw: [0x94, 0x2e, 0x70, 0x6e, 0x67], data: new Uint8Array([2]) }, { name: 'é.txt' }]))
+    expect(z.list().map((e) => e.name)).toEqual(['ä.png', 'ö.png', 'é.txt'])
+  })
+
+  test('an end record inside the comment of the real one is text of the comment', async () => {
+    const real = zip([{ name: 'real.txt', data: new TextEncoder().encode('real') }])
+    // a comment that holds an end record naming an empty directory (its own comment, of 9 bytes, does not end with the file)
+    const fake = [0x50, 0x4b, 0x05, 0x06, ...new Array(16).fill(0), ...u16(9), 0x78]
+    const withComment = new Uint8Array([...real.subarray(0, real.length - 2), ...u16(fake.length), ...fake])
+    expect((await archive(withComment)).list().map((e) => e.name)).toEqual(['real.txt'])
+  })
+
+  test('an archive written with more entries than 16 bits count is read whole', async () => {
+    const files = new Map<string, string>()
+    for (let i = 0; i < 70_000; i++) files.set(`f/${i}.txt`, '')
+    const blob = await writeZip(files)
+    const z = await ZipArchive.open(new BlobSource(blob))
+    // (the count wrapped: 70,000 was written as 4,464)
+    expect(z.list().length).toBe(70_000)
+    expect(await z.text('f/69999.txt')).toBe('')
+  }, 60_000)
 
   test('a well-formed archive reads as before', async () => {
     const z = await archive(zip([{ name: 'a.txt', data: new TextEncoder().encode('hello') }, { name: 'dir/b.txt', data: new TextEncoder().encode('world') }]))
@@ -350,6 +385,24 @@ describe('XML nesting', () => {
     }
   })
 
+  test('an attribute taken away leaves the values of the others as they were', () => {
+    const root = rootEl(parseRaw('<a x="1"  title="two  spaces" y="2"/>'))!
+    setAttr(root, 'x', undefined)
+    setAttr(root, 'y', undefined)
+    // ("two  spaces" became "two spaces")
+    expect(serialize(root).replace(/\s+/, ' ')).toBe('<a title="two  spaces"/>')
+    setAttr(root, 'z', 'n  m')
+    setAttr(root, 'title', undefined)
+    expect(getAttr(root, 'z')).toBe('n  m')
+    expect(serialize(root).replace(/\s+/, ' ')).toBe('<a z="n  m"/>')
+  })
+
+  test('a character reference past the last character is left as written (it threw, and ended the edit)', () => {
+    const root = rootEl(parseRaw('<a x="1&#1114112;2&#x110000;3&#65;&#x1F600;">t&#99999999999;u&#66;</a>'))!
+    expect(getAttr(root, 'x')).toBe('1&#1114112;2&#x110000;3A\u{1F600}')
+    expect(textContent(root)).toBe('t&#99999999999;uB')
+  })
+
   test('a document nested past the limit fails to open with that error, not a stack overflow', async () => {
     const zip = await ZipArchive.open(new BlobSource(new Blob([await Bun.file(S('sample.docx')).arrayBuffer()])))
     const xml = await zip.text('word/document.xml')
@@ -358,6 +411,189 @@ describe('XML nesting', () => {
     const { engine, events } = await open(file)
     await engine.call('docx.start', [])
     expect(events.find((e) => e.event === 'docx:done')?.data.error).toMatch(/nested deeper/)
+  })
+})
+
+describe('formulas: what a file writes in one does not keep the worker', () => {
+  /** column A of one sheet; C1 repeats A1 (the header of a criteria range with nothing asked) */
+  const column = (values: Value[]): CellProvider => ({
+    value: (_sheet, r, c) => (c === 0 ? (values[r] ?? null) : c === 2 && r === 0 ? (values[0] ?? null) : null),
+    bounds: () => ({ rows: values.length, cols: 3 }),
+    hasSheet: (name) => name.toLowerCase() === 'sheet1',
+  })
+  const ev = (text: string, values: Value[] = []) => evaluateFormula(text, { provider: column(values), sheet: 'Sheet1', r: 0, c: 5 })
+  const code = (text: string, values: Value[] = []) => {
+    const v = ev(text, values)
+    return v instanceof FormulaError ? v.code : v
+  }
+
+  test('a pattern of many * takes the time of the text, whatever the pattern', () => {
+    const long = ['a'.repeat(30000)]
+    const stars = 'a*'.repeat(20)
+    expect(ev(`COUNTIF(A1,"${stars}b")`, long)).toBe(0)
+    expect(ev(`COUNTIF(A1,"${stars}")`, long)).toBe(1)
+    expect(ev(`COUNTIF(A1,"<>${stars}b")`, long)).toBe(1)
+    expect(code(`SEARCH("${stars}b",A1)`, long)).toBe('#VALUE!')
+    expect(ev(`SEARCH("${stars}",A1)`, long)).toBe(1)
+    expect(code(`MATCH("${stars}b",A1:A1,0)`, long)).toBe('#N/A')
+    expect(code(`XLOOKUP("${stars}b",A1:A1,A1:A1,"none",2)`, long)).toBe('none')
+    // what a pattern means is as before
+    const words = ['Apple pie', 'apple', 'Maple', 'a*b', 'İstanbul', 'straße']
+    for (const [pattern, count] of [['apple', 1], ['*APPLE*', 2], ['?aple', 1], ['a~*b', 1], ['a*b', 1], ['*', 6], ['*p*p*e*', 2], ['??????', 1], ['i*', 0], ['*SSE', 0], ['~', 0]] as const) {
+      expect([pattern, ev(`COUNTIF(A1:A6,"${pattern}")`, words)]).toEqual([pattern, count])
+    }
+    expect(ev('SEARCH("p?e","Apple pie")', [])).toBe(3)
+    expect(ev('SEARCH("*pie","Apple pie")', [])).toBe(1)
+    expect(ev('SEARCH("le*i","Apple pie")', [])).toBe(4)
+    expect(ev('SEARCH("e",  "Apple pie", 6)', [])).toBe(9)
+    expect(code('SEARCH("p*x","Apple pie")', [])).toBe('#VALUE!')
+  })
+
+  test('a count of periods, terms or orders given as an argument: #NUM! past the limit, not 1e15 turns of a loop', () => {
+    for (const f of [
+      'COMBIN(1E+15,5E+14)',
+      'DB(1000,1,1E+15,1E+15)',
+      'DDB(1000,0,1E+15,1E+15)',
+      'VDB(1000,0,1E+15,0,1E+15)',
+      'CUMIPMT(0.01,1E+15,1000,1,1E+15,0)',
+      'CUMPRINC(0.01,1E+15,1000,1,1E+15,0)',
+      'AMORDEGRC(1E+15,1,2,0,1E+15,1E-12)',
+      'HYPGEOM.DIST(1E+14,2E+14,2E+14,1E+15,TRUE)',
+      'BESSELY(1E+300,1E+15)',
+      'BESSELK(1E+300,1E+15)',
+      'FORECAST.ETS(4,{1,2,3},{1,2,1000000000})',
+    ]) {
+      expect([f, code(f)]).toEqual([f, '#NUM!'])
+    }
+    // within the limits, as before
+    expect(ev('COMBIN(10,3)')).toBe(120)
+    expect(ev('COMBIN(1E+15,1)')).toBe(1e15)
+    expect(ev('DDB(2400,300,10,1)')).toBe(480)
+    expect(ev('VDB(2400,300,10,0,1)')).toBe(480)
+    expect(ev('CUMIPMT(0.09/12,360,125000,13,24,0)') as number).toBeCloseTo(-11135.23213, 4)
+    expect(ev('HYPGEOM.DIST(1,4,8,20,TRUE)') as number).toBeCloseTo(0.4654282, 6)
+    expect(ev('FORECAST.ETS(5,{1,2,3,4},{1,2,3,4})') as number).toBeCloseTo(5, 6)
+  })
+
+  test('FILTERXML: a path of many // reads the document once a step, and gives an element once', () => {
+    const nested = [`<r>${'<a>'.repeat(100)}<b>1</b>${'</a>'.repeat(100)}</r>`]
+    expect(ev(`FILTERXML(A1,"${'//a'.repeat(12)}//b")`, nested)).toBe(1)
+    // (102 elements, one inside the other: those twelve deep or more)
+    expect(ev(`ROWS(FILTERXML(A1,"${'//*'.repeat(12)}"))`, nested)).toBe(91)
+    expect(ev('ROWS(FILTERXML(A1,"//a//b"))', nested)).toBe(1)
+    const flat = ['<r><a><a><b>1</b><b>2</b></a><b>3</b></a><c x="7"/><c x="7"/></r>']
+    expect(ev('ROWS(FILTERXML(A1,"//a//b"))', flat)).toBe(3)
+    expect(ev('SUM(FILTERXML(A1,"//a//b"))', flat)).toBe(6)
+    // two elements with one value are two values
+    expect(ev('ROWS(FILTERXML(A1,"//c/@x"))', flat)).toBe(2)
+    expect(ev('ROWS(FILTERXML(A1,"//b[1]"))', flat)).toBe(2)
+  })
+
+  test('the largest of more values than a call takes arguments', () => {
+    // (a column as long as a sheet is: 130 000 arguments are too many for V8, a million for JavaScriptCore)
+    const many: Value[] = ['n', ...Array.from({ length: 1_040_000 }, (_, i) => i % 1000)]
+    expect(ev('MAXA(A2:A1040001)', many)).toBe(999)
+    expect(ev('MINA(A2:A1040001)', many)).toBe(0)
+    expect(ev('DMAX(A1:A1040001,"n",C1:C2)', many)).toBe(999)
+    expect(ev('DMIN(A1:A1040001,"n",C1:C2)', many)).toBe(0)
+  })
+
+  test('a formula nested or chained past what the walks of its tree stand is a syntax error', () => {
+    for (const text of ['1+'.repeat(5000) + '1', '"a"&'.repeat(5000) + '"a"', '-'.repeat(5000) + '1', '1' + '%'.repeat(5000), '('.repeat(300) + '1' + ')'.repeat(300), 'ABS('.repeat(300) + '1' + ')'.repeat(300)]) {
+      expect(() => parseFormula(text)).toThrow(FormulaSyntaxError)
+    }
+    // as long and as deep as a formula of Excel gets
+    expect(ev('1+'.repeat(4000) + '1')).toBe(4001)
+    expect(ev('ABS('.repeat(64) + '-1' + ')'.repeat(64))).toBe(1)
+    expect(ev('('.repeat(200) + '1' + ')'.repeat(200))).toBe(1)
+  })
+})
+
+describe('diagrams: what a text asks for is refused, or read once', () => {
+  const refused = (lang: DiagramLang, text: string): string => {
+    try {
+      renderDiagrams(lang, text)
+    } catch (e) {
+      expect(e).toBeInstanceOf(DiagramError)
+      return (e as Error).message
+    }
+    return ''
+  }
+  const ids = (prefix: string, n: number) => Array.from({ length: n }, (_, k) => prefix + k)
+  /** in time: each of these took minutes, or did not end */
+  const soon = <T>(f: () => T): T => {
+    const t = performance.now()
+    const r = f()
+    expect(performance.now() - t).toBeLessThan(5000)
+    return r
+  }
+
+  test('an edge from each of many nodes to each of many is given up while it is read, not after 9 000 000 are made', () => {
+    expect(soon(() => refused('mermaid', `graph TD\n${`${ids('a', 250).join(' & ')} --> ${ids('b', 250).join(' & ')}\n`.repeat(100)}`))).toContain('too large to draw')
+    expect(soon(() => refused('graphviz', `digraph { {${ids('a', 3000).join(' ')}} -> {${ids('b', 3000).join(' ')}} }`))).toContain('too large to draw')
+    // what fits is drawn
+    expect(renderDiagrams('mermaid', `graph TD\n${ids('a', 20).join(' & ')} --> ${ids('b', 20).join(' & ')}`).length).toBe(1)
+    expect(renderDiagrams('graphviz', `strict digraph { {${ids('a', 20).join(' ')}} -> {${ids('b', 20).join(' ')}} }`).length).toBe(1)
+  })
+
+  test('Gantt: a span of any length has a dozen ticks; a date no calendar has is refused', () => {
+    const ticks = (svg: string) => (svg.match(/<line /g) ?? []).length
+    expect(ticks(soon(() => renderDiagrams('mermaid', 'gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 250000y'))[0].svg)).toBeLessThan(40)
+    expect(ticks(renderDiagrams('mermaid', 'gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 30d')[0].svg)).toBeGreaterThan(3)
+    expect(soon(() => refused('mermaid', 'gantt\n dateFormat YYYY-MM-DD\n A :a, 2024-01-01, 99999999999y'))).toContain('date out of range')
+    expect(soon(() => refused('mermaid', `gantt\n${ids(' t', 5000).map((t) => `${t} :1d`).join('\n')}`))).toContain('too large to draw')
+  })
+
+  test('Mermaid: keys of an ER attribute two spaces apart, directives that do not end, a line of a megabyte', () => {
+    // (every split of the spaces between the keys was tried: twice the time with each key)
+    const er = soon(() => parseMermaid(`erDiagram\n A {\n  int id${' PK '.repeat(60)} x\n  int n PK, FK "note"\n }`))
+    expect(er.t).toBe('graph')
+    expect(soon(() => renderDiagrams('mermaid', `graph TD\n${'%%{\n'.repeat(100_000)}a-->b`)).length).toBe(1)
+    expect(soon(() => refused('mermaid', `sequenceDiagram\nA->>B${' '.repeat(400_000)}!`))).toContain('too long to read')
+    expect(soon(() => refused('mermaid', `graph TD\na["x\n${'y\n'.repeat(100_000)}`))).toContain('too long to read')
+    expect(refused('mermaid', `graph TD\n${'a-->b\n'.repeat(100_000)}`)).toContain('too large to draw')
+    // a line as long as lines are is read as before
+    expect(renderDiagrams('mermaid', `sequenceDiagram\nA->>B: ${'word '.repeat(700)}`).length).toBe(1)
+  })
+
+  test('PlantUML: blocks that do not end, definitions that multiply, a line of a megabyte', () => {
+    expect(soon(() => plantUmlBlocks('@startuml\n'.repeat(40_000))).length).toBe(1)
+    // a block is of the longest beginning of its word that an @end below names, as it was
+    expect(plantUmlBlocks('@startumlx\nA -> B\n@enduml\n@startmindmap\n* a\n@endmindmap x\n@startwbs\n').map((b) => [b.kind, b.lines])).toEqual([
+      ['uml', ['A -> B', '']],
+      ['mindmap', ['* a', '']],
+    ])
+    // four names, each four hundred of the next: 400^4 characters from four lines
+    const grows = `@startuml\n${['A', 'B', 'C', 'D'].map((n, k, all) => `!define ${n} ${`${all[k + 1] ?? 'x'} `.repeat(400)}`).join('\n')}\nA -> A\n@enduml`
+    expect(soon(() => refused('plantuml', grows))).toContain('too large to draw')
+    expect(soon(() => refused('plantuml', `@startuml\nA -> B${' '.repeat(400_000)}!\n@enduml`))).toContain('too long to read')
+    expect(soon(() => refused('plantuml', `@startmindmap\n* :a\n${'b\n'.repeat(100_000)}@endmindmap`))).toContain('too long to read')
+    // a run of spaces or dashes shared out between the parts of a statement: 800 of them took half a minute
+    for (const line of [`class A${' '.repeat(3900)}!`, `package A${' '.repeat(3900)}!`, `${'-'.repeat(3900)}!`, `A -> B${' '.repeat(3900)}!`]) {
+      soon(() => refused('plantuml', `@startuml\nclass Z\n${line}\n@enduml`))
+    }
+    soon(() => refused('plantuml', `@startuml\n[*] --> S\n${'.'.repeat(3900)}!\n@enduml`))
+    soon(() => refused('plantuml', `@startuml\nstart\npartition A${' '.repeat(3900)}!\n@enduml`))
+    // the dashes and dots between two names are the line's
+    const ends = (text: string) => {
+      const m = parsePlantUml(`@startuml\n${text}\n@enduml`)[0]
+      return m.t === 'graph' ? m.graph.edges.map((e) => `${e.from}>${e.to}`) : []
+    }
+    expect(ends('class Z\nA--B\na-b-->c.d\nE ..> F\nG "1" *-- "n" H : has')).toEqual(['A>B', 'a-b>c.d', 'E>F', 'G>H'])
+    expect(ends('[*] --> S\nS..>T\nT --> U : go')).toEqual(['__start>S', 'S>T', 'T>U'])
+    // DOT in a PlantUML file is on one line as often as not
+    expect(renderDiagrams('plantuml', `@startdot\ndigraph { ${ids('n', 900).map((n, k) => `${n} -> n${(k + 1) % 900}`).join('; ')} }\n@enddot`).length).toBe(1)
+  })
+
+  test('what is looked at before a text is known to be a diagram, and labels', () => {
+    expect(soon(() => sniffDiagram('%%{\n'.repeat(300_000)))).toBe(null)
+    expect(soon(() => sniffDiagram('/*\n'.repeat(300_000)))).toBe(null)
+    expect(soon(() => sniffDiagram(`graph\n${'\n'.repeat(1_000_000)}x`))).toBe('mermaid')
+    expect(sniffDiagram('%%{init: {}}%%\ngraph TD\n a-->b')).toBe('mermaid')
+    expect(sniffDiagram('/* a */\ndigraph\n \t{ a -> b }')).toBe('graphviz')
+    const tags = '<a'.repeat(500_000)
+    expect(soon(() => labelText(tags))).toBe(tags)
+    expect(labelText('a<br/>b <b>c</b> <i x="1">d</i> 1 < 2 <e')).toBe('a\nb c d 1 < 2 <e')
   })
 })
 

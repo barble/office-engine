@@ -385,7 +385,13 @@ class StyleEditor {
   }
 
   private numFmtId(code: string): number {
-    for (const [id, c] of Object.entries(BUILTIN_FORMATS)) if (c === code) return Number(id)
+    // By its number, a format that is the same in every Excel only. The currency and accounting ones (5–8, 41–44)
+    // are of the reader's own currency, and 23–36, 50–58 of an East Asian Excel alone: written by number, "$" would
+    // show as "€" elsewhere, a Chinese date as m/d/yyyy.
+    for (const [key, c] of Object.entries(BUILTIN_FORMATS)) {
+      const id = Number(key)
+      if (c === code && (id <= 4 || (id >= 9 && id <= 22) || (id >= 37 && id <= 40) || (id >= 45 && id <= 49))) return id
+    }
     const sec = kidOf(this.root, 'numFmts')
     let max = 163
     for (const f of kidsOf(sec, 'numFmt')) {
@@ -2764,7 +2770,7 @@ class RowPatcher {
   private rowAttrXml(r: number): string {
     const a = this.d.rowAttrs.get(r)
     if (!a) return ''
-    return (a.ht !== undefined ? ` ht="${a.ht}" customHeight="1"` : '') + (a.hidden ? ' hidden="1"' : '') + attrsXml(a.x)
+    return (a.ht !== undefined ? ` ht="${a.ht}"${a.auto ? '' : ' customHeight="1"'}` : '') + (a.hidden ? ' hidden="1"' : '') + attrsXml(a.x)
   }
 
   private before(r: number): string {
@@ -3036,7 +3042,7 @@ class RowPatcher {
     if (this.d.dirtyRows.has(r)) {
       const a = this.d.rowAttrs.get(r)
       setAttr(row, 'ht', a?.ht !== undefined ? String(a.ht) : undefined)
-      setAttr(row, 'customHeight', a?.ht !== undefined ? '1' : undefined)
+      setAttr(row, 'customHeight', a?.ht !== undefined && !a.auto ? '1' : undefined)
       setAttr(row, 'hidden', a?.hidden ? '1' : undefined)
       // (the format of the row itself, when it has one)
       if (a?.x?.s !== undefined) {

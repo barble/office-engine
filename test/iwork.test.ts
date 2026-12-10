@@ -11,7 +11,7 @@ import { Engine } from '../src/core/worker/engine'
 import { BufferSource } from '../src/core/source'
 import { ZipArchive } from '../src/core/zip'
 import { writeZip } from '../src/core/zipwrite'
-import { appleDate, charProps, color, drawable, encode, f32, fixed32, fmt, iwa, IworkBuilder, K, msg, ref, sampleKeynote, sampleNumbers, samplePages, shape, shapeStyle, storage, styleInfo, table, T } from './iwork-builder'
+import { appleDate, charProps, color, drawable, encode, f32, fixed32, fmt, iwa, IworkBuilder, K, msg, ref, sampleKeynote, sampleNumbers, samplePages, shape, shapeStyle, snappyLiteral, storage, styleInfo, table, tableInfo, T } from './iwork-builder'
 
 async function open(bytes: Uint8Array<ArrayBuffer>) {
   const events: { event: string; data: any }[] = []
@@ -51,6 +51,35 @@ describe('snappy', () => {
     expect(() => unsnappy(Uint8Array.of(5, 1 | (0 << 2), 9))).toThrow()
     expect(() => unsnappy(Uint8Array.of(4, 0, 97))).toThrow()
   })
+
+  test('a block that says it unpacks to more than its bytes can is refused before anything is allocated', () => {
+    // 4 GB from six bytes
+    expect(() => unsnappy(Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0x0f, 0))).toThrow('Corrupt Snappy block')
+    // the most three bytes give: a copy of 64
+    const most = Uint8Array.of(65, 0 << 2, 97, 2 | (63 << 2), 1, 0)
+    expect(unsnappy(most)).toEqual(new Uint8Array(65).fill(97))
+  })
+})
+
+describe('decimal numbers of a table', () => {
+  test('a decimal with a negative exponent is the number written, not one a hair off', async () => {
+    const { decimal128 } = await import('../src/core/iwork/table')
+    /** mantissa × 10^exp as iWork stores it (biased exponent 0x1820, sign in the top bit) */
+    const dec = (mantissa: number, exp: number, negative = false) => {
+      const b = new Uint8Array(16)
+      let m = mantissa
+      for (let i = 0; i < 6; i++, m = Math.floor(m / 256)) b[i] = m % 256
+      const e = exp + 0x1820
+      b[14] = (e & 0x7f) << 1
+      b[15] = (e >> 7) | (negative ? 0x80 : 0)
+      return decimal128(b, 0)
+    }
+    // (7 × 0.1 was 0.7000000000000001, written so into the workbook)
+    expect(dec(7, -1)).toBe(0.7)
+    expect(dec(123456, -3)).toBe(123.456)
+    expect(dec(29, -2, true)).toBe(-0.29)
+    expect(dec(5, 3)).toBe(5000)
+  })
 })
 
 describe('protobuf reader', () => {
@@ -84,6 +113,20 @@ describe('protobuf reader', () => {
     expect(m.u(9)).toBe(0x00020003)
     expect(m.u(10)).toBe(2 ** 40)
     expect(m.has(11)).toBe(false)
+  })
+
+  test('IWA archives: one cut short in the length of an object ends there', () => {
+    const chunk = (data: Uint8Array) => {
+      const block = snappyLiteral(data)
+      return Uint8Array.of(0, block.length & 0xff, block.length >> 8, 0, ...block)
+    }
+    // (a byte with the bit that says another follows, and none does: the read went on without end)
+    expect(readIwa(chunk(Uint8Array.of(0x80))).size).toBe(0)
+    const whole = iwa([{ id: 7, type: 2001, body: encode(msg({ 3: 'x' })) }])
+    const data = new Uint8Array([...unsnappy(whole.subarray(4)), 0xff, 0xff])
+    const objects = readIwa(chunk(data))
+    expect([...objects.keys()]).toEqual([7])
+    expect(new Msg(objects.get(7)!.data).str(3)).toBe('x')
   })
 
   test('IWA archives: objects by identifier with their type', () => {
@@ -312,10 +355,49 @@ describe('keynote', () => {
     expect(shapes(slides[1]).map((e) => Math.round((e.box.x * 3) / 4))).toEqual([300, 420])
   })
 
+  /** a deck of one slide that holds these drawables */
+  const deckOf = (b: IworkBuilder, drawables: number[]) => {
+    const slide = b.add(K.SLIDE, msg({ 7: drawables.map(ref) }))
+    const node = b.add(K.SLIDE_NODE, msg({ 2: ref(slide) }))
+    const root = b.add(K.SLIDE_NODE, msg({ 1: [ref(node)] }))
+    const show = b.add(K.SHOW, msg({ 3: msg({ 1: ref(root) }), 4: msg({ 1: f32(800), 2: f32(600) }) }))
+    b.add(K.DOCUMENT, msg({ 2: ref(show) }), 1)
+    return b.zip()
+  }
+
+  test('a group that lists itself is drawn once; groups that list one another without end are refused', async () => {
+    const b = new IworkBuilder()
+    const style = shapeStyle(b, { fill: 'FF0000' })
+    const box = shape(b, { frame: [10, 10, 50, 50], style })
+    // itself forty times, then a shape: 40^8 groups before the shape, were each drawn inside the last
+    b.add(K.GROUP, msg({ 2: [...new Array(40).fill(ref(9000)), ref(box)] }), 9000)
+    const { slides } = await openKey(await deckOf(b, [9000]))
+    expect(shapes(slides[0]).length).toBe(1)
+
+    // seven groups, each sixty times the next (the last, nothing that is there): 60^6 of them from a file of a kilobyte
+    const c = new IworkBuilder()
+    for (let k = 0; k < 7; k++) c.add(K.GROUP, msg({ 2: new Array(60).fill(ref(k < 6 ? 9001 + k : 99999)) }), 9000 + k)
+    await expect(deckOf(c, [9000]).then(openKey)).rejects.toThrow('too large to show')
+  })
+
+  test('a line of a table that says it runs past the table stops at its edge', async () => {
+    const b = new IworkBuilder()
+    const stroke = msg({ 1: color('FF0000'), 2: f32(2) })
+    // along the top edge from the first column, for 2^50 columns
+    const layer = b.add(6306, msg({ 1: 0, 2: [msg({ 1: 0, 2: 2 ** 50, 3: stroke })] }))
+    const t = tableInfo(b, [[{ text: 'a' }, { text: 'b' }], [{ text: 'c' }, { text: 'd' }]], { sidecar: { 6: [ref(layer)] }, frame: [100, 100] })
+    const { slides } = await openKey(await deckOf(b, [t]))
+    const tables = slides[0].els.filter((e): e is Extract<SlideEl, { t: 'table' }> => e.t === 'table')
+    expect(tables.length).toBe(1)
+    // both cells of the first row have the line above them
+    expect(tables[0].rows.map((r) => r.cells.map((c) => c.bt?.c))).toEqual([['#ff0000', '#ff0000'], ['#a6a6a6', '#a6a6a6']])
+  })
+
   test('the 2018 package layout (Presentation.key/ with a nested Index.zip) opens; an image fill whose Data file is missing is dropped', async () => {
     const b = new IworkBuilder()
-    // a fill with an image (TSD.FillArchive field 3) whose data id has no file in the package
-    const props = msg({ 1: msg({ 3: msg({ 6: msg({ 1: 999 }) }) }), 2: msg({ 1: color('000000'), 2: f32(1), 6: msg({ 1: 2 }) }) })
+    // a fill with an image (TSD.FillArchive field 3) whose data id has no file in the package, and a line (a shape
+    // with neither fill nor line is not drawn)
+    const props = msg({ 1: msg({ 3: msg({ 6: msg({ 1: 999 }) }) }), 2: msg({ 1: color('000000'), 2: f32(1), 6: msg({ 1: 1 }) }) })
     const style = b.add(K.SHAPE_STYLE, msg({ 1: msg({ 1: styleInfo(undefined), 11: props }), 11: msg({ 2: 0 }) }))
     const box = ref(shape(b, { frame: [10, 10, 100, 50], style }))
     const node = b.add(K.SLIDE_NODE, msg({ 2: ref(b.add(K.SLIDE, msg({ 7: [box], 42: [box] }))) }))
@@ -332,6 +414,11 @@ describe('keynote', () => {
     outer.set('Presentation.key/Index.zip', new Uint8Array(await (await writeZip(index)).arrayBuffer()))
     const { slides } = await openKey(new Uint8Array(await (await writeZip(outer)).arrayBuffer()))
     expect(slides.length).toBe(1)
+    // the shape is there, with its line, and without a picture fill that points at nothing (the name promised it;
+    // nothing checked it)
+    const [box1] = shapes(slides[0])
+    expect(box1.stroke?.c).toBe('#000000')
+    expect(box1.fill?.t).not.toBe('img')
   })
 })
 

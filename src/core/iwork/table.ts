@@ -70,11 +70,12 @@ function dataList(pkg: IworkPackage, id: number | undefined): Map<number, Msg> {
   return out
 }
 
-function decimal128(b: Uint8Array, o: number): number {
+export function decimal128(b: Uint8Array, o: number): number {
   const exp = (((b[o + 15] & 0x7f) << 7) | (b[o + 14] >> 1)) - DECIMAL128_BIAS
   let mantissa = b[o + 14] & 1
   for (let i = 13; i >= 0; i--) mantissa = mantissa * 256 + b[o + i]
-  const v = mantissa * 10 ** exp
+  // (divided, for a negative exponent: 10 ** -1 is not 0.1 exactly, and 7 × 0.1 gave 0.7000000000000001)
+  const v = exp < 0 ? mantissa / 10 ** -exp : mantissa * 10 ** exp
   return b[o + 15] & 0x80 ? -v : v
 }
 
@@ -318,16 +319,19 @@ export function readTable(pkg: IworkPackage, modelId: number, maxCells = MAX_CEL
       if (!buf || !offs) continue
       const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
       const starts = offsets(offs, scale)
+      // where each cell ends: the first start after it that is past its own. From the right, with the starts still
+      // to pass kept in order (looked for from each cell, a row of 200 000 equal offsets is 2 × 10^10 looks).
+      const ends = new Int32Array(starts.length)
+      const ahead: number[] = []
+      for (let k = starts.length - 1; k >= 0; k--) {
+        while (ahead.length && ahead[ahead.length - 1] <= starts[k]) ahead.pop()
+        ends[k] = ahead.length ? ahead[ahead.length - 1] : buf.length
+        ahead.push(starts[k])
+      }
       for (let c = 0; c < Math.min(cols, starts.length); c++) {
         const o = starts[c]
         if (o < 0 || o >= buf.length) continue
-        let end = buf.length
-        for (let k = c + 1; k < starts.length; k++) {
-          if (starts[k] > o) {
-            end = starts[k]
-            break
-          }
-        }
+        const end = ends[c]
         try {
           table.cells[r][c] = readCell(buf, dv, o, end, lists, pkg)
         } catch {
@@ -462,9 +466,11 @@ export function tableLook(pkg: IworkPackage, t: IworkTable, chain: Chain, color:
         for (const run of layer.msgs(2)) {
           const s = cellStroke(run.msg(3), color)
           const from = Math.max(0, run.u(1) ?? 0)
-          for (let k = from; k < from + (run.u(2) ?? 0); k++) {
-            if (vertical && at <= cols && k < rows) v[k][at] = s
-            else if (!vertical && at <= rows && k < cols) h[at][k] = s
+          // (no further than the table goes: the length is a number of the file, 2^50 as well)
+          const to = Math.min(from + (run.u(2) ?? 0), vertical ? rows : cols)
+          for (let k = from; k < to; k++) {
+            if (vertical && at <= cols) v[k][at] = s
+            else if (!vertical && at <= rows) h[at][k] = s
           }
         }
       }

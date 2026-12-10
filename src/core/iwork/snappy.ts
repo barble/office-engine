@@ -8,6 +8,8 @@ export function unsnappy(src: Uint8Array): Uint8Array {
     len += (b & 0x7f) * 2 ** shift
     if (b < 0x80) break
   }
+  // (three bytes copy 64 at most: a block that says it unpacks to more than 22 times its size does not)
+  if (len > 22 * src.length) throw new Error('Corrupt Snappy block')
   const out = new Uint8Array(len)
   let o = 0
   while (p < src.length) {

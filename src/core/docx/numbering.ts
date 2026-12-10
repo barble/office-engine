@@ -13,6 +13,8 @@ export interface Level {
   isLgl: boolean
   suff: string
   restart?: number
+  /** the paragraph style whose paragraphs are items of this level (the numbered headings) */
+  style?: string
 }
 
 interface NumInstance {
@@ -227,6 +229,7 @@ export class Numbering {
           isLgl: !!kid(l, 'isLgl'),
           suff: kid(l, 'suff')?.a.val ?? 'tab',
           restart: num(kid(l, 'lvlRestart')?.a.val),
+          style: kid(l, 'pStyle')?.a.val,
         }
       }
       return out
@@ -261,12 +264,17 @@ export class Numbering {
     this.counters.clear()
   }
 
-  /** First list instance whose level 0 is a bullet / a number, without overrides. */
-  findList(kind: 'bullet' | 'number'): string | undefined {
+  /**
+   * First list instance whose level 0 is a bullet / a number, without overrides. Not one whose levels number
+   * headings (`heading`: whether a paragraph style is one): an item put in it took a heading's number, and moved
+   * those after it.
+   */
+  findList(kind: 'bullet' | 'number', heading: (style: string) => boolean = () => false): string | undefined {
     for (const [id, inst] of this.nums) {
       if (Object.keys(inst.starts).length) continue
-      const l0 = this.abstracts.get(inst.abstractId)?.[0]
-      if (!l0) continue
+      const levels = this.abstracts.get(this.linked.get(inst.abstractId) ?? inst.abstractId) ?? this.abstracts.get(inst.abstractId)
+      const l0 = levels?.[0]
+      if (!l0 || Object.values(levels!).some((l) => l.style !== undefined && heading(l.style))) continue
       if (kind === 'bullet' ? l0.fmt === 'bullet' : l0.fmt === 'decimal') return id
     }
     return undefined
@@ -304,7 +312,12 @@ export class Numbering {
     }
     const startOf = (l: number) => inst.starts[l] ?? this.level(numId, l)?.start ?? 1
     c[ilvl] = c[ilvl] === undefined ? startOf(ilvl) : c[ilvl] + 1
-    for (let d = ilvl + 1; d < 9; d++) c[d] = undefined as unknown as number
+    // the deeper levels count again from their start, unless theirs says after which level (lvlRestart: 0 never, n
+    // after level n or one above it); it was read and not used
+    for (let d = ilvl + 1; d < 9; d++) {
+      const after = this.level(numId, d)?.restart
+      if (after === undefined || ilvl < after) c[d] = undefined as unknown as number
+    }
     for (let d = 0; d < ilvl; d++) if (c[d] === undefined) c[d] = startOf(d)
     if (level.fmt === 'bullet') {
       const t = level.text

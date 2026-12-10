@@ -336,7 +336,8 @@ describe('OpenDocument presentation conversion', () => {
     expect(green).toMatchObject({ color: '#00ff00', sz: 27 })
     expect(green.font).toContain('DejaVu Serif')
     expect(marked.font).toContain('Arial')
-    expect(link.href).toBe('ppt/slides/slide2.xml')
+    // a link to another slide: looks like one, and is no address (the part of the slide was given as one)
+    expect([link.href, link.u]).toEqual([undefined, true])
     // automatic color: black on the default white page
     expect(shapes(slides[1])[0].text!.paras[0].runs[0].color).toBe('#000000')
   })
