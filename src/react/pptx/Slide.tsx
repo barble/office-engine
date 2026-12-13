@@ -1,4 +1,4 @@
-import { memo, useId, type CSSProperties, type ReactNode } from 'react'
+import { memo, useId, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { cssColor, cssPaint } from '../../core/color'
 import type { Box, Fill, Shadow, SlideEl, SlideModel, Stroke, TCell, TextBody, TRun } from '../../core/pptx/types'
 import { safeHref } from '../../core/url'
@@ -70,14 +70,18 @@ export function TextView({ text, flow, edit }: { text: TextBody; flow?: boolean;
   // columns filled one after the other, as PowerPoint fills them. CSS columns are no flex box: they are in a block of
   // their own, no taller than the text box, which the box anchors as a whole (as the PDF does)
   const cols = text.cols && text.cols.n > 1 ? text.cols : undefined
-  const colsStyle: CSSProperties | undefined = cols && { columnCount: cols.n, columnGap: cols.spc, columnFill: 'auto', maxHeight: '100%' }
+  // (vertical text with columns is as it was, a block at the top: its columns run the other way, and "no taller than
+  // the box" is not what bounds them)
+  const anchored = !!cols && !text.vert
+  if (cols && !anchored) Object.assign(style, { display: 'block', columnCount: cols.n, columnGap: cols.spc, columnFill: 'auto' })
+  const colsStyle: CSSProperties | undefined = anchored ? { columnCount: cols!.n, columnGap: cols!.spc, columnFill: 'auto', maxHeight: '100%', ...(edit ? { outline: 'none' } : {}) } : undefined
   if (text.empty && !edit) return <div className="de-txt" style={style} data-placeholder={str.pptx.placeholder} />
   const box = text.wrap ? 'de-txt' : 'de-txt de-nowrap'
   const body = (
     <div
       ref={edit?.root}
-      className={cols ? (edit ? 'de-txt-edit' : undefined) : box + (edit ? ' de-txt-edit' : '')}
-      style={cols ? colsStyle : style}
+      className={anchored ? undefined : box + (edit ? ' de-txt-edit' : '')}
+      style={anchored ? colsStyle : style}
       data-placeholder={str.pptx.placeholder}
       contentEditable={edit ? true : undefined}
       suppressContentEditableWarning
@@ -150,12 +154,26 @@ export function TextView({ text, flow, edit }: { text: TextBody; flow?: boolean;
       })}
     </div>
   )
-  return cols ? (
-    <div className={box} style={style}>
+  if (!anchored) return body
+  // (the box being edited is the whole text box, as one without columns: its outline, and a click on the part of it
+  // the text does not reach, which keeps the text being edited and puts the caret at the end of the text it is nearer)
+  const onBlank = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const inner = e.currentTarget.firstElementChild as HTMLElement | null
+    if (e.target !== e.currentTarget || !inner) return
+    e.preventDefault()
+    e.stopPropagation()
+    const range = document.createRange()
+    range.selectNodeContents(inner)
+    range.collapse(e.clientY < inner.getBoundingClientRect().top)
+    const sel = window.getSelection()
+    sel?.removeAllRanges()
+    sel?.addRange(range)
+    inner.focus({ preventScroll: true })
+  }
+  return (
+    <div className={box + (edit ? ' de-txt-edit' : '')} style={style} onMouseDown={edit ? onBlank : undefined}>
       {body}
     </div>
-  ) : (
-    body
   )
 }
 
@@ -189,7 +207,7 @@ function shadowCss(sh: Shadow | undefined): CSSProperties {
 }
 
 /** a color with no transparency (`rgba()`, `#rrggbbaa` and `transparent` are not) */
-const opaque = (c: string | undefined) => !!c && (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(c) || /^rgb\(/i.test(c) || (/^[a-z]+$/i.test(c) && c.toLowerCase() !== 'transparent'))
+const opaque = (c: string | undefined) => !!c && (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(c) || /^rgb\(\s*[\d.]+%?(?:\s*,\s*|\s+)[\d.]+%?(?:\s*,\s*|\s+)[\d.]+%?\s*\)$/i.test(c) || (/^[a-z]+$/i.test(c) && c.toLowerCase() !== 'transparent'))
 
 /**
  * What a shadowed shape casts, drawn with no filter where the shape is a plain box: a rectangle, rounded rectangle or

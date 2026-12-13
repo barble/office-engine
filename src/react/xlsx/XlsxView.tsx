@@ -2415,10 +2415,11 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     const w = src.c1 - src.c0 + 1
     const before = store.history.undo
     lastEdit.current = null
+    let ok: boolean
     // (the drag decides per column what Excel would: the worker does, from the cells, so every replica agrees)
-    if (mode === 'auto') await sheetOp({ op: 'fill', range: ext, dir, mode: 'auto', src })
-    else if (mode === 'series') await sheetOp({ op: 'fill', range: ext, dir, mode: 'series', src })
-    else if (down ? h === 1 : w === 1) await sheetOp({ op: 'fill', range: ext, dir })
+    if (mode === 'auto') ok = await sheetOp({ op: 'fill', range: ext, dir, mode: 'auto', src })
+    else if (mode === 'series') ok = await sheetOp({ op: 'fill', range: ext, dir, mode: 'series', src })
+    else if (down ? h === 1 : w === 1) ok = await sheetOp({ op: 'fill', range: ext, dir })
     else {
       const clip = await client.call('xlsx.copy', sheet, src)
       const rows = down ? ext.r1 - src.r1 : h
@@ -2434,10 +2435,16 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
         cells.push(line)
       }
       const range = down ? { r0: src.r1 + 1, c0: src.c0, r1: ext.r1, c1: src.c1 } : { r0: src.r0, c0: src.c1 + 1, r1: src.r1, c1: ext.c1 }
-      await sheetOp({ op: 'paste', range, cells, from: { sheet: clip.sheet, r0: src.r0, c0: src.c0 } })
+      ok = await sheetOp({ op: 'paste', range, cells, from: { sheet: clip.sheet, r0: src.r0, c0: src.c0 } })
+    }
+    const res = lastEdit.current as XlsxEditResult | null
+    // (a fill that was refused, a protected sheet's say, filled nothing: no tag offers to make it again)
+    if (!ok || !res) {
+      setFillTag(null)
+      return
     }
     // the mode an automatic fill amounted to is the worker's to say (it read the cells); an edit that changed nothing records no step
-    const used = mode === 'auto' ? ((lastEdit.current as XlsxEditResult | null)?.filled ?? 'copy') : mode
+    const used = mode === 'auto' ? (res.filled ?? 'copy') : mode
     const after = store.history.undo
     const step = after > before || after >= 200
     setSelState({ ar: src.r0, ac: src.c0, fr: ext.r1, fc: ext.c1 })
@@ -2449,10 +2456,18 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   const refill = async (mode: 'copy' | 'series') => {
     const tag = fillTag
     setFillMenu(null)
-    if (!tag) return
+    // (one pick at a time: a second one while the first is taking the fill back would take back a step that is not the fill's)
+    if (!tag || refilling.current) return
     refilling.current = true
     try {
-      if (tag.step && !(await run(client.call('xlsx.undo'), 'undo'))) return
+      if (tag.step) {
+        const undone = (await run(client.call('xlsx.undo'), 'undo')) && lastEdit.current
+        // (nothing was taken back, the history was emptied since: there is no fill left for the tag to make again)
+        if (!undone) {
+          setFillTag(null)
+          return
+        }
+      }
       await doFill(tag.src, { r: tag.ext.r1, c: tag.ext.c1 }, mode, false)
     } finally {
       refilling.current = false

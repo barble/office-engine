@@ -360,3 +360,15 @@ test('choosing the other mode after a fill is one undo step: the fill is undone,
   expect([value(0), value(1), value(2), value(3), value(4)]).toEqual([1, 2, undefined, undefined, undefined])
   expect(ed.history).toEqual({ undo: 0, redo: 1 })
 })
+
+test('a fill named past the last column of a sheet stops at it, whoever sent it', async () => {
+  const { ed, value } = await setup('<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>')
+  // (16,384 columns: XFD is the last; an op of a peer or a host may name any range)
+  const res = await ed.sheetOp(0, { op: 'fill', range: { r0: 0, c0: 0, r1: 0, c1: 50_000 }, dir: 'right', mode: 'auto', src: { r0: 0, c0: 0, r1: 0, c1: 1 } })
+  expect(res?.range).toEqual({ r0: 0, c0: 0, r1: 0, c1: 16_383 })
+  expect([value(0, 2), value(0, 16_383), value(0, 16_384)]).toEqual([3, 16_384, undefined])
+  // the plain copy too
+  const copy = await ed.sheetOp(0, { op: 'fill', range: { r0: 0, c0: 0, r1: 0, c1: 50_000 }, dir: 'right' })
+  expect(copy?.range.c1).toBe(16_383)
+  expect([value(0, 16_383), value(0, 16_384)]).toEqual([1, undefined])
+})

@@ -80,4 +80,19 @@ describe('text columns and the vertical anchor', () => {
     expect(JSON.stringify(((await engine.call('pptx.slide', [0])) as any).els)).toContain('Quarterly columns')
     expect(v.errors).toEqual([])
   })
+
+  test('the box being edited is the whole text box: a click on the part of it the text does not reach keeps on editing', async () => {
+    const v = await open(box(931, 20, 200, 'b', 'Typed here'))
+    await v.page.locator('.de-slide-frame').first().getByText('Typed here').first().click()
+    const edit = v.page.locator('.de-txt-edit')
+    await edit.waitFor()
+    const shape = (await v.page.locator('.de-slide-frame [data-top="931"]').first().boundingBox())!
+    // (the outline of the edited box is the shape's, not only its one line at the foot)
+    expect(Math.abs((await edit.boundingBox())!.height - shape.height)).toBeLessThan(2)
+    // above the text, where the box is blank: the text is still being edited, the caret at its start
+    await v.page.mouse.click(shape.x + shape.width / 2, shape.y + 20)
+    await v.page.keyboard.type('Now ')
+    await v.page.waitForFunction(() => document.querySelector('.de-txt-edit')?.textContent === 'Now Typed here')
+    expect(v.errors).toEqual([])
+  })
 })

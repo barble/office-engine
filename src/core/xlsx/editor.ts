@@ -656,7 +656,7 @@ export class XlsxEditor {
       case 'clear':
         return this.denyLocked(d, op.range)
       case 'fill':
-        return this.denyLocked(d, fillWritten(op.range, op.dir, op.mode, op.src))
+        return this.denyLocked(d, fillWritten(fillRange(op.range), op.dir, op.mode, op.src))
       case 'paste': {
         const w = op.cells.reduce((m, row) => Math.max(m, row.length), 0)
         if (!op.cells.length || !w) return
@@ -1366,9 +1366,11 @@ export class XlsxEditor {
         return this.clear(sheet, d, op.range, op.hidden)
       case 'paste':
         return this.paste(sheet, d, op)
-      case 'fill':
-        await this.wb.ensure(d, op.range.r0, op.range.r1)
-        return this.fill(sheet, d, op.range, op.dir, op.mode, op.src)
+      case 'fill': {
+        const range = fillRange(op.range)
+        await this.wb.ensure(d, range.r0, range.r1)
+        return this.fill(sheet, d, range, op.dir, op.mode, op.src)
+      }
       case 'sort':
         await this.wb.ensure(d, op.range.r0, op.range.r1)
         return this.sort(sheet, d, op.range, op.col, !!op.desc, op.order)
@@ -2669,6 +2671,9 @@ function seriesSource(range: Range, dir: 'down' | 'right', src: Range): Range {
   }
   return down ? { r0: src.r0, r1: src.r1, c0: range.c0, c1: range.c1 } : { c0: src.c0, c1: src.c1, r0: range.r0, r1: range.r1 }
 }
+
+/** the range of a fill, no further than the sheet's last row and column (an op of a peer or a host may name any) */
+const fillRange = (range: Range): Range => ({ r0: Math.max(0, range.r0), c0: Math.max(0, range.c0), r1: Math.min(range.r1, MAX_ROWS - 1), c1: Math.min(range.c1, MAX_COL - 1) })
 
 /**
  * the cells a fill writes: all but those it copies from (the first row / column), or reads the series from (`src`);
