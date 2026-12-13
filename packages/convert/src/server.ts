@@ -289,10 +289,6 @@ async function zipResponse(results: Converted[], outName?: string): Promise<Resp
 }
 
 /**
- * A boolean field as Gotenberg reads one (Go's ParseBool: 1, t, true, TRUE, True and their opposites, as they are);
- * a field that is none of them is refused
- */
-/**
  * Notes pages: Gotenberg's `exportNotesPages` (after the slides) and `exportOnlyNotesPages` (instead of them, only
  * with the first, as LibreOffice reads them); /convert's `notes`: true or `only`
  */
@@ -309,6 +305,10 @@ function notesOf(gotenberg: boolean, fields: Map<string, string>): { notes?: tru
   return /^(true|1|yes)$/i.test(v) ? { notes: true } : {}
 }
 
+/**
+ * A boolean field as Gotenberg reads one (Go's ParseBool: 1, t, true, TRUE, True and their opposites, as they are);
+ * a field that is none of them is refused
+ */
 function flag(fields: Map<string, string>, name: string): boolean {
   const v = fields.get(name)
   return v === undefined ? false : parseFlag(name, v)

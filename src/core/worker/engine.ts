@@ -29,7 +29,7 @@ import type { FontSource } from '../fonts'
 import { FontBook, type TextSpec } from '../font/book'
 import type { Shaper } from '../font/text'
 import { checkedComment, type CommentStore } from '../comments'
-import { notesPage, slidePage } from '../pptx/draw'
+import { notesPage, slidePage, slideShare, type SlideShare } from '../pptx/draw'
 import { writePdf, type PdfOptions } from '../pdf/writer'
 import { pageToSvg } from '../draw/svg'
 import { toPortable } from '../draw/portable'
@@ -357,12 +357,13 @@ export class Engine {
   }
 
   /** a slide laid out as a page, its text in the font files of `fonts.set` */
-  private slidePage(slide: SlideModel): Promise<Page> {
+  private slidePage(slide: SlideModel, share?: SlideShare): Promise<Page> {
     const pkg = this.need(this.pkg)
     return slidePage(slide, {
       fonts: this.fonts,
       part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
       onWarning: (text) => this.warn(text),
+      ...(share ? { share } : {}),
     })
   }
 
@@ -389,11 +390,16 @@ export class Engine {
     // a link to a slide goes to its page; to one not written, nowhere
     const at = new Map<number, number>()
     if (opts.notes !== 'only') which.forEach((s, k) => at.set(s, k))
+    const share = slideShare()
     for (const i of which) {
       const model = await pres.slide(i)
-      const page = await this.slidePage(model)
+      const page = await this.slidePage(model, share)
       if (opts.notes !== 'only') slides.push({ ...page, items: retarget(page.items, at) })
-      if (opts.notes) notes.push(await notesPage(page, model.notes, { fonts: this.fonts, w: pres.meta.notesW, h: pres.meta.notesH, onWarning: (text) => this.warn(text) }))
+      if (opts.notes) {
+        const np = await notesPage(page, model.notes, { fonts: this.fonts, w: pres.meta.notesW, h: pres.meta.notesH, onWarning: (text) => this.warn(text) })
+        // after the slides, a notes page is no second bookmark of its slide's title: the slide's own page has it
+        notes.push(opts.notes === 'only' ? np : untitled(np))
+      }
     }
     return [...slides, ...notes]
   }
@@ -454,6 +460,12 @@ export class Engine {
     if (!v) throw new Error(this.kind ? `Operation not available for ${this.kind}` : 'Document not opened')
     return v
   }
+}
+
+/** a page without its title: no bookmark of the outline goes to it */
+function untitled(page: Page): Page {
+  const { title: _title, ...rest } = page
+  return rest
 }
 
 /** links to slides made links to the pages they are written on (`at`: slide → page); those to no page dropped */

@@ -5,20 +5,21 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
+import { strFromU8, strToU8, unzipSync, zipSync, zlibSync } from 'fflate'
 import { FontBook } from '../src/core/font'
 import { fromPortable, toPortable, type PortablePages } from '../src/core/draw/portable'
 import { pageToSvg } from '../src/core/draw/svg'
 import { rectPath } from '../src/core/draw/path'
 import type { DrawItem, Page } from '../src/core/draw/types'
 import { writePdf } from '../src/core/pdf/writer'
-import { lineEnd, notesPage, slidePage } from '../src/core/pptx/draw'
+import { lineEnd, notesPage, slidePage, slideShare } from '../src/core/pptx/draw'
 import { geomPath } from '../src/core/pptx/geometry'
 import { pictureShadow } from '../src/core/pptx/shadow'
 import { decodePng } from '../src/core/draw/image'
 import { parsePath } from '../src/core/draw/path'
 import type { SlideEl, SlideModel, TextBody } from '../src/core/pptx/types'
 import { Engine } from '../src/core/worker/engine'
+import { crc32 } from '../src/core/zipwrite'
 import { testFont } from './font-builder'
 
 const EM = testFont({ family: 'Test Em', advance: 1000, space: 500 })
@@ -465,10 +466,17 @@ describe('PDF files: outline, links between pages, notes pages, a host\'s backen
     expect(await pdf({ slides: [0, 1] })).not.toContain('/Subtype/Link')
     const withNotes = await pdf({ notes: true })
     expect(kids(withNotes).length).toBe(10)
+    // a bookmark per slide title, on the slide's page: its notes page after the slides is no second one
+    const marks = (s: string) => [...s.matchAll(/<<\/Title [^\n]*\/Dest\[(\d+) 0 R/g)].map((m) => m[1])
+    expect(marks(all).length).toBeGreaterThan(0)
+    expect(marks(withNotes).length).toBe(marks(all).length)
+    expect(marks(withNotes).every((ref) => kids(withNotes).indexOf(ref) < 5)).toBe(true)
     // a notes page is 720 × 960 px: 540 × 720 pt
     expect(withNotes.match(/\/MediaBox\[0 0 540 720\]/g)?.length).toBe(5)
     const only = await pdf({ notes: 'only', slides: [0] })
     expect(kids(only).length).toBe(1)
+    // instead of the slides, the notes pages are what the bookmarks go to
+    expect(marks(await pdf({ notes: 'only' })).length).toBe(marks(all).length)
     expect(only).toContain('/MediaBox[0 0 540 720]')
     expect(only).not.toContain('/Subtype/Link')
   })
@@ -498,5 +506,76 @@ describe('PDF files: outline, links between pages, notes pages, a host\'s backen
     expect(seen).toBe(1)
     expect(blob.type).toBe('application/pdf')
     expect(await blob.text()).toBe('%PDF-host T')
+  })
+})
+
+describe('what a file may ask for: names that are no names, tiles and shadows without end', () => {
+  const slide = (els: SlideModel['els']): SlideModel => ({ index: 0, w: 400, h: 300, els })
+  // a PNG header of 1 × 1 pixels (only the size is read for the tiles)
+  const dot = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0])
+  const tiled = (w: number, h: number, algn?: string): SlideEl => ({ t: 'shape', box: { x: 0, y: 0, w, h }, geom: 'rect', fill: { t: 'img', target: 'a.png', tile: true, tiling: { tx: 0, ty: 0, sx: 1, sy: 1, ...(algn ? { algn } : {}) } } })
+  const images = (page: Page) => flat(page.items).filter((i): i is Extract<DrawItem, { t: 'image' }> => i.t === 'image')
+  const STRETCHED = 'A tiled picture of too many tiles is stretched over its shape'
+
+  test('an alignment or a pattern named as what every object has (constructor, __proto__) is one that is not known', async () => {
+    const shadowed = (algn?: string): SlideEl => ({ t: 'shape', box: { x: 10, y: 10, w: 40, h: 20 }, geom: 'rect', fill: { t: 'solid', c: '#ff0000' }, shadow: { c: '#000000', blur: 0, dx: 0, dy: 0, sx: 2, sy: 2, ...(algn ? { algn } : {}) } })
+    const plain = await slidePage(slide([shadowed()]), opts)
+    for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+      // tiles: from the top left corner
+      expect(images(await slidePage(slide([tiled(4, 2, name)]), { fonts: book(), part: async () => dot })).length).toBe(8)
+      // a shadow: scaled about the bottom, as one that names no point
+      expect(await slidePage(slide([shadowed(name)]), opts)).toEqual(plain)
+      // a pattern: half of each color
+      const patt = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 40, h: 20 }, geom: 'rect', fill: { t: 'solid', c: '#000000', patt: { prst: name, bg: '#ffffff' } } }]), opts)
+      expect((flat(patt.items)[1] as Path).fill).toEqual({ t: 'color', color: { r: 128, g: 128, b: 128, a: 1 } })
+    }
+  })
+
+  test('tiles are counted over a slide, and over the slides of an export: past what they may be, a picture is stretched', async () => {
+    const warnings: string[] = []
+    const o = { fonts: book(), part: async () => dot, onWarning: (w: string) => warnings.push(w) }
+    // 64 × 64 tiles of a pixel: as many as one shape may have; a slide may have four times that
+    const five = await slidePage(slide(Array.from({ length: 5 }, () => tiled(64, 64))), o)
+    expect(images(five).length).toBe(4 * 4096 + 1)
+    expect(warnings).toEqual([STRETCHED])
+    // the slides of an export share the count: 4096 are left of it here
+    const share = slideShare()
+    share.tiles = 63 * 4096
+    const last = await slidePage(slide([tiled(64, 64), tiled(4, 2)]), { ...o, share })
+    expect(images(last).length).toBe(4096 + 1)
+    expect(share.tiles).toBe(64 * 4096)
+    // a slide drawn on its own counts from nothing
+    expect(images(await slidePage(slide([tiled(4, 2)]), o)).length).toBe(8)
+  })
+
+  test('the shadow of a picture drawn the same way again is worked out once, on a slide and over an export', async () => {
+    // 4 × 2 pixels of RGBA, the right half transparent
+    const rows = new Uint8Array([0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+    const chunk = (t: string, d: Uint8Array) => {
+      const o = new Uint8Array(12 + d.length)
+      const v = new DataView(o.buffer)
+      v.setUint32(0, d.length)
+      for (let i = 0; i < 4; i++) o[4 + i] = t.charCodeAt(i)
+      o.set(d, 8)
+      v.setUint32(8 + d.length, crc32(o.subarray(4, 8 + d.length)) >>> 0)
+      return o
+    }
+    const half = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...chunk('IHDR', new Uint8Array([0, 0, 0, 4, 0, 0, 0, 2, 8, 6, 0, 0, 0])), ...chunk('IDAT', zlibSync(rows)), ...chunk('IEND', new Uint8Array(0))])
+    const pic = (x: number, w = 40): SlideEl => ({ t: 'pic', box: { x, y: 0, w, h: 20 }, target: 'p.png', shadow: { c: '#000000', blur: 4, dx: 2, dy: 2 } })
+    const share = slideShare()
+    const o = { fonts: book(), part: async () => half, share }
+    const cast = (page: Page) => images(page).filter((i) => i.image.key?.includes('#shadow'))
+    const twice = cast(await slidePage(slide([pic(0), pic(100)]), o))
+    expect(twice.length).toBe(2)
+    expect(twice[1].image).toBe(twice[0].image)
+    expect(share.shadows.size).toBe(1)
+    // on the next slide of the export
+    expect(cast(await slidePage(slide([pic(50)]), o))[0].image).toBe(twice[0].image)
+    // at another size it is another shadow
+    expect(cast(await slidePage(slide([pic(0, 80)]), o))[0].image).not.toBe(twice[0].image)
+    expect(share.shadows.size).toBe(2)
+    // slides drawn on their own share nothing
+    const alone = { fonts: book(), part: async () => half }
+    expect(cast(await slidePage(slide([pic(0)]), alone))[0].image).not.toBe(cast(await slidePage(slide([pic(0)]), alone))[0].image)
   })
 })

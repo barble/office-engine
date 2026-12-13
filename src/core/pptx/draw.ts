@@ -9,9 +9,10 @@ import { svgItems } from '../draw/svg-in'
 import { layoutParagraphs, type LaidOut, type ParaSpec, type RunStyle } from '../draw/text'
 import { renderChart } from '../xlsx/chart-svg'
 import type { DrawItem, ImageData, Matrix, Page, Paint, Rgba, Seg, StrokeStyle } from '../draw/types'
+import { dict } from '../dict'
 import { safeHref } from '../url'
 import { geomFillPath, geomPath, LINE_GEOMS } from './geometry'
-import { pictureShadow } from './shadow'
+import { pictureShadow, type PictureShadow } from './shadow'
 import type { Box, EndSize, Fill, Shadow, SlideEl, SlideModel, Stroke, TCell, TextBody, Tiling } from './types'
 
 export interface SlideDrawOptions {
@@ -22,7 +23,20 @@ export interface SlideDrawOptions {
   /** the font of text that names none (default Calibri, as PowerPoint's default theme) */
   defaultFont?: string
   onWarning?: (text: string) => void
+  /** what the slides of one export share (`slideShare()`): without it a slide is drawn on its own */
+  share?: SlideShare
 }
+
+/**
+ * What the slides drawn for one file share: the shadows of pictures already worked out (a logo on every slide is
+ * unpacked once), and how many tiles of tiled pictures were drawn (see `MAX_TILES_ALL`)
+ */
+export interface SlideShare {
+  shadows: Map<string, Promise<PictureShadow | 'opaque' | null>>
+  tiles: number
+}
+
+export const slideShare = (): SlideShare => ({ shadows: new Map(), tiles: 0 })
 
 const PT = 96 / 72
 const BLACK: Rgba = { r: 0, g: 0, b: 0, a: 1 }
@@ -42,8 +56,13 @@ export async function slidePage(slide: SlideModel, opts: SlideDrawOptions): Prom
 
 class SlideDrawer {
   private images = new Map<string, Promise<ImageData | null>>()
+  private share: SlideShare
+  /** tiles of tiled pictures drawn on this slide */
+  private tiled = 0
 
-  constructor(private opts: SlideDrawOptions) {}
+  constructor(private opts: SlideDrawOptions) {
+    this.share = opts.share ?? slideShare()
+  }
 
   private warn(text: string) {
     this.opts.onWarning?.(text)
@@ -93,6 +112,21 @@ class SlideDrawer {
         },
       )
       this.images.set(target, p)
+    }
+    return p
+  }
+
+  /**
+   * `pictureShadow`, worked out once for a picture drawn the same way again (on this slide, or on another slide of
+   * the same export): unpacking the picture is most of the work, and a picture of a layout is on every slide
+   */
+  private shadowOf(image: ImageData, color: Rgba, blur: number, w: number, h: number, cut?: { name: string; inside: (u: number, v: number) => boolean }): Promise<PictureShadow | 'opaque' | null> {
+    if (!image.key) return pictureShadow(image, color, blur, w, h, cut)
+    const key = `${image.key}\n${w}x${h}:${blur}:${cut?.name ?? 'all'}:${color.r},${color.g},${color.b},${color.a}`
+    let p = this.share.shadows.get(key)
+    if (!p) {
+      p = pictureShadow(image, color, blur, w, h, cut)
+      this.share.shadows.set(key, p)
     }
     return p
   }
@@ -164,11 +198,16 @@ class SlideDrawer {
     const i1 = Math.ceil((b[2] - ox) / tw)
     const j0 = Math.floor((b[1] - oy) / th)
     const j1 = Math.ceil((b[3] - oy) / th)
-    if ((i1 - i0) * (j1 - j0) > MAX_TILES) {
+    const count = (i1 - i0) * (j1 - j0)
+    // (each tile is a drawing command of its own: a slide of many tiled shapes, or a file of many such slides, is not
+    // to hold more of them than a page or a file can have a use for)
+    if (count > MAX_TILES || this.tiled + count > MAX_TILES_PAGE || this.share.tiles + count > MAX_TILES_ALL) {
       this.warn('A tiled picture of too many tiles is stretched over its shape')
       return null
     }
     if (![i0, i1, j0, j1].every(Number.isSafeInteger)) return null
+    this.tiled += count
+    this.share.tiles += count
     const items: DrawItem[] = []
     for (let j = j0; j < j1; j++) {
       for (let i = i0; i < i1; i++) {
@@ -248,7 +287,7 @@ class SlideDrawer {
       // (a PNG or GIF says whether it has transparent pixels once it is unpacked)
       const cut = el.geom === 'ellipse' ? { name: 'ellipse', inside: (u: number, v: number) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= 0.25 } : el.geom === 'roundRect' ? { name: 'roundRect', inside: inRoundRect(box.w, box.h, Math.min(box.w, box.h) * 0.1667) } : undefined
       // (unpacked also when cropped: whether it is opaque decides between its frame's shadow and none)
-      const cast = el.shadow && tint && tint.a > 0 && !opaque(image) && /^image\/(png|gif)$/.test(image.type) ? await pictureShadow(image, tint, el.shadow.blur, box.w, box.h, cut) : null
+      const cast = el.shadow && tint && tint.a > 0 && !opaque(image) && /^image\/(png|gif)$/.test(image.type) ? await this.shadowOf(image, tint, el.shadow.blur, box.w, box.h, cut) : null
       if (el.shadow && (opaque(image) || cast === 'opaque')) {
         const frame = shadowItem(el.shadow, [{ t: 'path', d: clip, fill: { t: 'color', color: BLACK } }], box)
         if (frame) items.push(frame)
@@ -605,10 +644,13 @@ function inRoundRect(w: number, h: number, r: number): (u: number, v: number) =>
 }
 
 /** where a shadow is scaled about, as fractions of the box */
-const ALIGN: Record<string, [number, number]> = { tl: [0, 0], t: [0.5, 0], tr: [1, 0], l: [0, 0.5], ctr: [0.5, 0.5], r: [1, 0.5], bl: [0, 1], b: [0.5, 1], br: [1, 1] }
+const ALIGN: Record<string, [number, number]> = dict({ tl: [0, 0], t: [0.5, 0], tr: [1, 0], l: [0, 0.5], ctr: [0.5, 0.5], r: [1, 0.5], bl: [0, 1], b: [0.5, 1], br: [1, 1] })
 
 /** tiles of a tiled picture past which it is stretched */
 const MAX_TILES = 4096
+/** the same for all the tiled pictures of a slide together, and of all the slides of one export (`SlideShare`) */
+const MAX_TILES_PAGE = 4 * MAX_TILES
+const MAX_TILES_ALL = 64 * MAX_TILES
 
 /**
  * An outer shadow behind `items` (box-local): their shape in the shadow's color, moved and scaled as the file says,
@@ -728,14 +770,14 @@ function pixelSize(b: Uint8Array): [number, number] | null {
 const mix = (a: Rgba, b: Rgba, k: number): Rgba => ({ r: Math.round(a.r + (b.r - a.r) * k), g: Math.round(a.g + (b.g - a.g) * k), b: Math.round(a.b + (b.b - a.b) * k), a: a.a + (b.a - a.a) * k })
 
 /** how much of an 8 × 8 cell each preset pattern covers in its foreground color */
-const PATTERN_COVER: Record<string, number> = {
+const PATTERN_COVER: Record<string, number> = dict({
   pct5: 0.05, pct10: 0.1, pct20: 0.2, pct25: 0.25, pct30: 0.3, pct40: 0.4, pct50: 0.5, pct60: 0.6, pct70: 0.7, pct75: 0.75, pct80: 0.8, pct90: 0.9,
   horz: 0.25, vert: 0.25, ltHorz: 0.125, ltVert: 0.125, dkHorz: 0.5, dkVert: 0.5, narHorz: 0.25, narVert: 0.25, dashHorz: 0.125, dashVert: 0.125,
   cross: 0.4375, dnDiag: 0.25, upDiag: 0.25, ltDnDiag: 0.125, ltUpDiag: 0.125, dkDnDiag: 0.5, dkUpDiag: 0.5, wdDnDiag: 0.375, wdUpDiag: 0.375,
   dashDnDiag: 0.125, dashUpDiag: 0.125, diagCross: 0.4375, smCheck: 0.5, lgCheck: 0.5, smGrid: 0.4375, lgGrid: 0.234, dotGrid: 0.125,
   smConfetti: 0.125, lgConfetti: 0.3, horzBrick: 0.3, diagBrick: 0.25, solidDmnd: 0.5, openDmnd: 0.3, dotDmnd: 0.125, plaid: 0.5, sphere: 0.5,
   weave: 0.4, divot: 0.2, shingle: 0.3, wave: 0.25, trellis: 0.5, zigZag: 0.3,
-}
+})
 
 export interface NotesPageOptions {
   fonts: FontBook
