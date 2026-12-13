@@ -95,11 +95,14 @@ const RUNS = ((): [Mix, number[]][] => {
 describe('collab docx', () => {
   for (const [mix, start] of RUNS.flatMap(([m, seeds]) => seeds.map((s) => [m, s] as const))) {
     test(`concurrent typing, splitting, joining and formatting converge (seed ${start}${mix === 'plain' ? '' : `, mostly ${mix}`})`, async () => {
-      let seed = start
-      const rand = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296)
+      // the steps come from their own stream, so a seed always gives the same script; the latencies, drawn whenever a
+      // message happens to be sent, have theirs (drawn from one stream they moved every step after them)
+      const lcg = (seed: number) => () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296)
+      const rand = lcg(start)
+      const delay = lcg(start + 1000)
       const hub = new CollabHub()
-      const a = await open(hub, 'Ann', () => Math.floor(rand() * 6))
-      const b = await open(hub, 'Bob', () => Math.floor(rand() * 6))
+      const a = await open(hub, 'Ann', () => Math.floor(delay() * 6))
+      const b = await open(hub, 'Bob', () => Math.floor(delay() * 6))
       await settle([a.collab, b.collab])
       // the steps taken, said when the copies differ: the interleaving comes from the timers and is not replayed
       const steps: string[] = []
