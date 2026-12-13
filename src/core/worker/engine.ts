@@ -29,9 +29,11 @@ import type { FontSource } from '../fonts'
 import { FontBook, type TextSpec } from '../font/book'
 import type { Shaper } from '../font/text'
 import { checkedComment, type CommentStore } from '../comments'
-import { slidePage } from '../pptx/draw'
-import { writePdf } from '../pdf/writer'
+import { notesPage, slidePage, slideShare, type SlideShare } from '../pptx/draw'
+import { writePdf, type PdfOptions } from '../pdf/writer'
 import { pageToSvg } from '../draw/svg'
+import { toPortable } from '../draw/portable'
+import type { DrawItem } from '../draw/types'
 import type { Page } from '../draw/types'
 import type { SlideModel } from '../pptx/types'
 
@@ -283,6 +285,8 @@ export class Engine {
         return this.measure(args[0] as TextSpec[])
       case 'pdf':
         return this.pdf((args[0] ?? {}) as PdfExport)
+      case 'pages':
+        return toPortable(await this.pages((args[0] ?? {}) as PdfExport))
       case 'pptx.svg':
         return pageToSvg(await this.slidePage(await this.need(this.pptx).slide(args[0] as number)))
       case 'collab.xlsx.revert':
@@ -334,6 +338,12 @@ export class Engine {
    * before `fonts.set`, on an engine that runs where its host does.
    */
   readFont?: (src: string) => Promise<ArrayBuffer | Uint8Array>
+  /**
+   * Writes the PDF file of `pdf` instead of the library's writer (a PDF library of the host's own: PDF/A, signing…):
+   * given the pages of drawing commands and the file's details. Set on an engine that runs where its host does; in a
+   * browser's worker, the host takes the pages with `pages` and runs its backend on its side.
+   */
+  pdfBackend?: (pages: Page[], info: PdfOptions) => Promise<Uint8Array | Blob> | Uint8Array | Blob
   /** the font files of `fonts.set` */
   private fonts = new FontBook([])
 
@@ -347,12 +357,13 @@ export class Engine {
   }
 
   /** a slide laid out as a page, its text in the font files of `fonts.set` */
-  private slidePage(slide: SlideModel): Promise<Page> {
+  private slidePage(slide: SlideModel, share?: SlideShare): Promise<Page> {
     const pkg = this.need(this.pkg)
     return slidePage(slide, {
       fonts: this.fonts,
       part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
       onWarning: (text) => this.warn(text),
+      ...(share ? { share } : {}),
     })
   }
 
@@ -365,7 +376,8 @@ export class Engine {
     this.emit('warning', { text })
   }
 
-  private async pdf(opts: PdfExport): Promise<Blob> {
+  /** the pages of `pdf`: the slides asked for, their notes pages, links between slides as links between pages */
+  private async pages(opts: PdfExport): Promise<Page[]> {
     const pres = this.pptx
     if (!pres) throw new Error('PDF output is written for presentations only so far (p10node/office-engine#44)')
     const all = pres.meta.slides
@@ -373,12 +385,30 @@ export class Engine {
     // hidden slides only when asked for, even when named: a list of pages does not show what was hidden
     const which = (opts.slides ?? all.map((s) => s.index)).filter((i) => opts.hidden || !all[i].hidden)
     if (!which.length) throw new Error(opts.slides?.length ? 'Every slide asked for is hidden: ask for them with `hidden: true`' : opts.slides ? 'No slides were asked for' : 'Every slide is hidden: ask for them with `hidden: true`')
-    const pages: Page[] = []
+    const slides: Page[] = []
+    const notes: Page[] = []
+    // a link to a slide goes to its page; to one not written, nowhere
+    const at = new Map<number, number>()
+    if (opts.notes !== 'only') which.forEach((s, k) => at.set(s, k))
+    const share = slideShare()
     for (const i of which) {
-      pages.push(await this.slidePage(await pres.slide(i)))
+      const model = await pres.slide(i)
+      const page = await this.slidePage(model, share)
+      if (opts.notes !== 'only') slides.push({ ...page, items: retarget(page.items, at) })
+      if (opts.notes) {
+        const np = await notesPage(page, model.notes, { fonts: this.fonts, w: pres.meta.notesW, h: pres.meta.notesH, onWarning: (text) => this.warn(text) })
+        // after the slides, a notes page is no second bookmark of its slide's title: the slide's own page has it
+        notes.push(opts.notes === 'only' ? np : untitled(np))
+      }
     }
-    const bytes = await writePdf(pages, { ...(opts.title ? { title: opts.title } : {}), onWarning: (text) => this.warn(text) })
-    return new Blob([bytes], { type: 'application/pdf' })
+    return [...slides, ...notes]
+  }
+
+  private async pdf(opts: PdfExport): Promise<Blob> {
+    const pages = await this.pages(opts)
+    const info: PdfOptions = { ...(opts.title ? { title: opts.title } : {}), onWarning: (text) => this.warn(text) }
+    const bytes = this.pdfBackend ? await this.pdfBackend(pages, info) : await writePdf(pages, info)
+    return bytes instanceof Blob ? (bytes.type ? bytes : new Blob([bytes], { type: 'application/pdf' })) : new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/pdf' })
   }
 
   /** the comments of the open document */
@@ -430,4 +460,23 @@ export class Engine {
     if (!v) throw new Error(this.kind ? `Operation not available for ${this.kind}` : 'Document not opened')
     return v
   }
+}
+
+/** a page without its title: no bookmark of the outline goes to it */
+function untitled(page: Page): Page {
+  const { title: _title, ...rest } = page
+  return rest
+}
+
+/** links to slides made links to the pages they are written on (`at`: slide → page); those to no page dropped */
+function retarget(items: DrawItem[], at: Map<number, number>): DrawItem[] {
+  const out: DrawItem[] = []
+  for (const it of items) {
+    if (it.t === 'group') out.push({ ...it, items: retarget(it.items, at) })
+    else if (it.t === 'link' && it.dest) {
+      const page = at.get(it.dest.page)
+      if (page !== undefined) out.push({ ...it, dest: { ...it.dest, page } })
+    } else out.push(it)
+  }
+  return out
 }
