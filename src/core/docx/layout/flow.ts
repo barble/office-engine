@@ -12,7 +12,7 @@ import type { Block, DocxMeta, Float, NoteRef, PageSetup, Paragraph, SectExtra, 
 import { borderLine, drawPara, paraBox, partH, stack, tableBox, type PBox, type Sink, type Stack, type TBox } from './blocks'
 import type { Env, FieldValues } from './env'
 import { formatDate } from './fields'
-import { breakPara, measurePara, mixedDirections, PX, sameWidths, type FloatObj, type Room } from './para'
+import { blocksKey, breakPara, measurePara, mixedDirections, PX, sameWidths, type FloatObj, type Room } from './para'
 
 export interface FlowInput {
   blocks: Block[]
@@ -89,6 +89,8 @@ interface PageState {
   secs: Set<number>
   /** the header's and the footer's heights the text was placed by */
   hfH: [number, number]
+  /** the keys (see `hfBox`) of the header and footer the page was placed by: their boxes are kept until it is finished */
+  hfKeys: [string, string]
 }
 
 interface Unit {
@@ -111,6 +113,8 @@ interface Known {
 }
 
 const LIMIT_PAGES = 100_000
+/** how many different headers / footers laid out are kept for the pages not finished (more are laid out again when a page is) */
+const HF_BOXES = 256
 
 /**
  * What a pass may hold of finished pages at most, in units: 24 a drawing command, 1 a glyph or a path segment. (Pages
@@ -224,6 +228,10 @@ class Flow {
   bookmarks = new Map<string, [number, number]>()
   private noteStacks = new Map<string, Stack>()
   private hfCache = new Map<string, Block[] | undefined>()
+  /** the headers and footers laid out for the pages placed and not finished, by key (see `hfBox`), and by how many pages */
+  private hfBoxes = new Map<string, { box: Stack; pages: number }>()
+  /** those a page was finished with last (pages in a row often show the same, once the page count is known) */
+  private hfLast = new Map<string, Stack>()
   private now: Date
 
   constructor(
@@ -319,10 +327,32 @@ class Flow {
     return { header: hf.header, footer: hf.footer }
   }
 
-  private async hfStack(id: string | undefined, setup: PageSetup, page: PageState | undefined): Promise<Stack | undefined> {
+  /**
+   * A header or footer laid out for a page: kept by what decides it (the part, the width, the values of its fields), so
+   * that a page shows the box it was placed by when it is finished, and pages that show the same values share one.
+   * `key` is '' when there is none.
+   */
+  private async hfBox(id: string | undefined, setup: PageSetup, page: PageState): Promise<{ key: string; box?: Stack }> {
     const blocks = await this.hfBlocks(id)
-    if (!blocks?.length) return undefined
-    return stack(this.env, blocks, Math.max(1, (setup.w - setup.ml - setup.mr) * PX), this.fields(page))
+    if (!blocks?.length) return { key: '' }
+    const width = Math.max(1, (setup.w - setup.ml - setup.mr) * PX)
+    const f = this.fields(page)
+    const key = `${id}\0${width}\0${blocksKey(blocks, f)}`
+    const box = this.hfBoxes.get(key)?.box ?? this.hfLast.get(key) ?? (await stack(this.env, blocks, width, f))
+    return { key, box }
+  }
+
+  /** the box of a page placed: kept (up to a count: each holds the lines of a header) until the page is finished */
+  private holdHf(key: string, box: Stack | undefined) {
+    if (!key || !box) return
+    const held = this.hfBoxes.get(key)
+    if (held) held.pages++
+    else if (this.hfBoxes.size < HF_BOXES) this.hfBoxes.set(key, { box, pages: 1 })
+  }
+
+  private releaseHf(key: string) {
+    const held = this.hfBoxes.get(key)
+    if (held && --held.pages <= 0) this.hfBoxes.delete(key)
   }
 
   private async newPage(sec: number, blank = false): Promise<PageState> {
@@ -338,12 +368,17 @@ class Flow {
     const hfKind: PageState['hfKind'] = inSection === 0 && section.sx?.titlePg ? 'first' : this.input.meta.evenOdd && number % 2 === 0 ? 'even' : 'default'
     const page: PageState = {
       sec, setup, index: this.pages.length, inSection, number, hfKind, top: 0, bottom: 0, frames: [], col: 0, y: 0, used: [], floats: [], notes: [], notesH: 0,
-      body: [], back: [], front: [], anchors: [], outline: [], content: blank, units: [], region: 0, secs: new Set([sec]), hfH: [0, 0],
+      body: [], back: [], front: [], anchors: [], outline: [], content: blank, units: [], region: 0, secs: new Set([sec]), hfH: [0, 0], hfKeys: ['', ''],
     }
     // the body starts below the header and ends above the footer when they reach past the margins
     const ids = this.hfIds(sec, hfKind)
-    const head = await this.hfStack(ids.header, setup, page)
-    const foot = await this.hfStack(ids.footer, setup, page)
+    const hb = await this.hfBox(ids.header, setup, page)
+    const fb = await this.hfBox(ids.footer, setup, page)
+    const head = hb.box
+    const foot = fb.box
+    this.holdHf(hb.key, head)
+    this.holdHf(fb.key, foot)
+    page.hfKeys = [hb.key, fb.key]
     page.hfH = [head?.h ?? 0, foot?.h ?? 0]
     page.top = Math.max(setup.mt * PX, head ? setup.header * PX + head.h : 0)
     page.bottom = Math.min((setup.h - setup.mb) * PX, foot ? (setup.h - setup.footer) * PX - foot.h : Infinity)
@@ -1090,8 +1125,12 @@ class Flow {
         for (const it of out) (box.fl.behind || box.fl.wrap === 'none' ? hfBack : hfItems).push(it)
       },
     }
-    const head = await this.hfStack(ids.header, s, p)
-    const foot = await this.hfStack(ids.footer, s, p)
+    const hb = await this.hfBox(ids.header, s, p)
+    const fb = await this.hfBox(ids.footer, s, p)
+    const head = hb.box
+    const foot = fb.box
+    this.hfLast = new Map([[hb.key, head], [fb.key, foot]].filter((e): e is [string, Stack] => !!e[0] && !!e[1]))
+    for (const k of p.hfKeys) this.releaseHf(k)
     // (a header or footer of other height than the text was placed by, with the page count known: another pass)
     if (Math.abs((head?.h ?? 0) - p.hfH[0]) > 0.01 || Math.abs((foot?.h ?? 0) - p.hfH[1]) > 0.01) this.hfMoved = true
     head?.draw(s.ml * PX, s.header * PX, hfSink)

@@ -26,6 +26,13 @@ interface FieldState {
   href?: string
   /** the field's number among the document's (two fields of one instruction side by side are two results) */
   n: number
+  /**
+   * the text of its instruction is not shown: always, but in a part read by the rule for fields that are never ended
+   * (`fieldsCut`), where it is so for a field that ends in the paragraph it begins in
+   */
+  closed?: boolean
+  /** a PAGE / NUMPAGES field the layout works out (under `fieldsCut`: one that ends in the paragraph it begins in) */
+  paged?: boolean
   // (what the fields from the outermost up to this one hold, worked out once as each is opened or reaches its result:
   // the lookups of a run then cost nothing however deep the fields are nested)
   /** one of them is in its instruction, or is a page field */
@@ -39,8 +46,8 @@ interface FieldState {
 }
 
 function settle(f: FieldState, below: FieldState | undefined): void {
-  f.hid = !!below?.hid || f.phase === 'instr' || !!f.kind
-  f.instrAny = !!below?.instrAny || f.phase === 'instr'
+  f.hid = !!below?.hid || (f.phase === 'instr' && !!f.closed) || !!f.kind
+  f.instrAny = !!below?.instrAny || (f.phase === 'instr' && !!f.closed)
   f.late = f.phase === 'result' && LATE_FIELD.test(f.instr) ? f : below?.late
   f.link = f.href ?? below?.link
 }
@@ -87,6 +94,12 @@ export interface ConvHooks {
   section?(sectPr: XEl): void
   /** a note's own mark (w:footnoteRef / w:endnoteRef), when notes are read for the PDF layout */
   noteMark?(): string | undefined
+  /**
+   * The part is known to hold a field it never ends (it was read once, and one was left open): a field then counts
+   * as one only when it ends in the paragraph it begins in, and nothing is hidden for one that does not. Not the rule
+   * for a sound file, where a field may well end in a later paragraph (an IF over several, a table of contents).
+   */
+  fieldsCut?: boolean
 }
 
 const sameMarks = (a: string[] | undefined, b: string[] | undefined) => (a?.length ?? 0) === (b?.length ?? 0) && (!a || a.every((x, i) => b![i] === x))
@@ -299,51 +312,64 @@ function textOfRuns(e: XEl): string {
 }
 
 /**
- * Runs lying inside a PAGE / NUMPAGES complex field (begin … end): the converter models those as one field, every other
- * field run is kept as it is. A field left open at the end of the list is not one of them.
+ * What the converter knows of the complex fields of one paragraph before it reads them: the runs lying inside a PAGE /
+ * NUMPAGES field (begin … end), which the converter models as one field (every other field run is kept as it is); the
+ * `begin` marks of the fields that end in the paragraph, and of those PAGE / NUMPAGES ones. A field left open at the
+ * end of the list is none of them: the file never ends it, as far as can be told, and nothing is hidden because of it.
  */
-function pageFieldRuns(runs: Iterable<XEl>): Set<XEl> {
+function pageFieldRuns(runs: Iterable<XEl>, cut = false): { runs: Set<XEl>; closed: Set<XEl>; paged: Set<XEl> } {
+  type Open = { instr: string; from: number; phase: 'instr' | 'result'; mark: XEl; ended?: boolean }
   const out = new Set<XEl>()
+  const closed = new Set<XEl>()
+  const paged = new Set<XEl>()
   // (the runs read so far, once; a field keeps where its own start: the work does not grow with the fields left open)
   const all: XEl[] = []
-  const open: { instr: string; from: number; phase: 'instr' | 'result' }[] = []
-  /** the open fields still in their instruction */
-  let inInstr = 0
+  const open: Open[] = []
+  /** the open fields still in their instruction (the last is the innermost) */
+  const inInstr: Open[] = []
   // (the runs of each such field, as where they start and end: fields inside one another share their runs, which are
   // put in the set once at the end, not once for each field around them)
-  const spans: number[] = []
+  const found: { f: Open; to: number; around: Open | undefined }[] = []
   for (const r of runs) {
     if (r.n !== 'r') continue
     all.push(r)
     for (const c of r.c) {
       if (c.n === 'fldChar') {
         if (c.a.fldCharType === 'begin') {
-          open.push({ instr: '', from: all.length - 1, phase: 'instr' })
-          inInstr++
+          const f: Open = { instr: '', from: all.length - 1, phase: 'instr', mark: c }
+          open.push(f)
+          inInstr.push(f)
         } else if (c.a.fldCharType === 'separate' && open.length) {
           const top = open[open.length - 1]
-          if (top.phase === 'instr') inInstr--
+          if (top.phase === 'instr') inInstr.pop()
           top.phase = 'result'
         } else if (c.a.fldCharType === 'end') {
           const f = open.pop()
-          if (f?.phase === 'instr') inInstr--
-          // (a field inside the instruction of another is not one the converter models: its runs are kept as they are)
-          if (f && fieldKind(f.instr) && !inInstr) spans.push(f.from, all.length)
+          if (f?.phase === 'instr') inInstr.pop()
+          if (f) {
+            f.ended = true
+            closed.add(f.mark)
+            if (fieldKind(f.instr)) found.push({ f, to: all.length, around: inInstr[inInstr.length - 1] })
+          }
         }
       } else if (c.n === 'instrText' && open.length && open[open.length - 1].phase === 'instr') open[open.length - 1].instr += c.t
     }
   }
-  if (!spans.length) return out
+  // (a field inside the instruction of another is not one the converter models: its runs are kept as they are; in a
+  // part with fields that are never ended (`cut`), inside one of those it is: nothing makes it part of an instruction)
+  const spans = found.filter(({ around }) => (cut ? !around?.ended : !around))
+  for (const { f } of spans) paged.add(f.mark)
+  if (!spans.length) return { runs: out, closed, paged }
   const edge = new Int32Array(all.length + 1)
-  for (let i = 0; i < spans.length; i += 2) {
-    edge[spans[i]]++
-    edge[spans[i + 1]]--
+  for (const { f, to } of spans) {
+    edge[f.from]++
+    edge[to]--
   }
   for (let i = 0, inside = 0; i < all.length; i++) {
     inside += edge[i]
     if (inside > 0) out.add(all[i])
   }
-  return out
+  return { runs: out, closed, paged }
 }
 
 const RPR_READ = new Set(['b', 'bCs', 'i', 'iCs', 'strike', 'dstrike', 'caps', 'smallCaps', 'vanish', 'u', 'color', 'sz', 'szCs', 'rFonts', 'highlight', 'shd', 'vertAlign', 'spacing'])
@@ -409,6 +435,8 @@ export class Converter {
   private made = 0
   /** runs of the paragraph being read that lie inside a field modeled as one */
   private inField = new Set<XEl>()
+  /** the `begin` marks of the paragraph being read: those of fields that end in it, and of PAGE / NUMPAGES ones among them */
+  private fieldMarks = { closed: new Set<XEl>(), paged: new Set<XEl>() }
   /** comment threads whose range is open at this point of the body, in the order they opened */
   private open: string[] = []
   /** threads whose range was seen */
@@ -527,7 +555,10 @@ export class Converter {
     const saved = this.cur
     this.cur = { pid, runs: collectRuns(el), forced }
     const savedField = this.inField
-    this.inField = pageFieldRuns(this.cur.runs.keys())
+    const savedMarks = this.fieldMarks
+    const scan = pageFieldRuns(this.cur.runs.keys(), !!this.hooks.fieldsCut)
+    this.inField = scan.runs
+    this.fieldMarks = scan
     const parts: Paragraph[] = [cur]
     // comments without a range whose reference stands before any text: they take the next character
     let waiting: string[] = []
@@ -578,6 +609,7 @@ export class Converter {
     this.inlines(el.c, base, undefined, undefined, sink)
     this.cur = saved
     this.inField = savedField
+    this.fieldMarks = savedMarks
     if (this.fields.length > 0) rec.ro = true
     for (const p of parts) {
       if (rec.ro) p.ro = true
@@ -712,20 +744,22 @@ export class Converter {
         case 'fldChar': {
           const type = c.a.fldCharType
           if (type === 'begin') {
-            const g: FieldState = { instr: '', phase: 'instr', n: ++this.fieldSeq }
+            // (a sound part: every field is one, wherever it ends)
+            const cut = !!this.hooks.fieldsCut
+            const g: FieldState = { instr: '', phase: 'instr', n: ++this.fieldSeq, closed: !cut || this.fieldMarks.closed.has(c), paged: !cut || this.fieldMarks.paged.has(c) }
             settle(g, f)
             this.fields.push(g)
             this.openFields.add(g.n)
           } else if (type === 'separate' && f) {
             f.phase = 'result'
-            f.kind = fieldKind(f.instr)
+            f.kind = f.paged ? fieldKind(f.instr) : undefined
             const link = /HYPERLINK\s+(?:\\l\s+)?"([^"]+)"/.exec(f.instr)
             if (link) f.href = /\\l/.test(f.instr) ? '#' + link[1] : link[1]
             settle(f, this.fields[this.fields.length - 2])
             if (f.kind && !inInstr(this.fields.length - 1)) sink.push({ t: 'field', kind: f.kind, ...fieldInstr(f.instr), s, src })
           } else if (type === 'end') {
             if (f && f.phase === 'instr') {
-              const kind = fieldKind(f.instr)
+              const kind = f.paged ? fieldKind(f.instr) : undefined
               if (kind && !inInstr(this.fields.length - 1)) sink.push({ t: 'field', kind, ...fieldInstr(f.instr), s, src })
             }
             this.fields.pop()
@@ -1309,6 +1343,22 @@ export class DocxDocument {
   /** the converter that read the body (stream), for what it knows once the whole body is read */
   private bodyConv?: Converter
 
+  /**
+   * Set before `stream`: the body is read by the rule for a file with fields it never ends (`ConvHooks.fieldsCut`).
+   * The PDF layout reads such a body a second time this way (`cutFields` says it is one once it was read).
+   */
+  fieldsCut = false
+
+  /** the body, read by `stream`, left a field open: the file never ends it */
+  get cutFields(): boolean {
+    return !!this.bodyConv && this.bodyConv.openFields.size > 0
+  }
+
+  /** the same file opened again, nothing of it read yet (to read its body by another rule: `fieldsCut`) */
+  again(): Promise<DocxDocument> {
+    return DocxDocument.open(this.pkg, this.mainPath)
+  }
+
   /** the text of fields the body never ends, in `blocks` streamed from it, as written (they are known once it is all read) */
   unfield(blocks: Block[]): void {
     this.bodyConv?.unfield(blocks)
@@ -1334,11 +1384,17 @@ export class DocxDocument {
     if (!rel) return undefined
     const root = await this.pkg.xml(rel.target)
     if (!root) return undefined
-    const conv = new Converter(this.styles, this.numbering, this.theme, await this.pkg.rels(rel.target))
-    const out: Block[] = []
-    for (const c of root.c) conv.blocks(c, out)
-    conv.unfield(out)
-    return out
+    const rels = await this.pkg.rels(rel.target)
+    const read = (fieldsCut: boolean) => {
+      const conv = new Converter(this.styles, this.numbering, this.theme, rels, fieldsCut ? { fieldsCut } : {})
+      const out: Block[] = []
+      for (const c of root.c) conv.blocks(c, out)
+      conv.unfield(out)
+      return { out, cut: conv.openFields.size > 0 }
+    }
+    // (a part with a field it never ends is read again by the rule for those: see `ConvHooks.fieldsCut`)
+    const first = read(false)
+    return first.cut ? read(true).out : first.out
   }
 
   /**
@@ -1346,24 +1402,31 @@ export class DocxDocument {
    * note's mark (the number its reference shows). Read for the PDF layout, after `stream` (which numbers the notes).
    */
   async notes(kind: 'foot' | 'end'): Promise<Map<string, Block[]>> {
-    const out = new Map<string, Block[]>()
     const rel = relOfType(this.rels, kind === 'foot' ? 'footnotes' : 'endnotes')
-    if (!rel || !this.pkg.has(rel.target)) return out
+    if (!rel || !this.pkg.has(rel.target)) return new Map()
     const root = await this.pkg.xml(rel.target)
-    if (!root) return out
-    let mark: string | undefined
-    const conv = new Converter(this.styles, this.numbering, this.theme, await this.pkg.rels(rel.target), { noteMark: () => mark, chart: (target) => this.charts.get(target) })
-    for (const n of root.c) {
-      if (n.n !== 'footnote' && n.n !== 'endnote') continue
-      const id = n.a.id
-      // (the separators are drawn by the layout; a note no reference shows is not drawn)
-      if (id === undefined || (n.a.type && n.a.type !== 'normal') || !this.noteSeq[kind].has(id)) continue
-      mark = this.noteText(kind, id)
-      const blocks: Block[] = []
-      for (const c of n.c) conv.blocks(c, blocks)
-      out.set(id, blocks)
+    if (!root) return new Map()
+    const rels = await this.pkg.rels(rel.target)
+    const read = (fieldsCut: boolean) => {
+      const out = new Map<string, Block[]>()
+      let mark: string | undefined
+      const conv = new Converter(this.styles, this.numbering, this.theme, rels, { noteMark: () => mark, chart: (target) => this.charts.get(target), ...(fieldsCut ? { fieldsCut } : {}) })
+      for (const n of root.c) {
+        if (n.n !== 'footnote' && n.n !== 'endnote') continue
+        const id = n.a.id
+        // (the separators are drawn by the layout; a note no reference shows is not drawn)
+        if (id === undefined || (n.a.type && n.a.type !== 'normal') || !this.noteSeq[kind].has(id)) continue
+        mark = this.noteText(kind, id)
+        const blocks: Block[] = []
+        for (const c of n.c) conv.blocks(c, blocks)
+        out.set(id, blocks)
+      }
+      for (const blocks of out.values()) conv.unfield(blocks)
+      return { out, cut: conv.openFields.size > 0 }
     }
-    for (const blocks of out.values()) conv.unfield(blocks)
+    // (notes with a field they never end are read again by the rule for those: see `ConvHooks.fieldsCut`)
+    const first = read(false)
+    const out = first.cut ? read(true).out : first.out
     // (listed in the order the references stand in the text, as they are numbered: not in the file's order)
     const ordered = new Map<string, Block[]>()
     for (const id of this.noteSeq[kind].keys()) {
@@ -1408,6 +1471,7 @@ export class DocxDocument {
         return model && showable(shown, model) ? model : undefined
       },
     }
+    if (this.fieldsCut) hooks.fieldsCut = true
     const conv = new Converter(this.styles, this.numbering, this.theme, this.rels, hooks)
     const baseMeta = {
       font: this.styles.docRs.font ?? '"Times New Roman", serif',
