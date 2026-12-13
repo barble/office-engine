@@ -4,6 +4,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { FontBook } from '../src/core/font'
+import type { PortablePages } from '../src/core/draw/portable'
 import type { DrawItem, Page } from '../src/core/draw/types'
 import { DocxDocument } from '../src/core/docx/parser'
 import { docxPages, readDocx } from '../src/core/docx/layout'
@@ -925,6 +926,18 @@ describe('the PDF of a document', () => {
     expect(/\/Type\/Pages\/Kids\[[^\]]+\]\/Count (\d+)/.exec(one)![1]).toBe('1')
     await expect(engine.call('pdf', [{ pages: [5] }])).rejects.toThrow('No page 6: the document has 2')
     expect(warnings).toEqual([])
+    // the same pages as drawing commands for a backend of the host's own, and that backend writing the engine's PDF
+    const portable = (await engine.call('pages', [{ pages: [1] }])) as PortablePages
+    expect(portable.pages.length).toBe(1)
+    expect(portable.fonts.map((f) => f.family)).toEqual(['Test Em'])
+    let seen = 0
+    engine.pdfBackend = (p, info) => {
+      seen = p.length
+      return new TextEncoder().encode(`%PDF-host ${info.title}`)
+    }
+    const hosted = (await engine.call('pdf', [{ title: 'Doc' }])) as Blob
+    expect(seen).toBe(2)
+    expect(await hosted.text()).toBe('%PDF-host Doc')
   })
 
   test('an edited document is written as it would be saved', async () => {
@@ -1048,8 +1061,8 @@ describe('what a layout holds is bounded', () => {
     const ms = performance.now() - t0
     expect(pages.length).toBe(1)
     expect(texts(pages[0].items).length).toBe(1002)
-    // (a second or two when each paragraph measures the rest of the chain again; about 0.1 s once)
-    expect(ms).toBeLessThan(2500)
+    // (8 s where this was measured when each paragraph measures the rest of the chain again; about 0.3 s once)
+    expect(ms).toBeLessThan(4000)
   })
 
   test('a chain that does not fit a page is cut as before, and a short one goes to the next page with what follows it', async () => {
