@@ -411,6 +411,30 @@ export function parseHeaderFooter(text: string): HfParts {
   return parts
 }
 
+/**
+ * The parts of a header or footer cut to `max` characters of text each (a field counts for 32): true when one was cut.
+ */
+export function limitHeaderFooter(parts: HfParts, max: number): boolean {
+  let cut = false
+  for (const side of ['left', 'center', 'right'] as const) {
+    let room = max
+    const kept: HfRun[] = []
+    for (const run of parts[side]) {
+      const need = run.field ? 32 : run.text.length
+      if (need <= room) {
+        kept.push(run)
+        room -= need
+      } else {
+        cut = true
+        if (!run.field && room > 0) kept.push({ ...run, text: run.text.slice(0, room) })
+        break
+      }
+    }
+    parts[side] = kept
+  }
+  return cut
+}
+
 function sameStyle(a: HfRun, b: HfRun): boolean {
   return a.font === b.font && a.bold === b.bold && a.italic === b.italic && a.underline === b.underline && a.strike === b.strike && a.size === b.size && a.color === b.color && a.va === b.va
 }

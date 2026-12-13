@@ -94,6 +94,8 @@ export interface PrintSheet {
   chart?: { from: [number, number]; to: [number, number] }
   picture?: { from: [number, number]; to: [number, number] }
   state?: string
+  /** a chart sheet is listed in the workbook, and is not a worksheet */
+  kind?: 'worksheet' | 'chartsheet'
 }
 
 export interface PrintBook {
@@ -140,7 +142,7 @@ export async function printBook(spec: PrintBook): Promise<Blob> {
     types += '<Default Extension="png" ContentType="image/png"/>'
   }
   return book({
-    sheets: spec.sheets.map((s) => ({ name: s.name, rows: s.rows, head: s.head, tail: s.tail, state: s.state })),
+    sheets: spec.sheets.map((s) => ({ name: s.name, rows: s.rows, head: s.head, tail: s.tail, state: s.state, kind: s.kind })),
     styles: STYLES,
     names: spec.names,
     view: spec.view,

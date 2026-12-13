@@ -244,7 +244,6 @@ describe('cells drawn as the grid draws them', () => {
     // 58 px of room, a character 14.67 px wide: three characters
     expect(t.map((x) => x.text)).toContain('1.2')
     expect(t.map((x) => x.text)).toContain('###')
-    const groups = flat(page.items)
     // the clip of a text: its cell, or the cells it runs over
     const clipOf = (text: string) => {
       const find = (items: DrawItem[], clip?: number[]): number[] | undefined => {
@@ -259,7 +258,6 @@ describe('cells drawn as the grid draws them', () => {
       }
       return find(page.items)
     }
-    void groups
     expect(clipOf('runs over')).toEqual([0, 128])
     expect(clipOf('stops here')).toEqual([0, 64])
   })
@@ -278,7 +276,7 @@ describe('cells drawn as the grid draws them', () => {
     const title = texts(plain.page).find((t) => t.text === 'Quarterly report')!
     const left = 0.7 * 96
     const merged = 126 + 3 * 84
-    expect(title.x + (16 * 16) / 3 / 2 * 'Quarterly report'.length / 1 / 1).toBeGreaterThan(left)
+    expect(title.x).toBeGreaterThan(left + 3)
     expect(Math.abs(title.x - (left + (merged - 'Quarterly report'.length * (16 * 4) / 3 + 2.67) / 2))).toBeLessThan(4)
     sheet.tail += '<printOptions gridLines="1" headings="1"/>'
     const grid = await page0(sheet)
@@ -378,10 +376,13 @@ describe('PDF of a workbook', () => {
     expect((await readPdf((await engine.call('pdf', [{ sheets: [2] }])) as Blob)).pages).toEqual([expect.stringContaining('the end')])
     expect((await readPdf((await engine.call('pdf', [{ sheets: 'active' }])) as Blob)).outline).toEqual(['Report'])
     expect((await readPdf((await engine.call('pdf', [{ pages: [2] }])) as Blob)).pages).toEqual([expect.stringContaining('the end')])
-    expect(engine.call('pdf', [{ sheets: [1] }])).rejects.toThrow(/hidden/)
-    expect(engine.call('pdf', [{ sheets: [7] }])).rejects.toThrow(/No sheet #7/)
-    expect(engine.call('pdf', [{ pages: [9] }])).rejects.toThrow(/No page 10/)
-    for (const pages of [[-1], [0.5], []]) expect(engine.call('pdf', [{ pages }])).rejects.toThrow(/No page/)
+    await expect(engine.call('pdf', [{ sheets: [1] }])).rejects.toThrow(/hidden/)
+    await expect(engine.call('pdf', [{ sheets: [7] }])).rejects.toThrow(/No sheet #7/)
+    await expect(engine.call('pdf', [{ pages: [9] }])).rejects.toThrow(/No page 10/)
+    for (const pages of [[-1], [0.5], []]) await expect(engine.call('pdf', [{ pages }])).rejects.toThrow(/No page/)
+    // options of another shape are said so, as a list of sheets is
+    await expect(engine.call('pdf', [{ sheets: 'foo' as unknown as 'all' }])).rejects.toThrow(/`sheets` is a list/)
+    await expect(engine.call('pdf', [{ pages: 3 as unknown as number[] }])).rejects.toThrow(/`pages` is a list/)
   })
 
   test('the SVG backend draws the same page', async () => {
@@ -390,7 +391,7 @@ describe('PDF of a workbook', () => {
     expect(svg).toStartWith('<svg')
     expect(svg).toContain('>Quarterly report</text>')
     expect(svg).toContain('fill="rgb(68,114,196)"')
-    expect(engine.call('xlsx.svg', [0, 3])).rejects.toThrow(/No page #3/)
+    await expect(engine.call('xlsx.svg', [0, 3])).rejects.toThrow(/No page #3/)
   })
 
   test('a workbook with nothing to print gives one empty page, and says so', async () => {
@@ -398,5 +399,187 @@ describe('PDF of a workbook', () => {
     const { pages } = await readPdf((await engine.call('pdf', [{}])) as Blob)
     expect(pages).toEqual([''])
     expect(warnings.join()).toContain('nothing to print')
+  })
+})
+
+/** the items of a page, groups counted and the items in them */
+const itemCount = (items: DrawItem[]): number => items.reduce((n, it) => n + 1 + (it.t === 'group' ? itemCount(it.items) : 0), 0)
+
+/** the lines of a page with a stroke of this color (r, g, b) as [x0, y0, x1, y1] in the matrix of the sheet's group */
+function strokes(page: Page, rgb: string): number[][] {
+  return flat(page.items)
+    .filter((e) => e.it.t === 'path' && e.it.stroke?.paint.t === 'color' && `${e.it.stroke.paint.color.r},${e.it.stroke.paint.color.g},${e.it.stroke.paint.color.b}` === rgb)
+    .map(({ it }) => (it as Extract<DrawItem, { t: 'path' }>).d.flatMap((s) => (s.k === 'Z' || s.k === 'C' ? [] : [s.x, s.y])))
+}
+
+describe('limits: what a crafted file cannot make the engine hold or spend', () => {
+  /** n rows of one number each, 20 px high: 45 fit a page */
+  const numbers = (n: number, extra: Partial<PrintSheet> = {}): PrintSheet => ({ name: 'N', rows: Array.from({ length: n }, (_, i) => row(i + 1, [i + 1])).join(''), ...extra })
+
+  test('pages are drawn up to a budget of drawing items; the pages after are left out with a warning, the sheets after them too', async () => {
+    const { wb } = await open([numbers(500), numbers(100, { name: 'Second' })])
+    const warnings: string[] = []
+    // (a page of 45 numbers is 138 items: a budget of 300 is crossed by the third page, which is kept)
+    const cut = await workbookPages(wb, [0, 1], { ...opts(warnings), maxItems: 300 })
+    expect(cut.pages.length).toBe(3)
+    expect(cut.count).toBe(3)
+    expect(warnings).toEqual(['Only the first 3 pages are written: drawing more would take too much memory'])
+    expect(cut.pages.reduce((n, p) => n + itemCount(p.items), 0)).toBe(3 * 138)
+    // a budget of one item still writes a page
+    expect((await workbookPages(wb, [0], { ...opts(), maxItems: 1 })).pages.length).toBe(1)
+    // an ordinary workbook is far from the default budget: all its pages, no warning
+    const ok: string[] = []
+    const all = await workbookPages(wb, [0, 1], opts(ok))
+    expect(all.pages.length).toBe(all.count)
+    expect(all.count).toBe(12 + 3)
+    expect(ok).toEqual([])
+    // pages not asked for are not drawn, so they take none of the budget: the one asked for after the others is there
+    const some = await workbookPages(wb, [0], { ...opts(ok), maxItems: 300 }, (i) => i === 11)
+    expect(some.pages.length).toBe(1)
+    expect(ok).toEqual([])
+  })
+
+  test('gridlines are drawn as runs: a line along a column is one piece unless a merged cell or text running over it breaks it', async () => {
+    const rows = Array.from({ length: 8 }, (_, i) => row(i + 1, [1, 2, 3, 4, 5, 6])).join('')
+    const sheet: PrintSheet = { name: 'G', rows, tail: '<mergeCells count="1"><mergeCell ref="B2:C3"/></mergeCells><printOptions gridLines="1"/>' }
+    const { wb } = await open([sheet])
+    const { pages } = await workbookPages(wb, [0], opts())
+    const lines = strokes(pages[0], '166,166,166')
+    // 7 lines down and 9 across, the one between B and C cut in two by the merged cell, and the one under its first row too
+    expect(lines.length).toBe(7 + 9 + 2)
+    const length = lines.reduce((n, [x0, y0, x1, y1]) => n + Math.hypot(x1 - x0, y1 - y0), 0)
+    // 7 lines of 8 rows of 20 px less the 2 rows of the merged cell, 9 of 6 columns of 64 px less its 2 columns
+    expect(length).toBe(7 * 160 - 40 + 9 * 384 - 128)
+  })
+
+  test('repeated rows and columns take at most half of a page: the rest are dropped with a warning, the cells still flow', async () => {
+    const names = '<definedName name="_xlnm.Print_Titles" localSheetId="0">N!$A:$ZZ,N!$1:$2000</definedName>'
+    const rows = Array.from({ length: 3000 }, (_, i) => row(i + 1, Array.from({ length: 20 }, (_, c) => c + i))).join('')
+    const { wb } = await open([{ name: 'N', rows }], names)
+    const warnings: string[] = []
+    const d = await SheetDrawer.open(wb, 0, opts(warnings))
+    // 456 px of 912 hold 22 rows of 20 px; 340.8 of 681.6 hold 5 columns of 64 px
+    expect(warnings).toEqual([expect.stringContaining('rows 1-2000'), expect.stringContaining('columns A-ZZ')])
+    expect(warnings[0]).toContain('only 1-22 are repeated')
+    expect(warnings[1]).toContain('only A-E are repeated')
+    const later = d.plan.pages.filter((p) => p.body.r0 > 21 && p.body.c0 > 4)
+    expect(later[0].titleRows).toEqual([0, 21])
+    expect(later[0].titleCols).toEqual([0, 4])
+    // the body gets what is left: 23 rows (not one a page, as when the titles took the whole page)
+    expect(later[0].body.r1 - later[0].body.r0 + 1).toBe(23)
+    expect(d.plan.pages.length).toBeLessThan(1000)
+    const page = await d.page(d.plan.pages.indexOf(later[0]), { number: 1, total: 1, nth: 1 })
+    expect(itemCount(page.items)).toBeLessThan(3000)
+  })
+
+  test('the used range of a long sheet with many merged cells is found in a sweep, not by asking every merge about every row', async () => {
+    const N = 40_000
+    // a short text in A of every row, a merged cell beside it in every row
+    const rows = Array.from({ length: N }, (_, i) => row(i + 1, ['a'])).join('')
+    const merges = Array.from({ length: N }, (_, i) => `<mergeCell ref="K${i + 1}:L${i + 1}"/>`).join('')
+    const { wb } = await open([{ name: 'M', rows, tail: `<mergeCells count="${N}">${merges}</mergeCells>` }])
+    const t0 = performance.now()
+    const d = await SheetDrawer.open(wb, 0, opts(), 1)
+    const ms = performance.now() - t0
+    // the merged cells reach L
+    expect(d.plan.pages[0].area).toEqual({ r0: 0, c0: 0, r1: N - 1, c1: 11 })
+    // (every row asked every merge before: 40,000 × 40,000 comparisons, 14 s where this was measured; now under half
+    // a second)
+    expect(ms).toBeLessThan(5000)
+  })
+
+  test('the used range: text over a merged cell runs over nothing, text beside it takes the columns it runs over', async () => {
+    const text = 'a text much wider than its column'
+    const merged = (skip: number) => Array.from({ length: 200 }, (_, i) => (i + 1 === skip ? '' : `<mergeCell ref="B${i + 1}:C${i + 1}"/>`)).join('')
+    const sheet = (skip: number): PrintSheet => ({ name: 'M', rows: Array.from({ length: 200 }, (_, i) => row(i + 1, [null, text])).join(''), tail: `<mergeCells count="199">${merged(skip)}</mergeCells>` })
+    // every text is in a merged cell B:C: the range ends at C
+    const all = await open([sheet(0)])
+    expect((await SheetDrawer.open(all.wb, 0, opts())).plan.pages[0].area).toEqual({ r0: 0, c0: 1, r1: 199, c1: 2 })
+    // one is not: its text runs on to H (33 letters, 484 px from B)
+    const gap = await open([sheet(100)])
+    expect((await SheetDrawer.open(gap.wb, 0, opts())).plan.pages[0].area).toEqual({ r0: 0, c0: 1, r1: 199, c1: 7 })
+  })
+
+  test('a row without a height grows to show its turned text, as the grid does; a row with a height is left as it is', async () => {
+    const rows = row(1, [{ s: S.up, v: 'abcdefghij' }]) + row(2, ['x']) + row(3, [{ s: S.up, v: 'abcdefghij' }], ' ht="15" customHeight="1"') + row(4, ['y']) + row(5, [{ s: S.stack, v: 'abc' }]) + row(6, ['z'])
+    const { wb } = await open([{ name: 'R', rows }])
+    const { pages } = await workbookPages(wb, [0], opts())
+    const top = 0.75 * 96
+    const at = (text: string) => texts(pages[0]).find((t) => t.text === text)!.y - top
+    // ten letters of 14.667 px turned a quarter: 147 px and 3 of padding; row 2 is the default 20 px under it
+    expect(at('x')).toBeGreaterThan(150)
+    expect(at('x')).toBeLessThan(170)
+    // row 3 keeps its 20 px (15 pt)
+    expect(at('y') - at('x')).toBeGreaterThan(30)
+    expect(at('y') - at('x')).toBeLessThan(60)
+    // stacked: a letter a line, 3 lines of 17.6 px and 3: 56 px
+    expect(at('z') - at('y')).toBeGreaterThan(70)
+    // the turned text is whole in its cell: its clip is the grown row's, or the 20 px the sheet says
+    const clips = (text: string) => {
+      const out: number[] = []
+      const walk = (items: DrawItem[], c?: number) => {
+        for (const it of items) {
+          if (it.t === 'group') walk(it.items, it.clip && it.clip.length > 2 ? (it.clip[2] as { y: number }).y - (it.clip[0] as { y: number }).y : c)
+          else if (it.t === 'text' && it.text === text && c !== undefined) out.push(c)
+        }
+      }
+      walk(pages[0].items)
+      return out
+    }
+    const [grown, kept] = clips('abcdefghij')
+    expect(grown).toBeGreaterThanOrEqual(147)
+    expect(kept).toBe(20)
+  })
+
+  test('<col> elements: the last one over a column gives its width and style, and thousands of them cost no more than the columns', async () => {
+    const many = Array.from({ length: 50_000 }, () => '<col min="1" max="16384" width="5" customWidth="1"/>').join('')
+    const head = (last: string) => `<cols><col min="4" max="4" width="9" style="${S.band}" customWidth="1"/>${many}<col min="1" max="16384" width="10" customWidth="1"/><col min="2" max="3" width="15" customWidth="1"/>${last}</cols>`
+    const rows = row(1, ['a', 'b', 'c', null, 'e'])
+    const { wb } = await open([{ name: 'C', rows, head: head('') }])
+    const t0 = performance.now()
+    const { pages } = await workbookPages(wb, [0], opts())
+    const ms = performance.now() - t0
+    // (each <col> looped over its 16,384 columns before: 39 s where this was measured; now a column is set once, 0.3 s)
+    expect(ms).toBeLessThan(5000)
+    const left = 0.7 * 96
+    const x = Object.fromEntries(texts(pages[0]).map((t) => [t.text, t.x - left]))
+    // A: 10 characters of 7 px, B and C: 15, D: 10 again (the later element has no style: D is not filled)
+    expect([x.a, x.b, x.c, x.e].map((v) => Math.round(v))).toEqual([3, 73, 178, 353])
+    const fills = flat(pages[0].items).filter((e) => e.it.t === 'path' && e.it.fill?.t === 'color' && e.it.fill.color.r === 217 && e.it.fill.color.g === 225)
+    expect(fills.length).toBe(0)
+    // the style of the element that comes last is the column's: D is filled
+    const styled = await open([{ name: 'C', rows, head: head(`<col min="4" max="4" width="10" style="${S.band}" customWidth="1"/>`) }])
+    const again = await workbookPages(styled.wb, [0], opts())
+    expect(flat(again.pages[0].items).filter((e) => e.it.t === 'path' && e.it.fill?.t === 'color' && e.it.fill.color.r === 217 && e.it.fill.color.g === 225).length).toBe(1)
+  })
+
+  test('a header or footer is cut to a few thousand characters with a warning, and laid out once for pages that differ only in their numbers', async () => {
+    const long = 'x'.repeat(200_000)
+    const hf = `<headerFooter><oddHeader>&amp;L${long}&amp;CReport</oddHeader><oddFooter>&amp;CPage &amp;P of &amp;N</oddFooter></headerFooter>`
+    const rows = Array.from({ length: 100 }, (_, i) => row(i + 1, [i])).join('')
+    const { wb } = await open([{ name: 'H', rows, tail: hf }])
+    const warnings: string[] = []
+    const t0 = performance.now()
+    const { pages } = await workbookPages(wb, [0], opts(warnings))
+    const ms = performance.now() - t0
+    expect(pages.length).toBe(3)
+    expect(warnings).toEqual(['A header or footer longer than 2000 characters is cut'])
+    // (200 KB laid out on each page took some 50 ms a page; the cut text, once, a few)
+    expect(ms).toBeLessThan(3000)
+    const xs = (page: Page) => texts(page).filter((t) => /^x+$/.test(t.text)).reduce((n, t) => n + t.text.length, 0)
+    expect(xs(pages[0])).toBe(2000)
+    expect(textOf(pages[0])).toContain('Report')
+    // the header (no field in it) is the same drawing on every page; the footer, with the number of its page, is not
+    const header = (p: Page) => (p.items[2] as Extract<DrawItem, { t: 'group' }>).items
+    const footer = (p: Page) => (p.items[p.items.length - 1] as Extract<DrawItem, { t: 'group' }>).items
+    expect(header(pages[1])).toBe(header(pages[0]))
+    expect(footer(pages[1])).not.toBe(footer(pages[0]))
+    expect(textOf(pages[1])).toContain('Page 2 of 3')
+    expect(textOf(pages[2])).toContain('Page 3 of 3')
+  })
+
+  test('a workbook of chart sheets alone says it has no worksheets, not that they are hidden', async () => {
+    const { engine } = await open([{ name: 'Chart', rows: '', kind: 'chartsheet' }])
+    await expect(engine.call('pdf', [{}])).rejects.toThrow(/no worksheets to print/)
   })
 })

@@ -31,6 +31,7 @@ import { drawingBox, drawingEl, drawingExtent, useSheetDrawings } from './drawin
 import { fitNumber, fontPx, forgetWidths } from './fit'
 import { useDocFonts } from '../common/fonts'
 import { htmlToTsv } from './html'
+import { MAX_FIT_ROW } from '../../core/xlsx/rowfit'
 import { fontOf, rotatedHeight, textWidth, wrapHeight } from './measure'
 import { sheetPrintable } from './print'
 import { useCommentsCtl, useCommentsState, type CommentsCtl, type PlacedThread } from '../comments/Comments'
@@ -819,9 +820,6 @@ function LinkCard(props: {
     </div>
   )
 }
-
-/** the tallest a row grows to show its text (Excel's limit: 409 pt) */
-const MAX_FIT_ROW = 545
 
 const JUSTIFY: Record<string, string> = dict({ center: 'center', right: 'flex-end', left: 'flex-start', justify: 'flex-start' })
 

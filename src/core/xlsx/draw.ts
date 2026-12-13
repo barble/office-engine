@@ -17,7 +17,8 @@ import { renderChart } from './chart-svg'
 import { readSheetDrawings, type SheetDrawing } from './drawings'
 import { MAX_COL, MAX_ROWS } from './limits'
 import { formatGeneral } from './numfmt'
-import { hfFor, pageSetup, pageSize, parseHeaderFooter, printNames, type HfRun, type PageSetup } from './pagesetup'
+import { hfFor, limitHeaderFooter, pageSetup, pageSize, parseHeaderFooter, printNames, type HfParts, type HfRun, type PageSetup } from './pagesetup'
+import { MAX_FIT_ROW, rotatedRowHeight } from './rowfit'
 import type { CellCss, CellOut, Merge, TextRun } from './types'
 import { colName, type SheetData, type XlsxWorkbook } from './workbook'
 
@@ -33,10 +34,38 @@ export interface SheetDrawOptions {
   date?: Date
   /** the BCP 47 tag `&D` and `&T` are written in (default en-US) */
   locale?: string
+  /** the drawing items the pages written may hold together (default `MAX_ITEMS`) */
+  maxItems?: number
 }
 
 /** pages a workbook is printed on, at most: a sheet of a million rows would make tens of thousands */
 export const MAX_PAGES = 10_000
+
+/**
+ * Drawing items the pages written hold together, at most (a group counts as one and the items in it; a text one more
+ * for each 12 glyphs). The page cap does not bound memory: a page holds from some hundred items to some hundred
+ * thousand. Live heap measured after a GC (Bun 1.4.4, 11 pt cells, 100 pages of 45 rows of 5 cells): 678 items and
+ * 280 KB a page, 413 B an item (396 B with gridlines drawn, 730 items a page); gridlines as one piece a cell, before
+ * they were drawn as runs: 1,178 items a page, 325 B an item, and 222 B an item on one page of 1 px cells (182,403
+ * of them, 40 MB); long text 31 B a glyph (560,490 glyphs: 17 MB). So 3 million items hold up to 1.2 GB, and the page
+ * that crosses the budget is kept whole (an ordinary one is 0.3 MB; some 300 MB at the extreme of a page of 1 px
+ * cells all drawn on), about 1.5 GB at worst. An ordinary page weighs some 740: about 4,000 pages of them pass.
+ */
+export const MAX_ITEMS = 3_000_000
+
+/** the items of a page, as `MAX_ITEMS` counts them */
+function weigh(items: DrawItem[]): number {
+  let n = 0
+  for (const it of items) {
+    n++
+    if (it.t === 'group') n += weigh(it.items)
+    else if (it.t === 'text') n += Math.floor(it.glyphs.length / 12)
+  }
+  return n
+}
+
+/** text of one part (left, centre, right) of a header or footer, at most: Excel's own limit is 255 for all of it */
+export const MAX_HF_CHARS = 2000
 
 const BLACK: Rgba = { r: 0, g: 0, b: 0, a: 1 }
 const GRID: Rgba = { r: 166, g: 166, b: 166, a: 1 }
@@ -98,6 +127,29 @@ class SizeAxis {
   }
 }
 
+/** the merged cell over a cell, asked for in rows going down: the merges are sorted once and those a row has are kept */
+class MergeSweep {
+  private next = 0
+  private active: Merge[] = []
+
+  /** `sorted`: the merges by their first row */
+  constructor(private sorted: Merge[]) {}
+
+  /** the merged cell over (r, c); r is not above the row of the last ask */
+  at(r: number, c: number): Merge | undefined {
+    while (this.next < this.sorted.length && this.sorted[this.next].r0 <= r) this.active.push(this.sorted[this.next++])
+    let k = 0
+    let found: Merge | undefined
+    for (const m of this.active) {
+      if (m.r1 < r) continue
+      this.active[k++] = m
+      if (!found && m.c0 <= c && m.c1 >= c) found = m
+    }
+    this.active.length = k
+    return found
+  }
+}
+
 interface Border {
   w: number
   style: string
@@ -154,6 +206,7 @@ interface PageNumbers {
  */
 export async function workbookPages(wb: XlsxWorkbook, sheets: number[], opts: SheetDrawOptions, only?: (index: number) => boolean): Promise<{ pages: Page[]; count: number }> {
   const drawers: SheetDrawer[] = []
+  const budget = Math.max(1, opts.maxItems ?? MAX_ITEMS)
   let count = 0
   for (const s of sheets) {
     const left = MAX_PAGES - count
@@ -170,12 +223,21 @@ export async function workbookPages(wb: XlsxWorkbook, sheets: number[], opts: Sh
   const pages: Page[] = []
   let index = 0
   let number = 1
+  let held = 0
   for (const d of drawers) {
     if (d.plan.setup.firstPage !== undefined) number = d.plan.setup.firstPage
     for (let i = 0; i < d.plan.pages.length; i++, index++, number++) {
       if (only && !only(index)) continue
+      // (the pages held are what takes the memory: a page not asked for is not drawn. The page that crosses the budget
+      // is kept; the ones after it are not drawn, nor are the sheets after them, as at the page cap)
+      if (held >= budget) {
+        opts.onWarning?.(`Only the first ${index} pages are written: drawing more would take too much memory`)
+        for (const x of drawers) x.release()
+        return { pages, count: index }
+      }
       const page = await d.page(i, { number, total: count, nth: i })
       if (i === 0) page.title = d.plan.name
+      held += weigh(page.items)
       pages.push(page)
     }
     d.release()
@@ -198,6 +260,9 @@ export class SheetDrawer {
   private drawn = new Map<SheetDrawing, Promise<DrawItem[]>>()
   private images = new Map<string, Promise<ImageData | null>>()
   private missed = new Set<string>()
+  /** the headers and footers read, by their text, and the parts of them laid out that no page number changes */
+  private hf = new Map<string, { parts: HfParts; laid: Map<string, { items: DrawItem[]; height: number }> }>()
+  private hfCut = false
 
   private constructor(
     private wb: XlsxWorkbook,
@@ -210,13 +275,22 @@ export class SheetDrawer {
     this.basePx = fontPx(this.base.fontSize, 14.67)
     this.rowAxis = new SizeAxis(d.defaultRowH)
     this.colAxis = new SizeAxis(d.defaultColW)
-    for (const ci of d.colInfo) {
+    // the last <col> that covers a column gives its width and style: they are read from the last to the first, each
+    // column once (`next`: the first column from i on that none has covered), so a file's <col> elements cost no more
+    // than its columns and the elements themselves
+    const next = new Int32Array(MAX_COL + 1).map((_, i) => i)
+    const free = (i: number): number => {
+      while (next[i] !== i) i = next[i] = next[next[i]]
+      return i
+    }
+    for (let k = d.colInfo.length - 1; k >= 0; k--) {
+      const ci = d.colInfo[k]
       const hi = Math.min(ci.max, MAX_COL - 1)
       const style = ci.x?.style !== undefined ? Number(ci.x.style) : 0
-      for (let c = ci.min; c <= hi; c++) {
+      for (let c = free(Math.min(MAX_COL, Math.max(0, ci.min))); c <= hi; c = free(c)) {
         this.colAxis.set(c, ci.w)
         if (style > 0) this.colStyles.set(c, style)
-        else this.colStyles.delete(c)
+        next[c] = c + 1
       }
     }
     for (const [r, px] of d.autoRowH) this.rowAxis.set(r, px)
@@ -265,6 +339,7 @@ export class SheetDrawer {
   release() {
     this.rowCache.clear()
     this.drawn.clear()
+    this.hf.clear()
   }
 
   // ------------------------------------------------------------------------------------------ cells
@@ -325,14 +400,21 @@ export class SheetDrawer {
     const last = Math.min(MAX_ROWS - 1, Math.max(this.d.maxRow, this.d.rows.length - 1))
     /** the last text of each row that may run on to the right of it */
     const tails: { r: number; cell: CellOut }[] = []
+    const byRow = [...this.merges].sort((a, b) => a.r0 - b.r0)
+    const turned = new MergeSweep(byRow)
     for (let a = 0; a <= last; a += 2000) {
       const block = await this.wb.block(this.sheet, a, Math.min(last, a + 1999) + 1)
       for (const row of block.rows) {
         let tail: CellOut | undefined
+        let rot: CellOut[] | undefined
         for (const c of row.cells) {
           if (c[1] !== '' || this.shows(c[2])) add(row.r, c[0])
-          if (c[1] !== '') tail = c
+          if (c[1] !== '') {
+            tail = c
+            if (this.styles[c[2]]?.textRotate) (rot ??= []).push(c)
+          }
         }
+        if (rot) await this.fitTurned(row.r, rot, turned)
         // (text not shown, in a hidden row or column, runs over nothing)
         if (tail && tail[3] === 0 && this.runsRight(tail) && this.rowAxis.size(row.r) > 0 && this.colAxis.size(tail[0]) > 0) tails.push({ r: row.r, cell: tail })
       }
@@ -348,18 +430,42 @@ export class SheetDrawer {
       add(this.rowAt(box.y + box.h - 0.5), this.colAt(box.x + box.w - 0.5))
     }
     // text running on past the last column is printed whole, as Excel prints it: the columns it runs over are printed
+    const over = new MergeSweep(byRow)
+    tails.sort((x, y) => x.r - y.r)
     for (const { r, cell } of tails) {
       const c = cell[0]
-      if (c < c1 - SPILL_COLS || this.merges.some((m) => m.r0 <= r && m.r1 >= r && m.c0 <= c && m.c1 >= c)) continue
+      if (c < c1 - SPILL_COLS) continue
       const style = this.runStyle(this.styles[cell[2]] ?? {}, cell[4])
       // (a guess first: most texts fit their cell, and are not measured)
       if (cell[1].length * style.size * 0.7 <= this.colAxis.size(c) - 2 * PAD_X) continue
+      // (a merged cell's text is its own)
+      if (over.at(r, c)) continue
       const wide = Math.max(...(await Promise.all(cell[1].split(/\r\n|\n|\r/).map((line) => this.width(line, style))))) + 2 * PAD_X
       let reach = c
       for (let x = this.colAxis.size(c); x < wide && reach < Math.min(MAX_COL - 1, c + SPILL_COLS); ) x += this.colAxis.size(++reach)
       if (reach > c1) c1 = reach
     }
     return r1 < 0 ? undefined : { r0, c0, r1, c1 }
+  }
+
+  /**
+   * A row that says no height grows to show its turned text, as the grid does (`XlsxView`, with `rotatedRowHeight`):
+   * Excel fits such rows when it opens the file, and the cell would be cut to the default height. A row with a height
+   * of its own, a hidden one, and a cell merged over several rows are left as they are.
+   */
+  private async fitTurned(r: number, cells: CellOut[], merged: MergeSweep): Promise<void> {
+    if (this.rowAxis.size(r) !== this.rowAxis.def || this.d.rowAttrs.get(r)?.ht !== undefined) return
+    let h = 0
+    for (const cell of cells) {
+      const m = merged.at(r, cell[0])
+      if (m && m.r0 !== m.r1) continue
+      const css = this.styles[cell[2]] ?? {}
+      const style = this.runStyle(css, cell[4])
+      const rot = Number(css.textRotate)
+      const width = rot === 255 ? 0 : Math.max(...(await Promise.all(cell[1].split(/\r\n|\n|\r/).map((line) => this.width(line, style)))))
+      h = Math.max(h, Math.min(MAX_FIT_ROW, rotatedRowHeight(width, [...cell[1]].length, style.size, rot)))
+    }
+    if (h > this.rowAxis.def) this.rowAxis.set(r, h)
   }
 
   /** a cell whose text may run on over the empty cells to its right: left aligned, one line, not turned nor shrunk */
@@ -442,9 +548,32 @@ export class SheetDrawer {
     return Math.ceil(String(last).length * this.basePx * 0.55 + 10)
   }
 
+  /**
+   * The repeated rows (columns) that fit `half` px, from the first: a title taller than that leaves a page no room for
+   * its cells (Excel refuses to print such a sheet), and every page would draw it again. Those that do not fit are
+   * dropped, with a warning.
+   */
+  private fitTitles(axis: SizeAxis, titles: [number, number] | undefined, half: number, what: string, name: string): [number, number] | undefined {
+    if (!titles || this.span(axis, titles[0], titles[1]) <= half) return titles
+    let used = 0
+    let last = titles[0] - 1
+    for (let i = titles[0]; i <= titles[1]; i++) {
+      used += axis.size(i)
+      if (used > half) break
+      last = i
+    }
+    const shown = what === 'rows' ? (i: number) => String(i + 1) : colName
+    this.warn(last < titles[0] ? `The ${what} ${shown(titles[0])}-${shown(titles[1])} repeated on each page of ${name} take more than half of a page: none are repeated` : `The ${what} ${shown(titles[0])}-${shown(titles[1])} repeated on each page of ${name} take more than half of a page: only ${shown(titles[0])}-${shown(last)} are repeated`)
+    return last < titles[0] ? undefined : [titles[0], last]
+  }
+
   private layout(name: string, setup: PageSetup, areas: Merge[], max: number, titleRows?: [number, number], titleCols?: [number, number]): SheetPlan {
     const headW = setup.headings ? this.headingWidth(areas) : 0
     const headH = setup.headings ? this.rowAxis.def : 0
+    // (at the scale the sheet is set at, or 100 %, the least a fit to pages gives: the room is only larger at the others)
+    const own = this.room(setup, setup.fit ? 1 : setup.scale / 100, headW, headH)
+    titleRows = this.fitTitles(this.rowAxis, titleRows, own.h / 2, 'rows', name)
+    titleCols = this.fitTitles(this.colAxis, titleCols, own.w / 2, 'columns', name)
     const noBreaks = new Set<number>()
     let s = setup.scale / 100
     let manual = true
@@ -707,6 +836,18 @@ export class SheetDrawer {
     if (grid) {
       const stroke: StrokeStyle = { paint: { t: 'color', color: GRID }, width: 0.75 }
       const seg = (x0: number, y0: number, x1: number, y1: number) => lines.push({ t: 'path', d: [{ k: 'M', x: x0, y: y0 }, { k: 'L', x: x1, y: y1 }], stroke })
+      // a gridline is drawn in as few pieces as it has runs: the pieces that meet end to end (the cells of a column
+      // along it, as far as no merged cell or text running over it breaks it) are one line, not one a cell
+      const down = new Map<number, [number, number]>()
+      const across = new Map<number, [number, number]>()
+      const extend = (open: Map<number, [number, number]>, at: number, from: number, to: number, vertical: boolean) => {
+        const run = open.get(at)
+        if (run && Math.abs(run[1] - from) < 1e-6) run[1] = to
+        else {
+          if (run) vertical ? seg(at, run[0], at, run[1]) : seg(run[0], at, run[1], at)
+          open.set(at, [from, to])
+        }
+      }
       const inMerge = (r: number, c: number) => covered.get(key(r, c))
       for (const r of this.rowAxis.shown(b.r0, b.r1)) {
         const y = Y(r)
@@ -718,9 +859,9 @@ export class SheetDrawer {
           const m = inMerge(r, c)
           if (m && m.c0 < c) continue
           if (hidden?.has(c)) continue
-          seg(X(c), y, X(c), y + h)
+          extend(down, X(c), y, y + h, true)
         }
-        if (b.c1 + 1 < MAX_COL && this.colAxis.size(b.c1 + 1) === 0) seg(X(b.c1 + 1), y, X(b.c1 + 1), y + h)
+        if (b.c1 + 1 < MAX_COL && this.colAxis.size(b.c1 + 1) === 0) extend(down, X(b.c1 + 1), y, y + h, true)
       }
       for (const c of this.colAxis.shown(b.c0, b.c1)) {
         const x = X(c)
@@ -729,9 +870,11 @@ export class SheetDrawer {
           if (r <= b.r1 && this.rowAxis.size(r) === 0) continue
           const m = r <= b.r1 ? inMerge(r, c) : undefined
           if (m && m.r0 < r) continue
-          seg(x, Y(r), x + w, Y(r))
+          extend(across, Y(r), x, x + w, false)
         }
       }
+      for (const [at, run] of down) seg(at, run[0], at, run[1])
+      for (const [at, run] of across) seg(run[0], at, run[1], at)
     }
     return [...fills, ...lines, ...texts, ...borders]
   }
@@ -959,36 +1102,52 @@ export class SheetDrawer {
     const basePt = fontPx(this.base.fontSize, this.basePx) * 0.75
     const draw = async (text: string | undefined, footer: boolean) => {
       if (!text) return
-      const parts = parseHeaderFooter(text)
-      for (const side of ['left', 'center', 'right'] as const) {
-        const runs = parts[side]
-        if (!runs.length) continue
-        const paras: ParaSpec[] = []
-        let cur: ParaSpec['runs'] = []
-        let size = basePt * (4 / 3) * factor
-        const para = (): ParaSpec => ({ runs: cur, align: side, marL: 0, indent: 0, lineMult: LINE, before: 0, after: 0, emptySize: size })
-        for (const r of runs) {
-          const st: RunStyle = {
-            font: (r.font ? cssFont(r.font) : undefined) ?? (this.base.fontFamily as string | undefined) ?? 'sans-serif',
-            size: (r.size ?? basePt) * (4 / 3) * factor,
-            color: parseColor(r.color) ?? BLACK,
-            ...(r.bold ? { bold: true } : {}),
-            ...(r.italic ? { italic: true } : {}),
-            ...(r.underline ? { underline: true } : {}),
-            ...(r.strike ? { strike: true } : {}),
-            ...(r.va ? { baseline: r.va === 'superscript' ? 30 : -15 } : {}),
-          }
-          size = st.size
-          const t = r.field ? field(r) : r.text
-          for (const piece of t.split(/(\r\n|\n|\r)/)) {
-            if (/^(\r\n|\n|\r)$/.test(piece)) {
-              paras.push(para())
-              cur = []
-            } else if (piece) cur.push({ text: piece, style: st })
-          }
+      let known = this.hf.get(text)
+      if (!known) {
+        // (a part is cut to `MAX_HF_CHARS`: the text is laid out on every page, and Excel's own limit is 255)
+        const parts = parseHeaderFooter(text)
+        if (limitHeaderFooter(parts, MAX_HF_CHARS) && !this.hfCut) {
+          this.hfCut = true
+          this.warn(`A header or footer longer than ${MAX_HF_CHARS} characters is cut`)
         }
-        paras.push(para())
-        const laid = await layoutParagraphs(this.opts.fonts, paras, Math.max(1, right - left), { wrap: true, onMissing: (f) => this.missing(f) })
+        this.hf.set(text, (known = { parts, laid: new Map() }))
+      }
+      for (const side of ['left', 'center', 'right'] as const) {
+        const runs = known.parts[side]
+        if (!runs.length) continue
+        // a part that no page's number is in is laid out once for all the pages
+        const same = !runs.some((r) => r.field === 'page' || r.field === 'pages')
+        const kept = same ? known.laid.get(`${footer}${side}`) : undefined
+        let laid = kept
+        if (!laid) {
+          const paras: ParaSpec[] = []
+          let cur: ParaSpec['runs'] = []
+          let size = basePt * (4 / 3) * factor
+          const para = (): ParaSpec => ({ runs: cur, align: side, marL: 0, indent: 0, lineMult: LINE, before: 0, after: 0, emptySize: size })
+          for (const r of runs) {
+            const st: RunStyle = {
+              font: (r.font ? cssFont(r.font) : undefined) ?? (this.base.fontFamily as string | undefined) ?? 'sans-serif',
+              size: (r.size ?? basePt) * (4 / 3) * factor,
+              color: parseColor(r.color) ?? BLACK,
+              ...(r.bold ? { bold: true } : {}),
+              ...(r.italic ? { italic: true } : {}),
+              ...(r.underline ? { underline: true } : {}),
+              ...(r.strike ? { strike: true } : {}),
+              ...(r.va ? { baseline: r.va === 'superscript' ? 30 : -15 } : {}),
+            }
+            size = st.size
+            const t = r.field ? field(r) : r.text
+            for (const piece of t.split(/(\r\n|\n|\r)/)) {
+              if (/^(\r\n|\n|\r)$/.test(piece)) {
+                paras.push(para())
+                cur = []
+              } else if (piece) cur.push({ text: piece, style: st })
+            }
+          }
+          paras.push(para())
+          laid = await layoutParagraphs(this.opts.fonts, paras, Math.max(1, right - left), { wrap: true, onMissing: (f) => this.missing(f) })
+          if (same) known.laid.set(`${footer}${side}`, laid)
+        }
         const y = footer ? ph - m.footer - laid.height : m.header
         out.push({ t: 'group', transform: translate(left, y), items: laid.items })
       }

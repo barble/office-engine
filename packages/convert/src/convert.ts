@@ -171,7 +171,7 @@ const pdfInput = () => new ConvertError('A PDF file cannot be converted: it is o
 
 /**
  * What the input's own bytes already refuse, before a thread or the font list is waited for: a PDF file (nothing reads
- * its pages here), and PDF output of a document or a workbook (none yet). Undefined when the engine has to decide.
+ * its pages here), and PDF output of a document (none yet). Undefined when the engine has to decide.
  */
 export async function refusedBytes(data: Uint8Array, name: string | undefined, to: Target | undefined): Promise<ConvertError | undefined> {
   return pdfRefused(data, name) ?? (to === 'pdf' ? pdfLater(await kindOfBytes(data)) : undefined)
@@ -273,6 +273,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
         // one sheet when one is named, else every sheet shown; `slides` (Gotenberg's page ranges) are the PDF's pages
         const sheets = opts.sheet !== undefined && opts.sheet !== '' ? [sheetIndex(info, opts.sheet)] : 'all'
         if (Array.isArray(sheets) && info.xlsx!.sheets[sheets[0]].hidden && !opts.hidden) throw new ConvertError('The sheet asked for is hidden: ask for it with `hidden: true`', 'unsupported')
+        if (sheets === 'all' && !info.xlsx!.sheets.length) throw new ConvertError('The workbook has no worksheets to print: its chart sheets are not printed', 'unsupported')
         if (sheets === 'all' && !opts.hidden && info.xlsx!.sheets.every((s) => s.hidden)) throw new ConvertError('Every sheet is hidden: ask for them with `hidden: true`', 'unsupported')
         out = (await call('pdf', { sheets, ...(opts.slides ? { pages: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) }).catch((e: Error) => {
           // pages asked for that the sheets do not have: the request's mistake

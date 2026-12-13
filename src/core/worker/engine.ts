@@ -390,6 +390,10 @@ export class Engine {
   private async xlsxPdf(wb: XlsxWorkbook, opts: PdfExport): Promise<Blob> {
     const all = wb.sheets
     const asked = opts.sheets ?? 'all'
+    if (asked !== 'all' && asked !== 'active' && !Array.isArray(asked)) throw new Error('`sheets` is a list of sheet indices, \'active\' or \'all\'')
+    // (chart sheets are not worksheets: a workbook of them alone has none to print)
+    if (!all.length) throw new Error('The workbook has no worksheets to print: its chart sheets are not printed')
+    if (opts.pages !== undefined && !Array.isArray(opts.pages)) throw new Error('`pages` is a list of page numbers counted from 0')
     if (Array.isArray(asked)) for (const i of asked) if (!all[i]) throw new Error(`No sheet #${i}`)
     // hidden sheets only when asked for, even when named, as hidden slides
     const which = asked === 'active' ? [wb.active ?? all.findIndex((s) => !s.hidden)] : (asked === 'all' ? all.map((s) => s.index) : asked).filter((i) => i >= 0 && (opts.hidden || !all[i].hidden))
