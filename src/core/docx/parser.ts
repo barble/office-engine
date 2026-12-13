@@ -309,6 +309,9 @@ function pageFieldRuns(runs: Iterable<XEl>): Set<XEl> {
   const open: { instr: string; from: number; phase: 'instr' | 'result' }[] = []
   /** the open fields still in their instruction */
   let inInstr = 0
+  // (the runs of each such field, as where they start and end: fields inside one another share their runs, which are
+  // put in the set once at the end, not once for each field around them)
+  const spans: number[] = []
   for (const r of runs) {
     if (r.n !== 'r') continue
     all.push(r)
@@ -325,10 +328,20 @@ function pageFieldRuns(runs: Iterable<XEl>): Set<XEl> {
           const f = open.pop()
           if (f?.phase === 'instr') inInstr--
           // (a field inside the instruction of another is not one the converter models: its runs are kept as they are)
-          if (f && fieldKind(f.instr) && !inInstr) for (let i = f.from; i < all.length; i++) out.add(all[i])
+          if (f && fieldKind(f.instr) && !inInstr) spans.push(f.from, all.length)
         }
       } else if (c.n === 'instrText' && open.length && open[open.length - 1].phase === 'instr') open[open.length - 1].instr += c.t
     }
+  }
+  if (!spans.length) return out
+  const edge = new Int32Array(all.length + 1)
+  for (let i = 0; i < spans.length; i += 2) {
+    edge[spans[i]]++
+    edge[spans[i + 1]]--
+  }
+  for (let i = 0, inside = 0; i < all.length; i++) {
+    inside += edge[i]
+    if (inside > 0) out.add(all[i])
   }
   return out
 }

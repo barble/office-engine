@@ -175,6 +175,45 @@ describe('lines on the page', () => {
       expect(heb.x + width(heb)).toBeCloseTo(96 + 624, 1)
     })
 
+    test('a picture in the line stands with the text around it, whatever the paragraph\'s direction', async () => {
+      const parts: DocxParts = { files: { 'word/media/a.png': TINY_PNG }, rels: `<Relationship Id="rImg" Type="${R}/image" Target="media/a.png"/>`, types: '<Default Extension="png" ContentType="image/png"/>' }
+      const pic = `<w:r><w:drawing><wp:inline><wp:extent cx="457200" cy="457200"/><wp:docPr id="1" name="P"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rImg"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`
+      const run = (t: string) => `<w:r><w:t xml:space="preserve">${t}</w:t></w:r>`
+      const xs = (page: Page, a: string, b: string) => {
+        const ts = texts(page.items)
+        const im = page.items.find((i) => i.t === 'image') as Extract<DrawItem, { t: 'image' }>
+        return [ts.find((t) => t.text.includes(a))!.x, im.x, ts.find((t) => t.text.includes(b))!.x]
+      }
+      // Latin words around it in a right-to-left paragraph: read from the left, the picture between them
+      const [rtl] = await layout(`<w:p><w:pPr><w:bidi/></w:pPr>${run('abc ')}${pic}${run(' def')}</w:p>`, parts)
+      const [abc, im, def] = xs(rtl, 'abc', 'def')
+      expect(abc).toBeLessThan(im)
+      expect(im).toBeLessThan(def)
+      // Hebrew words around it in a left-to-right paragraph: one right-to-left stretch, the second word at its left
+      const [ltr] = await layout(`<w:p>${run('אבג ')}${pic}${run(' דהו')}</w:p>`, parts)
+      const [first, im2, second] = xs(ltr, 'אבג', 'דהו')
+      expect(second).toBeLessThan(im2)
+      expect(im2).toBeLessThan(first)
+    })
+
+    test('a long paragraph of mixed directions with a page field: resolving it again on each page is work the layout bounds', async () => {
+      const field = '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>'
+      const SAYS = 'Page fields in long paragraphs or tables that go on over many pages show the number of an earlier page: laying them out again for each page would take too long'
+      const warned = async (word: string) => {
+        // 150,000 characters after the page's number: forty pages
+        const { pkg, input } = await open(`<w:p>${field}<w:r><w:t xml:space="preserve"> ${`${word} `.repeat(30_000)}</w:t></w:r></w:p>`)
+        const warnings: string[] = []
+        const pages = await docxPages(input, { fonts: fonts(), part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null), onWarning: (w) => warnings.push(w) })
+        expect(pages.length).toBeGreaterThan(30)
+        // (the test font has no Hebrew letters, which is said too: not what is looked at here)
+        return warnings.filter((w) => w.startsWith('Page fields'))
+      }
+      // (its directions are resolved over all its text each time the number changes: counted in the layout's budget)
+      expect(await warned('אבגד')).toEqual([SAYS])
+      // a paragraph of one direction is measured again by its fields alone
+      expect(await warned('abcd')).toEqual([])
+    })
+
     test('a number inside Hebrew in a left-to-right paragraph: the Hebrew runs reversed around it, its digits in order', async () => {
       const [page] = await layout(ltrP('אבג 123 דהו'))
       const ts = texts(page.items)
@@ -649,6 +688,18 @@ describe('headers, footers and fields', () => {
     expect(pageText(page).split('\n')).toEqual(['2026', '03', '20262026'])
   })
 
+  test('page fields inside one another are read in a time that grows with their number, not with its square', async () => {
+    const k = 12_000
+    const begin = '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+    const t0 = performance.now()
+    const { input } = await open(`<w:p>${begin.repeat(k)}<w:r><w:t>1</w:t></w:r>${'<w:r><w:fldChar w:fldCharType="end"/></w:r>'.repeat(k)}</w:p>` + para('after'))
+    const ms = performance.now() - t0
+    expect(input.blocks.length).toBe(2)
+    // (every field put the runs of the fields in it in the set again: 3.5 s for 8,000 where this was measured, four
+    // times that for twice as many)
+    expect(ms).toBeLessThan(3000)
+  })
+
   describe('a field the file never ends', () => {
     const now = new Date(2024, 0, 5)
     const open = (instr: string, cached: string) => `<w:r><w:t xml:space="preserve">head </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ${instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>${cached}</w:t></w:r>`
@@ -1054,15 +1105,16 @@ describe('what a layout holds is bounded', () => {
 
   test('a long chain of keep-with-next paragraphs is laid out once, not once for each paragraph of it', async () => {
     const tiny = (i: number) => `<w:p><w:pPr><w:keepNext/><w:spacing w:before="0" w:after="0" w:line="1" w:lineRule="exact"/></w:pPr><w:r><w:t>k${i}</w:t></w:r></w:p>`
-    // 1,000 chained lines of 1/20 pt (about 70 px) after a line: the chain fits the page, and so does the rest
-    const body = para('first') + Array.from({ length: 1000 }, (_, i) => tiny(i)).join('') + para('end')
+    // 3,000 chained lines of 1/20 pt (about 210 px) after a line: the chain fits the page, and so does the rest
+    const body = para('first') + Array.from({ length: 3000 }, (_, i) => tiny(i)).join('') + para('end')
     const t0 = performance.now()
     const pages = await layout(body)
     const ms = performance.now() - t0
     expect(pages.length).toBe(1)
-    expect(texts(pages[0].items).length).toBe(1002)
-    // (8 s where this was measured when each paragraph measures the rest of the chain again; about 0.3 s once)
-    expect(ms).toBeLessThan(4000)
+    expect(texts(pages[0].items).length).toBe(3002)
+    // (each paragraph measuring the rest of the chain again took 2.7 s for 1,000 of them and 10 s for 2,000 where this
+    // was measured: more than 20 s for these; walked once, well under a second)
+    expect(ms).toBeLessThan(5000)
   })
 
   test('a chain that does not fit a page is cut as before, and a short one goes to the next page with what follows it', async () => {

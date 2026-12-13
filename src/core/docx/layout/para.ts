@@ -79,6 +79,8 @@ export interface ObjSeg {
   asc: number
   draw(x: number, baseline: number, out: DrawItem[]): void
   href?: string
+  /** its embedding level where the paragraph's directions were resolved (as a text's `lvl`): it stands with the text around it */
+  lvl?: number
 }
 
 export type PSeg = TextSeg | ObjSeg
@@ -207,10 +209,30 @@ const levelOf = (d: number, base: 0 | 1) => (d === 1 ? 1 : d === 2 ? 2 : base ? 
 
 /** where the directions of a text change (to tell whether text measured for other neighbours is still the same) */
 function dirSig(d: Uint8Array): string {
-  let out = ''
-  for (let i = 0; i < d.length; i++) if (i === 0 || d[i] !== d[i - 1]) out += `${i}:${d[i]};`
+  let out = sigs.get(d)
+  if (out === undefined) {
+    out = ''
+    for (let i = 0; i < d.length; i++) if (i === 0 || d[i] !== d[i - 1]) out += `${i}:${d[i]};`
+    sigs.set(d, out)
+  }
   return out
 }
+/** (worked out once for directions that are kept: see `resolved`) */
+const sigs = new WeakMap<Uint8Array, string>()
+
+/**
+ * Whether a paragraph's directions are resolved (`resolveBidi`): a right-to-left paragraph, or one with right-to-left
+ * letters in its text. Asked each time the paragraph is measured (on each page, with page fields), so kept by paragraph.
+ */
+export function mixedDirections(p: Paragraph): boolean {
+  if (p.ps.bidi) return true
+  let v = rtlText.get(p)
+  if (v === undefined) rtlText.set(p, (v = p.runs.some((x) => x.t === 'text' && RTL.test(x.text))))
+  return v
+}
+const rtlText = new WeakMap<Paragraph, boolean>()
+/** the directions a paragraph's text was last resolved to, and the texts of its fields then (they change by the page) */
+const resolved = new WeakMap<Paragraph, { fields: string; dirs: Map<number, Uint8Array> }>()
 
 /** the items of a line in the order they are drawn from the left: the reversals of the bidirectional algorithm's rule L2 */
 function visualOrder<T>(items: T[], levels: number[]): T[] {
@@ -540,20 +562,33 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
   lateRuns.set(env, lateCache)
   // the directions of the paragraph's text, worked out over all of it (a space between two runs goes the way both sides do)
   const base = ps.bidi ? 1 : 0
-  const dirs = new Map<number, Uint8Array>()
-  if (base || p.runs.some((x) => x.t === 'text' && RTL.test(x.text))) {
-    const parts: [number, string][] = []
-    if (p.marker?.text) parts.push([-1, p.marker.text + (p.marker.tab ? '\t' : '')])
+  let dirs = new Map<number, Uint8Array>()
+  if (mixedDirections(p)) {
+    // (the text of every run but its fields' is the same on every page: the directions are those of the last time
+    // while the fields show the same)
+    let fields = ''
     p.runs.forEach((x, ri) => {
-      if (x.t === 'text') parts.push([ri, (x.fld ? (late.get(ri) ?? x.text) : x.text).replace(/\u00ad/g, '')])
-      else if (x.t === 'field') parts.push([ri, fieldText(x, f)])
-      else if (x.t === 'ref') parts.push([ri, x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text])
-      // (a picture or box; one that floats takes no room in the line)
-      else if (!x.fl) parts.push([ri, '\uFFFC'])
+      if (x.t === 'text' && x.fld) fields += `${ri}:${late.get(ri) ?? x.text}\0`
+      else if (x.t === 'field') fields += `${ri}:${fieldText(x, f)}\0`
+      else if (x.t === 'ref' && x.fld && !x.ptab) fields += `${ri}:${f.late(x.fld, x.text) ?? x.text}\0`
     })
-    const all = resolveBidi(parts.map((x) => x[1]).join(''), base)
-    let at = 0
-    for (const [ri, t] of parts) dirs.set(ri, all.subarray(at, (at += t.length)))
+    const known = resolved.get(p)
+    if (known && known.fields === fields) dirs = known.dirs
+    else {
+      const parts: [number, string][] = []
+      if (p.marker?.text) parts.push([-1, p.marker.text + (p.marker.tab ? '\t' : '')])
+      p.runs.forEach((x, ri) => {
+        if (x.t === 'text') parts.push([ri, (x.fld ? (late.get(ri) ?? x.text) : x.text).replace(/\u00ad/g, '')])
+        else if (x.t === 'field') parts.push([ri, fieldText(x, f)])
+        else if (x.t === 'ref') parts.push([ri, x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text])
+        // (a picture or box; one that floats takes no room in the line)
+        else if (!x.fl) parts.push([ri, '\uFFFC'])
+      })
+      const all = resolveBidi(parts.map((x) => x[1]).join(''), base)
+      let at = 0
+      for (const [ri, t] of parts) dirs.set(ri, all.subarray(at, (at += t.length)))
+      resolved.set(p, { fields, dirs })
+    }
   }
   /** a run's cache key: its text, and the directions it is measured with */
   const keyOf = (ri: number, text: string) => (dirs.size ? `${text}\0${base}${dirSig(dirs.get(ri) ?? new Uint8Array(0))}` : text)
@@ -599,7 +634,11 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
         const obj = await env.object(x, f)
         if (!obj) break
         if (x.fl) floats.push({ inl: x, w: obj.w, h: obj.h, draw: obj.draw })
-        else segs.push({ k: 'obj', w: obj.w, asc: obj.h, draw: (x0, base, out) => obj.draw(x0, base - obj.h, out), ...(x.t === 'img' && linkOf(x.href) ? { href: linkOf(x.href) } : {}) })
+        else {
+          // (it stands in the line as the text around it does: its place in the paragraph's text was given a direction)
+          const d = dirs.get(ri)?.[0]
+          segs.push({ k: 'obj', w: obj.w, asc: obj.h, draw: (x0, base, out) => obj.draw(x0, base - obj.h, out), ...(x.t === 'img' && linkOf(x.href) ? { href: linkOf(x.href) } : {}), ...(d !== undefined ? { lvl: levelOf(d, base) } : {}) })
+        }
         break
       }
     }
@@ -945,14 +984,14 @@ export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawIt
   forEachSeg(m, ln.from, ln.to, (s, a, b, si) => void parts.push([s, a, b, si]))
   // (right-to-left text, and numbers and left-to-right text in it, stand in the order the bidirectional algorithm gives)
   const base = rtl ? 1 : 0
-  if (rtl || parts.some(([s]) => s.k === 'text' && s.lvl)) {
+  if (rtl || parts.some(([s]) => s.lvl)) {
     // (the spaces that end the line stand at the paragraph's end of it, whatever text they follow)
     const ordered: typeof parts = []
     const levels: number[] = []
     let trail = 0
     for (const part of parts) {
       const [s, a, b, si] = part
-      const own = s.k === 'text' && s.lvl !== undefined ? s.lvl : base
+      const own = s.lvl !== undefined ? s.lvl : base
       const cut = s.k === 'obj' || si < inkEnd.s ? b : si > inkEnd.s ? a : Math.min(b, Math.max(a, inkEnd.i))
       if (cut > a) ordered.push([s, a, cut, si]), levels.push(own)
       if (cut < b) {

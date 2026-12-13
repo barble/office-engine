@@ -12,7 +12,7 @@ import type { Block, DocxMeta, Float, NoteRef, PageSetup, Paragraph, SectExtra, 
 import { borderLine, drawPara, paraBox, partH, stack, tableBox, type PBox, type Sink, type Stack, type TBox } from './blocks'
 import type { Env, FieldValues } from './env'
 import { formatDate } from './fields'
-import { breakPara, measurePara, PX, sameWidths, type FloatObj, type Room } from './para'
+import { breakPara, measurePara, mixedDirections, PX, sameWidths, type FloatObj, type Room } from './para'
 
 export interface FlowInput {
   blocks: Block[]
@@ -643,7 +643,8 @@ class Flow {
       // a paragraph going on on a page of another number shows it there: laid out again with the page's fields (its
       // lines kept where they break the same)
       // (each page's measure walks the paragraph's runs: that is spent from the budget first)
-      if (k > 0 && pb && hasFields(p) && this.spend(p.runs.length + (pb.m.segs.length))) {
+      // (and a paragraph of mixed directions has them resolved again over all its text when a field shows another value)
+      if (k > 0 && pb && hasFields(p) && this.spend(p.runs.length + pb.m.segs.length + (mixedDirections(p) ? textLength(p) : 0))) {
         // (the lines placed stay; the rest is drawn with the page's values: where they break as before, the lines are
         // kept, else broken again from where the page broke, while the work stays bounded)
         const m = await measurePara(this.env, p, this.fields(page, this.curSec()))
