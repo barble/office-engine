@@ -67,14 +67,17 @@ export function TextView({ text, flow, edit }: { text: TextBody; flow?: boolean;
     justifyContent: text.anchor === 'ctr' ? 'center' : text.anchor === 'b' ? 'flex-end' : 'flex-start',
   }
   if (text.vert) style.writingMode = text.vert === 'vert270' ? 'sideways-lr' : 'vertical-rl'
-  // columns filled one after the other, as PowerPoint fills them (at the top: CSS columns are no flex box)
-  if (text.cols && text.cols.n > 1) Object.assign(style, { display: 'block', columnCount: text.cols.n, columnGap: text.cols.spc, columnFill: 'auto' })
+  // columns filled one after the other, as PowerPoint fills them. CSS columns are no flex box: they are in a block of
+  // their own, no taller than the text box, which the box anchors as a whole (as the PDF does)
+  const cols = text.cols && text.cols.n > 1 ? text.cols : undefined
+  const colsStyle: CSSProperties | undefined = cols && { columnCount: cols.n, columnGap: cols.spc, columnFill: 'auto', maxHeight: '100%' }
   if (text.empty && !edit) return <div className="de-txt" style={style} data-placeholder={str.pptx.placeholder} />
-  return (
+  const box = text.wrap ? 'de-txt' : 'de-txt de-nowrap'
+  const body = (
     <div
       ref={edit?.root}
-      className={(text.wrap ? 'de-txt' : 'de-txt de-nowrap') + (edit ? ' de-txt-edit' : '')}
-      style={style}
+      className={cols ? (edit ? 'de-txt-edit' : undefined) : box + (edit ? ' de-txt-edit' : '')}
+      style={cols ? colsStyle : style}
       data-placeholder={str.pptx.placeholder}
       contentEditable={edit ? true : undefined}
       suppressContentEditableWarning
@@ -147,6 +150,13 @@ export function TextView({ text, flow, edit }: { text: TextBody; flow?: boolean;
       })}
     </div>
   )
+  return cols ? (
+    <div className={box} style={style}>
+      {body}
+    </div>
+  ) : (
+    body
+  )
 }
 
 const END_SIZE = { sm: 2, med: 3, lg: 5 }
@@ -178,6 +188,35 @@ function shadowCss(sh: Shadow | undefined): CSSProperties {
   return c ? { filter: `drop-shadow(${+sh.dx.toFixed(2)}px ${+sh.dy.toFixed(2)}px ${+(sh.blur / 2).toFixed(2)}px ${c})` } : {}
 }
 
+/** a color with no transparency (`rgba()`, `#rrggbbaa` and `transparent` are not) */
+const opaque = (c: string | undefined) => !!c && (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(c) || /^rgb\(/i.test(c) || (/^[a-z]+$/i.test(c) && c.toLowerCase() !== 'transparent'))
+
+/**
+ * What a shadowed shape casts, drawn with no filter where the shape is a plain box: a rectangle, rounded rectangle or
+ * ellipse with an opaque fill (and, if any, an opaque solid line, which the shadow takes in as spread) has its own
+ * outline for the shadow's, and `box-shadow` draws that without the layer of its own a filter makes (the page paints
+ * every filtered element apart: slow on a slide of hundreds). Other shapes keep `shadowCss`.
+ */
+function boxShadow(el: Extract<SlideEl, { t: 'shape' }>): CSSProperties | undefined {
+  const { shadow: sh, stroke: s, fill, box } = el
+  const c = sh && cssColor(sh.c)
+  if (!sh || !c || el.path || fill?.t !== 'solid' || fill.patt || !opaque(cssColor(fill.c))) return undefined
+  if (s && (s.dash || !(s.w > 0) || !opaque(cssColor(s.c)))) return undefined
+  const ss = Math.min(box.w, box.h)
+  const r =
+    el.geom === 'rect' || el.geom === 'flowChartProcess'
+      ? 0
+      : el.geom === 'ellipse'
+        ? '50%'
+        : el.geom === 'roundRect'
+          ? Math.min(ss * ((el.adj?.adj ?? 16667) / 100000), box.w / 2, box.h / 2)
+          : undefined
+  if (r === undefined) return undefined
+  const f = (n: number) => +n.toFixed(2)
+  // (a filter's blur is a standard deviation, a box-shadow's twice that)
+  return { borderRadius: r, boxShadow: `${f(sh.dx)}px ${f(sh.dy)}px ${f(sh.blur)}px ${f((s?.w ?? 0) / 2)}px ${c}` }
+}
+
 export interface SlideEditing {
   sid: number
   /** [row, column]: the text is a cell's of table `sid` */
@@ -203,8 +242,10 @@ function ShapeView({ el, client, live, editing }: { el: Extract<SlideEl, { t: 's
   const s = el.stroke
   const w = Math.max(box.w, 1)
   const h = Math.max(box.h, 1)
+  const boxed = !isLine ? boxShadow(el) : undefined
   return (
-    <div className="de-el" style={{ ...boxStyle(box), ...shadowCss(el.shadow) }} data-sid={el.sid !== undefined && el.text ? el.sid : undefined} data-top={el.top}>
+    <div className="de-el" style={{ ...boxStyle(box), ...(boxed ? {} : shadowCss(el.shadow)) }} data-sid={el.sid !== undefined && el.text ? el.sid : undefined} data-top={el.top}>
+      {boxed && <div className="de-shadow" style={{ position: 'absolute', inset: 0, pointerEvents: 'none', ...boxed }} />}
       {isRect && !s && (solid || css) ? (
         <div style={{ position: 'absolute', inset: 0, ...(css ?? { background: solid }) }} />
       ) : (

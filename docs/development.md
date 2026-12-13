@@ -83,6 +83,8 @@ The app reads `DocViewer` props from the query string (`?src=samples/sample.docx
 | `pptx-save.spec.ts`        | saving while slide text is being typed or committed: nothing pending is left out                                                         |
 | `pptx-qa2.spec.ts`         | presentation regressions (QA 2): Tab levels, undo of slide list edits, table cell text, notes export                                     |
 | `pptx-qa3.spec.ts`         | presentation regressions (QA 3): undo / redo of text typed in a shape, the state of the buttons, typing and the slide list               |
+| `pptx-columns.spec.ts`     | a text box with columns keeps its vertical anchor (top, middle, bottom); typing into it                                                  |
+| `pptx-shadow.spec.ts`      | shape shadows: a plain opaque box casts a box-shadow, any other shape a drop-shadow filter                                               |
 | `focus-qa3.spec.ts`        | the keyboard after a dialog, a thumbnail or a sheet tab: focus trap, focus return, Ctrl+S                                                |
 | `file-menu.spec.ts`        | every File entry: New, Open (conversions), Import, Save, Rename, Download as, Details, Print                                             |
 | `pdf.spec.ts`              | PDF files with pdf.js: text selected with the mouse and copied, links, bookmarks, zoom, long files, File menu, no pdf.js                 |
