@@ -26,6 +26,8 @@ export interface FlowInput {
 export interface FlowOptions {
   /** the date DATE and TIME fields show (default now) */
   now?: Date
+  /** what the pages may hold, in units (default LIMIT_HELD) */
+  limit?: number
 }
 
 interface Section {
@@ -110,6 +112,32 @@ interface Known {
 
 const LIMIT_PAGES = 100_000
 
+/**
+ * What a pass may hold of finished pages at most, in units: 24 a drawing command, 1 a glyph or a path segment. (Pages
+ * are held until the PDF is written, so the page count alone bounds nothing: a few KB of page breaks and a big header
+ * make millions of commands.) Live heap per unit, measured on bun 1.4.4 (heap held by the pages, gc'd, per unit):
+ * dense text 54 B (723 pages, 39,700 commands, 1.5M glyphs: 3,400 units a page), tables of one-letter cells 46 B,
+ * header lines on every page 18 B, tab leaders 26 B, one-letter paragraphs about 50 B (a command costs 1.2-3 KB).
+ * The worst is about 55-60 B a unit, so 25M units are about 1.5 GB. Dense text then still passes up to about 7,000
+ * pages; an ordinary text page (3,000 glyphs, 50 commands) is 4,200 units, so 2,000 such pages are 8.4M.
+ */
+const LIMIT_HELD = 25_000_000
+
+/** the units of drawing commands (groups looked into) */
+export function held(items: DrawItem[]): number {
+  let n = 0
+  const todo = [items]
+  for (let l = todo.pop(); l; l = todo.pop()) {
+    for (const it of l) {
+      n += 24
+      if (it.t === 'text') n += it.glyphs.length
+      else if (it.t === 'path') n += it.d.length
+      else if (it.t === 'group') todo.push(it.items)
+    }
+  }
+  return n
+}
+
 /** the number format a field's switch asks for, else the section's */
 function numFormat(instr: string | undefined, fmt: string | undefined): string {
   const m = /\\\*\s*(\w+)/.exec(instr ?? '')
@@ -146,6 +174,8 @@ export async function flow(env: Env, input: FlowInput, opts: FlowOptions = {}): 
   let known: Known | undefined
   let pages: Page[] = []
   for (let pass = 0; pass < 3; pass++) {
+    // (the pages of the pass before are not held while the next is laid out)
+    pages = []
     const f = new Flow(env, input, sections, known, opts)
     const res = await f.run()
     pages = res.pages
@@ -204,6 +234,7 @@ class Flow {
     opts: FlowOptions,
   ) {
     this.now = opts.now ?? new Date()
+    this.limit = opts.limit ?? LIMIT_HELD
   }
 
   /**
@@ -232,6 +263,15 @@ class Flow {
   /** a header or footer drawn with the pages known is not as high as when the text was placed */
   hfMoved = false
 
+  /** the units of the pages finished in this pass (not across passes) */
+  private units = 0
+  private limit: number
+
+  private hold(items: DrawItem[]) {
+    this.units += held(items)
+    if (this.units > this.limit) throw new Error(`The document has more than ${this.limit} drawing units on its pages`)
+  }
+
   async run(): Promise<{ pages: Page[]; known: Known; hfMoved: boolean }> {
     for (let s = 0; s < this.sections.length; s++) {
       const sec = this.sections[s]
@@ -245,6 +285,7 @@ class Flow {
       }
     }
     await this.endnotes()
+    this.holdPage(this.page)
     const sectionPages: number[] = this.sections.map(() => 0)
     // (a page is one of each section whose text is on it)
     for (const p of this.pages) for (const s of p.secs) sectionPages[s]++
@@ -286,6 +327,8 @@ class Flow {
 
   private async newPage(sec: number, blank = false): Promise<PageState> {
     if (this.pages.length >= LIMIT_PAGES) throw new Error(`The document has more than ${LIMIT_PAGES} pages`)
+    // (the page left is done: what it holds is counted now, not when the pages are written)
+    if (this.pages.length) this.holdPage(this.page)
     const section = this.sections[sec]
     const setup = section.page
     const prev = this.page as PageState | undefined
@@ -309,6 +352,12 @@ class Flow {
     this.pages.push(page)
     this.page = page
     return page
+  }
+
+  private holdPage(p: PageState) {
+    this.hold(p.back)
+    this.hold(p.body)
+    this.hold(p.front)
   }
 
   /** the text columns of the page from `top` down (a continuous section starts its own below what is there) */
@@ -575,6 +624,7 @@ class Flow {
 
   /** blocks of `looseIn` up to `loose`, a chain of keep-with-next paragraphs too long for a page, are cut as any other */
   private loose = -1
+  private chain: { blocks: Block[]; page: PageState; w: number; top: number; tail: Map<number, number> } | null = null
   private looseIn: Block[] | null = null
 
   /** Places paragraph `i` of a section (and returns the index placed last). */
@@ -624,18 +674,45 @@ class Flow {
         if (p.ps.keepNext && !(this.looseIn === blocks && i <= this.loose) && !this.atTop) {
           let need = 0
           let end = i
+          const limit = this.bottom - frame.top
+          // (what the rest of a chain that fits needs, worked out once for the page: not again by each paragraph of it)
+          let memo = this.chain
+          if (!memo || memo.blocks !== blocks || memo.page !== page || memo.w !== frame.w || memo.top !== frame.top) this.chain = memo = { blocks, page, w: frame.w, top: frame.top, tail: new Map() }
+          const seen: [number, number][] = []
+          let done = false
           for (; end < blocks.length; end++) {
             const b = blocks[end]
-            if (b.t === 'p' && end > i && b.pb) break
-            if (end > i && !(b.t === 'p' && b.ps.keepNext)) {
-              need += await this.firstPart(blocks, end)
+            if (b.t === 'p' && end > i && b.pb) {
+              done = true
               break
             }
+            const tail = end > i ? memo.tail.get(end) : undefined
+            if (tail !== undefined && need + tail <= limit) {
+              need += tail
+              done = true
+              seen.length = 0
+              break
+            }
+            if (end > i && !(b.t === 'p' && b.ps.keepNext)) {
+              const h = await this.firstPart(blocks, end)
+              need += h
+              seen.push([end, h])
+              done = true
+              break
+            }
+            let h: number
             if (b.t === 'p') {
               const bb = end === i ? pb : await this.box(b, blocks, end, frame, null)
-              need += partH(bb, 0, bb.lines.length)
-            } else need += await this.firstPart(blocks, end)
-            if (need > this.bottom - frame.top) break
+              h = partH(bb, 0, bb.lines.length)
+            } else h = await this.firstPart(blocks, end)
+            need += h
+            if (end > i) seen.push([end, h])
+            if (need > limit) break
+          }
+          // (the chain ended within the page: each paragraph of it knows what follows it)
+          if ((done || end >= blocks.length) && need <= limit) {
+            let t = 0
+            for (let x = seen.length - 1; x >= 0; x--) memo.tail.set(seen[x][0], (t += seen[x][1]))
           }
           if (need > this.bottom - frame.top) (this.loose = end), (this.looseIn = blocks)
           else if (need > this.room + 0.01) {
@@ -1047,6 +1124,11 @@ class Flow {
         for (const o of p.outline) o.y += dy
       }
     }
+    // (the rest of the page, header and footer, notes and borders)
+    this.hold(items)
+    this.hold(hfBack)
+    this.hold(hfItems)
+    this.hold(notes)
     return {
       w: W,
       h: H,

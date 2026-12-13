@@ -10,7 +10,9 @@ import { docxPages, readDocx } from '../src/core/docx/layout'
 import { breakPara, measurePara, type Line } from '../src/core/docx/layout/para'
 import { NO_FIELDS, type Env } from '../src/core/docx/layout/env'
 import { formatDate } from '../src/core/docx/layout/fields'
-import type { Paragraph } from '../src/core/docx/types'
+import { held } from '../src/core/docx/layout/flow'
+import { tableBox } from '../src/core/docx/layout/blocks'
+import type { Paragraph, Table, TableCell } from '../src/core/docx/types'
 import { writePdf } from '../src/core/pdf/writer'
 import { OpcPackage } from '../src/core/opc'
 import { ZipArchive } from '../src/core/zip'
@@ -949,5 +951,113 @@ describe('the PDF of a document', () => {
     // the document opened as it was is not changed by the edit
     const unedited = await engine.call('pdf', [{}])
     expect(await inflated(new Uint8Array(await (unedited as Blob).arrayBuffer()))).not.toContain('<0061>')
+  })
+})
+
+describe('what a layout holds is bounded', () => {
+  /** like `layout`, with a lower limit of what the pages may hold */
+  async function layoutLimited(body: string, parts: DocxParts, limit: number): Promise<Page[]> {
+    const { pkg, input } = await open(body, parts)
+    return docxPages(input, { fonts: fonts(), part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null), limit })
+  }
+
+  // a page 40,000 twips wide: a dot leader of 1 pt text between the margins is about 1,800 glyphs
+  const WIDE = 40000
+  const leaderLine = (tabs = 1) => `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="${WIDE - 2980}"/></w:tabs><w:spacing w:before="0" w:after="0"/></w:pPr>${'<w:r><w:rPr><w:sz w:val="2"/></w:rPr><w:t>a</w:t></w:r><w:r><w:rPr><w:sz w:val="2"/></w:rPr><w:tab/></w:r>'.repeat(tabs)}<w:r><w:rPr><w:sz w:val="2"/></w:rPr><w:t>b</w:t></w:r></w:p>`
+  const wideHeader = (lines: number): DocxParts => ({
+    files: { 'word/header1.xml': HDR('header', leaderLine().repeat(lines)) },
+    rels: `<Relationship Id="rH1" Type="${R}/header" Target="header1.xml"/>`,
+    sectPr: `<w:headerReference w:type="default" r:id="rH1"/>${sect(WIDE)}`,
+  })
+  const breaks = (n: number) => '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'.repeat(n)
+  const unitsOf = (pages: Page[]) => pages.reduce((a, p) => a + held(p.items), 0)
+
+  test('page breaks and a big header end in an error during the layout, not in all the pages', async () => {
+    // 20 header lines of about 1,800 glyphs on each of 40 pages: 1.5M units, over a limit of 300,000
+    const parts = wideHeader(20)
+    const all = await layoutLimited(breaks(39), parts, 1e9)
+    expect(all.length).toBe(40)
+    expect(unitsOf(all)).toBeGreaterThan(1_000_000)
+    await expect(layoutLimited(breaks(39), parts, 300_000)).rejects.toThrow(/more than 300000 drawing units/)
+  })
+
+  test('an ordinary document is far below the default limit', async () => {
+    const pages = await layout(many(300) + table(Array.from({ length: 30 }, (_, i) => [`a${i}`, 'b', 'c'])))
+    expect(pages.length).toBeGreaterThan(5)
+    expect(unitsOf(pages)).toBeLessThan(100_000)
+  })
+
+  test('the limit is counted in each pass, not over the passes', async () => {
+    const body = para('pages: ') + `<w:p>${fld('NUMPAGES')}</w:p>` + breaks(15)
+    const parts = wideHeader(10)
+    const total = unitsOf(await layoutLimited(body, parts, 1e9))
+    // (NUMPAGES is shown by a second pass: the two passes together are twice what the pages hold)
+    expect((await layoutLimited(body, parts, Math.ceil(total * 1.3))).length).toBe(16)
+    await expect(layoutLimited(body, parts, Math.floor(total * 0.8))).rejects.toThrow('drawing units')
+  })
+
+  test('the glyphs of tab leaders are counted', async () => {
+    const [page] = await layoutLimited(leaderLine(), {}, 1e9)
+    const leader = texts(page.items).find((t) => /^\.+$/.test(t.text))!
+    expect(leader.glyphs.length).toBeGreaterThan(1000)
+    expect(held(page.items)).toBeGreaterThanOrEqual(24 * texts(page.items).length + leader.glyphs.length)
+    // many lines of leaders end in the error
+    await expect(layoutLimited(leaderLine().repeat(300), {}, 200_000)).rejects.toThrow('drawing units')
+  })
+
+  test('a table of contents leader is as it was', async () => {
+    const [page] = await layout(para('Intro\t7', '<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="4320"/></w:tabs>'))
+    const leader = texts(page.items).find((t) => /^\.+$/.test(t.text))!
+    // the tab is 192 px wide (from 80 to 272, then "7" up to the stop at 288): 11 dots of 16 px, the last half a dot short of the 7
+    expect(leader.text).toBe('.'.repeat(11))
+    expect(leader.glyphs.length).toBe(11)
+    expect(leader.advances).toEqual(Array(11).fill(16))
+    expect(leader.clusters).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    expect(leader.x).toBeCloseTo(96 + 80 + 192 - 8 - 176, 5)
+  })
+
+  test('a table of many rows and wide spans: cells are placed by the merges above them, and no grid of rows × columns is built', async () => {
+    const cell = (colSpan: number, rowSpan = 1): TableCell => ({ blocks: [], colSpan, rowSpan, borders: {}, pad: [0, 0, 0, 0] })
+    // row 0: a cell of 2 columns merged down 2 rows, and one of 1; row 1: the cells left of it start after the merge
+    const small: Table = { t: 'tbl', cols: [100, 100, 100, 100], rows: [{ cells: [cell(2, 2), cell(1)] }, { cells: [cell(1), cell(1)] }] }
+    const tb = await tableBox(fontEnv(), small, 1000, NO_FIELDS)
+    expect(tb.rows[1].cells.map((c) => c.g)).toEqual([2, 3])
+    // 25,000 rows of a cell 1,000 columns wide, every other one merged down 2 rows: while the last row is laid out (its
+    // text asks for a font the host does not have) the live heap holds no rows × columns grid (that is 200 MB)
+    let live = -1
+    Bun.gc(true)
+    const base = process.memoryUsage().heapUsed
+    const env: Env = { ...fontEnv(), missing: () => (Bun.gc(true), (live = process.memoryUsage().heapUsed - base)) }
+    const odd = p0([{ t: 'text', text: 'x', s: { font: '"No Such Font"', sz: 12 } }])
+    const rows = Array.from({ length: 25_000 }, (_, i) => ({ cells: [{ ...cell(1000, i % 2 ? 1 : 2), blocks: i === 24_999 ? [odd] : [] }] }))
+    const big = await tableBox(env, { t: 'tbl', cols: [], rows }, 1000, NO_FIELDS)
+    expect(big.rows.length).toBe(25_000)
+    expect(live).toBeGreaterThan(0)
+    expect(live).toBeLessThan(100e6)
+    // (the cell below a merge starts after the columns it covers: none are left in the 1,000, so past the grid)
+    expect(big.rows[0].cells[0].g).toBe(0)
+    expect(big.rows[1].cells[0].g).toBe(1000)
+  })
+
+  test('a long chain of keep-with-next paragraphs is laid out once, not once for each paragraph of it', async () => {
+    const tiny = (i: number) => `<w:p><w:pPr><w:keepNext/><w:spacing w:before="0" w:after="0" w:line="1" w:lineRule="exact"/></w:pPr><w:r><w:t>k${i}</w:t></w:r></w:p>`
+    // 1,000 chained lines of 1/20 pt (about 70 px) after a line: the chain fits the page, and so does the rest
+    const body = para('first') + Array.from({ length: 1000 }, (_, i) => tiny(i)).join('') + para('end')
+    const t0 = performance.now()
+    const pages = await layout(body)
+    const ms = performance.now() - t0
+    expect(pages.length).toBe(1)
+    expect(texts(pages[0].items).length).toBe(1002)
+    // (a second or two when each paragraph measures the rest of the chain again; about 0.1 s once)
+    expect(ms).toBeLessThan(2500)
+  })
+
+  test('a chain that does not fit a page is cut as before, and a short one goes to the next page with what follows it', async () => {
+    // 60 chained lines are more than a page (54 lines): the first page is full
+    let pages = await layout(many(60, '<w:keepNext/>'))
+    expect(lines(pages[0]).length).toBe(54)
+    // a chain of 3 after 52 lines needs 3 lines of 2 left: all go on the next page
+    pages = await layout(many(52) + para('c1', '<w:keepNext/>') + para('c2', '<w:keepNext/>') + para('c3', '<w:keepNext/>') + para('after'))
+    expect(lines(pages[1]).map((l) => l.text).slice(0, 4)).toEqual(['c1', 'c2', 'c3', 'after'])
   })
 })

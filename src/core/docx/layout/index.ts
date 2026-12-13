@@ -29,6 +29,8 @@ export interface DocxDrawOptions {
   onWarning?: (text: string) => void
   /** the date DATE and TIME fields show (default now) */
   now?: Date
+  /** what the pages may hold, in units of drawing (default 25M, about 1.5 GB); a test lowers it */
+  limit?: number
 }
 
 /** the colors of tracked changes' authors, as the view gives them (in the order authors are met) */
@@ -89,7 +91,7 @@ export async function docxPages(input: FlowInput, opts: DocxDrawOptions): Promis
     },
     object: (x, f) => drawObject(env, x, image, f),
   }
-  return flow(env, input, { ...(opts.now ? { now: opts.now } : {}) })
+  return flow(env, input, { ...(opts.now ? { now: opts.now } : {}), ...(opts.limit ? { limit: opts.limit } : {}) })
 }
 
 type Obj = { w: number; h: number; draw(x: number, y: number, out: DrawItem[]): void }

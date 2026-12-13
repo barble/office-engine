@@ -311,18 +311,19 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
   const total = edges[edges.length - 1]
   const x = t.align === 'center' ? (width - total) / 2 : t.align === 'right' ? width - total : (t.indL ?? 0) * PX
   // the grid: which columns each row's cells start at (cells merged from rows above take theirs)
-  const occ: boolean[][] = []
+  // (per grid column, the row after the last that a merge from above covers: not a grid of rows × columns)
+  const covered = new Int32Array(nCols)
   const rows: RowBox[] = []
   for (let ri = 0; ri < t.rows.length; ri++) {
     const row = t.rows[ri]
     let g = 0
     const cells: CellBox[] = []
     for (const cell of row.cells) {
-      while (occ[ri]?.[g]) g++
+      while (g < nCols && covered[g] > ri) g++
       // (spans as the grid has room for: a crafted span of a billion columns is not one)
       const span = Math.max(1, Math.min(cell.colSpan, nCols - g))
       const rspan = Math.max(1, Math.min(cell.rowSpan, t.rows.length - ri))
-      for (let r = ri; r < ri + rspan; r++) for (let k = g; k < g + span; k++) (occ[r] ??= [])[k] = true
+      if (rspan > 1) for (let k = g; k < g + span; k++) covered[k] = Math.max(covered[k], ri + rspan)
       const cx = edges[Math.min(g, cols.length)]
       const cw = edges[Math.min(g + span, cols.length)] - cx
       const pad = cell.pad.map((v) => v * PX) as [number, number, number, number]
