@@ -1,18 +1,37 @@
 import { normalize, type ZipArchive } from './zip'
 
+// slicing-by-8 (Kounavis and Berry): t[k * 256 + n] is the CRC of the byte n followed by k zero bytes, which takes
+// the CRC eight bytes a step instead of one, about four times as fast
 const CRC_TABLE = (() => {
-  const t = new Uint32Array(256)
+  const t = new Uint32Array(256 * 8)
   for (let n = 0; n < 256; n++) {
     let c = n
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
     t[n] = c >>> 0
   }
+  for (let k = 256; k < 2048; k += 256) for (let n = 0; n < 256; n++) t[k + n] = (t[k - 256 + n] >>> 8) ^ t[t[k - 256 + n] & 0xff]
   return t
 })()
 
+/** the CRC-32 of ZIP, PNG and gzip of `data`, going on from `crc` (the CRC of the bytes before it) */
 export function crc32(data: Uint8Array, crc = 0): number {
-  let c = ~crc >>> 0
-  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8)
+  const t = CRC_TABLE
+  let c = ~crc
+  let i = 0
+  const n8 = data.length - 7
+  for (; i < n8; i += 8) {
+    const a = c ^ (data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24))
+    c =
+      t[1792 + (a & 0xff)] ^
+      t[1536 + ((a >>> 8) & 0xff)] ^
+      t[1280 + ((a >>> 16) & 0xff)] ^
+      t[1024 + (a >>> 24)] ^
+      t[768 + data[i + 4]] ^
+      t[512 + data[i + 5]] ^
+      t[256 + data[i + 6]] ^
+      t[data[i + 7]]
+  }
+  for (; i < data.length; i++) c = t[(c ^ data[i]) & 0xff] ^ (c >>> 8)
   return ~c >>> 0
 }
 
@@ -27,30 +46,73 @@ interface Deflated {
   csize: number
 }
 
-/** Deflates (raw) a stream while computing CRC32 and sizes. */
+/**
+ * Deflates (raw, as a ZIP entry holds it) a stream, with its CRC-32 and sizes. The stream is packed as gzip, whose
+ * trailer carries the CRC-32 the runtime's zlib computed natively: there is no CRC pass over the bytes in JavaScript.
+ * Without its header and trailer, gzip data is the raw deflate data (RFC 1952).
+ */
 async function deflate(input: ReadableStream<Uint8Array>): Promise<Deflated> {
-  let crc = 0
   let size = 0
   const counted = input.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, ctrl) {
-        crc = crc32(chunk, crc)
         size += chunk.length
         ctrl.enqueue(chunk)
       },
     }),
   )
-  const out = counted.pipeThrough(new CompressionStream('deflate-raw') as unknown as TransformStream<Uint8Array, Uint8Array>)
+  const out = counted.pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
   const reader = out.getReader()
   const chunks: Uint8Array[] = []
-  let csize = 0
+  let total = 0
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
     chunks.push(value)
-    csize += value.length
+    total += value.length
   }
-  return { chunks, crc, size, csize }
+  const { start, crc, isize } = gzipMember(chunks, total)
+  // the trailer's length is the size modulo 2^32: one that differs means the trailer was not read right, nor its CRC
+  if (isize !== size >>> 0) throw new Error(`gzip trailer gives ${isize} bytes for ${size}`)
+  return { chunks: bytesOf(chunks, start, total - 8), crc, size, csize: total - 8 - start }
+}
+
+/**
+ * The gzip member `chunks` hold (`total` bytes): where its deflate data starts, after the header, and the CRC-32 and
+ * length (modulo 2^32) its trailer gives, the 8 bytes after the deflate data (RFC 1952).
+ */
+export function gzipMember(chunks: Uint8Array[], total: number): { start: number; crc: number; isize: number } {
+  let ci = 0
+  let base = 0
+  const at = (p: number): number => {
+    if (p < 0 || p >= total) throw new Error('gzip data is cut short')
+    while (p < base) base -= chunks[--ci].length
+    while (p >= base + chunks[ci].length) base += chunks[ci++].length
+    return chunks[ci][p - base]
+  }
+  if (at(0) !== 0x1f || at(1) !== 0x8b || at(2) !== 8) throw new Error('CompressionStream wrote no gzip data')
+  const flags = at(3)
+  let p = 10
+  if (flags & 4) p += 2 + (at(p) | (at(p + 1) << 8)) // FEXTRA: a length, then that many bytes
+  if (flags & 8) while (at(p++) !== 0) {} // FNAME, ended by a zero byte
+  if (flags & 16) while (at(p++) !== 0) {} // FCOMMENT, the same
+  if (flags & 2) p += 2 // FHCRC
+  if (p + 8 > total) throw new Error('gzip data is cut short')
+  const u32 = (q: number) => (at(q) | (at(q + 1) << 8) | (at(q + 2) << 16) | (at(q + 3) << 24)) >>> 0
+  return { start: p, crc: u32(total - 8), isize: u32(total - 4) }
+}
+
+/** the bytes `from` to `to` (not included) of `chunks`, as views of them */
+function bytesOf(chunks: Uint8Array[], from: number, to: number): Uint8Array[] {
+  const out: Uint8Array[] = []
+  let base = 0
+  for (const c of chunks) {
+    const s = Math.max(from - base, 0)
+    const e = Math.min(to - base, c.length)
+    if (s < e) out.push(s === 0 && e === c.length ? c : c.subarray(s, e))
+    base += c.length
+  }
+  return out
 }
 
 function toStream(d: PartData): ReadableStream<Uint8Array> {
