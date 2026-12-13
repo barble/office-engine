@@ -7,6 +7,7 @@ import type { SlideModel } from '../../../src/core/pptx/types'
 import type { SheetProgress } from '../../../src/core/xlsx/types'
 import { Engine } from '../../../src/core/worker/engine'
 import { isPdf, namedPdf } from '../../../src/core/filetype'
+import { checkTimeZone } from '../../../src/core/draw/zone'
 import { isBareBiff, isCfb, isRtf, LEGACY_KIND } from '../../../src/core/legacy'
 import { Cfb } from '../../../src/core/legacy/cfb'
 import { odfFormatOf } from '../../../src/core/legacy/odf'
@@ -86,6 +87,12 @@ export interface ConvertOptions {
   hidden?: boolean
   /** PDF output of a presentation: notes pages after the slides (`true`), or instead of them (`'only'`) */
   notes?: boolean | 'only'
+  /**
+   * PDF output of a document or a workbook: the IANA time zone its dates are written in (DATE and TIME fields, `&D`
+   * and `&T` of a header or footer): "Europe/Berlin". Default the process's own, usually UTC on a server. An unknown
+   * one fails with a `ConvertError` `unsupported`.
+   */
+  timeZone?: string
   /** gives up the conversion: the promise rejects with an `AbortError` */
   signal?: AbortSignal
 }
@@ -211,6 +218,15 @@ export function pageRanges(s: string): number[] | null {
   return out.size ? [...out].sort((x, y) => x - y) : null
 }
 
+/** a time zone asked for, by its IANA name; a request that names none the runtime knows is refused */
+export function zoneOf(name: string): string {
+  try {
+    return checkTimeZone(name)
+  } catch (e) {
+    throw new ConvertError((e as Error).message, 'unsupported')
+  }
+}
+
 const baseName = (name: string | undefined) => (name ?? '').replace(/^.*[\\/]/, '').replace(/\.[^.]*$/, '') || 'document'
 
 const GB = 1024 * 1024 * 1024
@@ -224,6 +240,7 @@ const aborted = (signal?: AbortSignal) => {
 /** Converts one file: opens it, waits until it is read whole, writes it as `to`. */
 export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: ConvertOptions = {}): Promise<Converted> {
   aborted(opts.signal)
+  const timeZone = opts.timeZone === undefined ? undefined : zoneOf(opts.timeZone)
   const maxOutput = opts.maxOutput ?? GB
   const warnings: string[] = []
   const listeners = new Set<(event: keyof Events, data: unknown) => void>()
@@ -273,7 +290,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
         await pdfFonts()
         const pages = opts.pages ?? opts.slides
         if (pages?.some((i) => !Number.isInteger(i) || i < 0)) throw new ConvertError('Pages are counted from 0', 'unsupported')
-        out = (await call('pdf', { ...(pages ? { pages } : {}), title: baseName(name) }).catch((e: unknown) => {
+        out = (await call('pdf', { ...(pages ? { pages } : {}), ...(timeZone ? { timeZone } : {}), title: baseName(name) }).catch((e: unknown) => {
           // (pages the document does not have: the request's, not the file's)
           throw e instanceof RangeError ? new ConvertError(e.message, 'unsupported') : e
         })) as Blob
@@ -292,7 +309,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
         if (Array.isArray(sheets) && info.xlsx!.sheets[sheets[0]].hidden && !opts.hidden) throw new ConvertError('The sheet asked for is hidden: ask for it with `hidden: true`', 'unsupported')
         if (sheets === 'all' && !info.xlsx!.sheets.length) throw new ConvertError('The workbook has no worksheets to print: its chart sheets are not printed', 'unsupported')
         if (sheets === 'all' && !opts.hidden && info.xlsx!.sheets.every((s) => s.hidden)) throw new ConvertError('Every sheet is hidden: ask for them with `hidden: true`', 'unsupported')
-        out = (await call('pdf', { sheets, ...(pages ? { pages } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) }).catch((e: Error) => {
+        out = (await call('pdf', { sheets, ...(pages ? { pages } : {}), ...(opts.hidden ? { hidden: true } : {}), ...(timeZone ? { timeZone } : {}), title: baseName(name) }).catch((e: Error) => {
           // pages asked for that the sheets do not have: the request's mistake
           throw /^No page \d+/.test(e.message) ? new ConvertError(e.message, 'unsupported') : e
         })) as Blob

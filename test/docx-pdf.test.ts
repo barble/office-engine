@@ -40,7 +40,7 @@ async function open(body: string, parts: DocxParts = {}) {
   return { pkg, input: await readDocx(doc), blob }
 }
 
-async function layout(body: string, parts: DocxParts = {}, now?: Date): Promise<Page[]> {
+async function layout(body: string, parts: DocxParts = {}, now?: Date, timeZone?: string): Promise<Page[]> {
   const { pkg, input } = await open(body, parts)
   const warnings: string[] = []
   return docxPages(input, {
@@ -48,6 +48,7 @@ async function layout(body: string, parts: DocxParts = {}, now?: Date): Promise<
     part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
     onWarning: (w) => warnings.push(w),
     ...(now ? { now } : {}),
+    ...(timeZone ? { timeZone } : {}),
   })
 }
 
@@ -767,6 +768,19 @@ describe('headers, footers and fields', () => {
     expect(formatDate(now, 'DATE')).toBe('3/5/2026')
     const [page] = await layout(`<w:p>${fld('DATE \\@ "yyyy-MM-dd"', '2001-01-01')}</w:p>`, {}, now)
     expect(pageText(page)).toBe('2026-03-05')
+  })
+
+  test('DATE and TIME in the time zone asked for, the process\'s own without one', async () => {
+    // 23:30 UTC on 5 March: the next morning in Tokyo, the afternoon before in Los Angeles (not yet on summer time)
+    const now = new Date(Date.UTC(2026, 2, 5, 23, 30))
+    const body = `<w:p>${fld('DATE \\@ "yyyy-MM-dd HH:mm dddd"', 'cached')}</w:p>`
+    expect(pageText((await layout(body, {}, now, 'UTC'))[0])).toBe('2026-03-05 23:30 Thursday')
+    expect(pageText((await layout(body, {}, now, 'Asia/Tokyo'))[0])).toBe('2026-03-06 08:30 Friday')
+    expect(pageText((await layout(body, {}, now, 'America/Los_Angeles'))[0])).toBe('2026-03-05 15:30 Thursday')
+    // without one: the machine's own, as before
+    expect(pageText((await layout(body, {}, now))[0])).toBe(formatDate(now, 'DATE \\@ "yyyy-MM-dd HH:mm dddd"') ?? '')
+    // a zone nobody knows is the request's mistake
+    await expect(layout(body, {}, now, 'Mars/Olympus')).rejects.toThrow(/Unknown time zone/)
   })
 })
 

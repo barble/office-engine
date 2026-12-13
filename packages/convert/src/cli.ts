@@ -5,7 +5,7 @@ import { availableParallelism } from 'node:os'
 import { basename, delimiter, dirname, extname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import pkg from '../package.json' with { type: 'json' }
-import { pageRanges, targetOf, type Target } from './convert'
+import { pageRanges, targetOf, zoneOf, type Target } from './convert'
 import { findFonts, systemFontDirs } from './fonts'
 import { Converter } from './pool'
 import { createHandler } from './server'
@@ -31,6 +31,7 @@ Options:
       --hidden          PDF: hidden slides or sheets too
       --notes           PDF: notes pages after the slides
       --notes-only      PDF: notes pages instead of the slides
+      --time-zone <tz>  PDF: the IANA time zone dates are written in, as Europe/Berlin (default: this machine's)
       --fonts <path>    PDF: a font file or folder to set text in, before the system's (again for more)
       --no-system-fonts PDF: only the fonts of --fonts
   -f, --force           overwrite files that exist
@@ -76,6 +77,7 @@ const { values: o, positionals } = (() => {
         hidden: { type: 'boolean' },
         notes: { type: 'boolean' },
         'notes-only': { type: 'boolean' },
+        'time-zone': { type: 'string' },
         fonts: { type: 'string', multiple: true },
         'no-system-fonts': { type: 'boolean' },
         host: { type: 'string' },
@@ -149,6 +151,14 @@ async function convertFiles() {
   const maxBytes = num(o['max-size'], undefined, 100, '--max-size') * 1024 * 1024
   const tooBig = () => new Error(`larger than ${maxBytes / 1024 / 1024} MB (--max-size)`)
   // (no byte budget: as many files are read as there are threads, each within --max-size)
+  let timeZone: string | undefined
+  if (o['time-zone']) {
+    try {
+      timeZone = zoneOf(o['time-zone'])
+    } catch (e) {
+      fail(`--time-zone: ${(e as Error).message}`)
+    }
+  }
   const slides = o.slides !== undefined ? (pageRanges(o.slides) ?? fail(`--slides “${o.slides}” is not a list of pages such as 1-3,5`)) : undefined
   // (the font folders are read when a PDF is first asked for)
   const converter = new Converter({ workers: Math.min(inputs.length, num(o.jobs, undefined, 0, '--jobs') || availableParallelism()), timeout: num(o.timeout, undefined, 120, '--timeout') * 1000, bytes: Infinity, fonts: () => findFonts(fontDirs()) })
@@ -172,7 +182,7 @@ async function convertFiles() {
     if (!stdin && statSync(input).size > maxBytes) throw tooBig()
     // (read up to the limit whatever the size said: a pipe or a device has none)
     const data = await readAtMost(stdin ? process.stdin : createReadStream(input), maxBytes, tooBig)
-    const r = await converter.convert(data, { ...(to ? { to } : {}), name: stdin ? (o.name ?? 'document') : basename(input), ...(o.sheet !== undefined ? { sheet: o.sheet } : {}), ...(o.encoding ? { encoding: o.encoding } : {}), ...(slides ? { slides } : {}), ...(o.hidden ? { hidden: true } : {}), ...(o['notes-only'] ? { notes: 'only' as const } : o.notes ? { notes: true } : {}) })
+    const r = await converter.convert(data, { ...(to ? { to } : {}), name: stdin ? (o.name ?? 'document') : basename(input), ...(o.sheet !== undefined ? { sheet: o.sheet } : {}), ...(o.encoding ? { encoding: o.encoding } : {}), ...(slides ? { slides } : {}), ...(o.hidden ? { hidden: true } : {}), ...(o['notes-only'] ? { notes: 'only' as const } : o.notes ? { notes: true } : {}), ...(timeZone ? { timeZone } : {}) })
     for (const w of r.warnings) process.stderr.write(`${input}: ${w}\n`)
     if (out === '-') {
       await new Promise<void>((done, failed) => process.stdout.write(r.data, (e) => (e ? failed(e) : done())))

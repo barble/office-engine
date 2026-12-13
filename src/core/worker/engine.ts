@@ -32,6 +32,7 @@ import { checkedComment, type CommentStore } from '../comments'
 import { notesPage, slidePage, slideShare, type SlideShare } from '../pptx/draw'
 import { writePdf, type PdfOptions } from '../pdf/writer'
 import { docxPages, pickPages, readDocx } from '../docx/layout'
+import { checkTimeZone } from '../draw/zone'
 import { pageToSvg } from '../draw/svg'
 import { toPortable } from '../draw/portable'
 import type { DrawItem } from '../draw/types'
@@ -392,9 +393,10 @@ export class Engine {
   }
 
   /** how the pages of a sheet are drawn: in the font files of `fonts.set`, their pictures read from the package */
-  private sheetDrawOptions(): SheetDrawOptions {
+  private sheetDrawOptions(timeZone?: string): SheetDrawOptions {
     const pkg = this.need(this.pkg)
     return {
+      ...(timeZone ? { timeZone } : {}),
       fonts: this.fonts,
       part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
       onWarning: (text) => this.warn(text),
@@ -419,7 +421,7 @@ export class Engine {
       for (const p of opts.pages) if (!Number.isInteger(p) || p < 0) throw new Error(`No page ${p}: pages are counted from 0`)
     }
     const wanted = opts.pages ? new Set(opts.pages) : undefined
-    const { pages, count } = await workbookPages(wb, [...new Set(which)], this.sheetDrawOptions(), wanted ? (i) => wanted.has(i) : undefined)
+    const { pages, count } = await workbookPages(wb, [...new Set(which)], this.sheetDrawOptions(opts.timeZone), wanted ? (i) => wanted.has(i) : undefined)
     if (wanted) for (const p of wanted) if (p >= count) throw new Error(`No page ${p + 1}: the sheets are printed on ${count}`)
     // nothing to print (empty sheets): one empty page, as a printer gives
     if (!count) {
@@ -434,6 +436,8 @@ export class Engine {
    * their notes pages, links between slides as links between pages
    */
   private async pages(opts: PdfExport): Promise<Page[]> {
+    // (a zone the runtime does not know is the request's mistake, whatever the file is)
+    if (opts.timeZone !== undefined) opts = { ...opts, timeZone: checkTimeZone(opts.timeZone) }
     if (this.docx) return this.documentPages(opts)
     if (this.xlsx) return this.sheetPages(this.xlsx, opts)
     const pres = this.pptx
@@ -481,6 +485,7 @@ export class Engine {
       fonts: this.fonts,
       part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
       onWarning: (text) => this.warn(text),
+      ...(opts.timeZone ? { timeZone: opts.timeZone } : {}),
     })
     // (pages the document does not have are the request's mistake: a RangeError)
     for (const i of opts.pages ?? []) if (!all[i]) throw new RangeError(`No page ${i + 1}: the document has ${all.length}`)

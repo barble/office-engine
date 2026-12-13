@@ -10,8 +10,9 @@ import { cssFont } from '../fonts'
 import { sniffImage } from '../draw/image'
 import { multiply, parseColor, rectPath, scale as scaleM, translate } from '../draw/path'
 import { svgItems } from '../draw/svg-in'
+import { checkTimeZone } from '../draw/zone'
 import { layoutParagraphs, textLine, type ParaSpec, type RunStyle } from '../draw/text'
-import type { DrawItem, ImageData, Matrix, Page, Rgba, StrokeStyle } from '../draw/types'
+import type { DrawItem, ImageData, Matrix, Page, Rgba, Seg, StrokeStyle } from '../draw/types'
 import { gradient } from '../pptx/draw'
 import { renderChart } from './chart-svg'
 import { readSheetDrawings, type SheetDrawing } from './drawings'
@@ -34,8 +35,12 @@ export interface SheetDrawOptions {
   date?: Date
   /** the BCP 47 tag `&D` and `&T` are written in (default en-US) */
   locale?: string
+  /** the IANA time zone `&D` and `&T` are written in (default the process's own); `checkTimeZone` has passed it */
+  timeZone?: string
   /** the drawing items the pages written may hold together (default `MAX_ITEMS`) */
   maxItems?: number
+  /** the drawing items one page's cells may hold (default `MAX_PAGE_ITEMS`) */
+  maxPageItems?: number
 }
 
 /** pages a workbook is printed on, at most: a sheet of a million rows would make tens of thousands */
@@ -52,6 +57,15 @@ export const MAX_PAGES = 10_000
  * cells all drawn on), about 1.5 GB at worst. An ordinary page weighs some 740: about 4,000 pages of them pass.
  */
 export const MAX_ITEMS = 3_000_000
+
+/**
+ * Drawing items the cells of one page hold, at most (the budget above cannot cut inside a page: one page of 1 px
+ * cells, each with a fill, a border and text, holds millions). A page that stays legible has some thousand cells: at
+ * 6 pt text (8 px high) in cells 20 px wide, a sheet of paper holds about 3,600; a cell with a fill, four borders and
+ * text is 12 items at most, so 100,000 items are some 8,000 such cells, twice as many as a legible page has, and 135
+ * times an ordinary page (740). Past it the cells left are not drawn, with a warning.
+ */
+export const MAX_PAGE_ITEMS = 100_000
 
 /** the items of a page, as `MAX_ITEMS` counts them */
 function weigh(items: DrawItem[]): number {
@@ -150,6 +164,50 @@ class MergeSweep {
   }
 }
 
+/**
+ * The merged cells of a sheet by the rows they cover, built once: a page asks for those over its rows and looks at no
+ * others. The merges sorted by their first row, and over them a tree of the greatest last row of each part: a part
+ * that reaches no row asked for is skipped whole.
+ */
+export class MergeIndex {
+  private sorted: { m: Merge; at: number }[]
+  private last: Int32Array
+  private size = 1
+
+  constructor(merges: Merge[]) {
+    this.sorted = merges.map((m, at) => ({ m, at })).sort((a, b) => a.m.r0 - b.m.r0)
+    while (this.size < this.sorted.length) this.size *= 2
+    this.last = new Int32Array(2 * this.size).fill(-1)
+    this.sorted.forEach((e, i) => (this.last[this.size + i] = e.m.r1))
+    for (let i = this.size - 1; i >= 1; i--) this.last[i] = Math.max(this.last[2 * i], this.last[2 * i + 1])
+  }
+
+  /** the merges with a row in [a, b], in the order the sheet lists them */
+  over(a: number, b: number): Merge[] {
+    // (those that start after b are the end of the sorted list)
+    let lo = 0
+    let hi = this.sorted.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (this.sorted[mid].m.r0 <= b) lo = mid + 1
+      else hi = mid
+    }
+    const found: { m: Merge; at: number }[] = []
+    const walk = (node: number, from: number, to: number) => {
+      if (from >= lo || this.last[node] < a) return
+      if (to - from === 1) {
+        found.push(this.sorted[from])
+        return
+      }
+      const half = (from + to) >> 1
+      walk(2 * node, from, half)
+      walk(2 * node + 1, half, to)
+    }
+    if (lo > 0) walk(1, 0, this.size)
+    return found.sort((x, y) => x.at - y.at).map((e) => e.m)
+  }
+}
+
 interface Border {
   w: number
   style: string
@@ -192,6 +250,12 @@ export interface SheetPlan {
   cut?: boolean
 }
 
+/** what the cells of a page may still hold, shared by the blocks of the page; `cut`: some were left out */
+interface PageRoom {
+  left: number
+  cut: boolean
+}
+
 /** what a page's header or footer fills in: its number, the number of pages, the first page of its sheet or not */
 interface PageNumbers {
   number: number
@@ -205,6 +269,8 @@ interface PageNumbers {
  * from 0); the numbers stay those of all.
  */
 export async function workbookPages(wb: XlsxWorkbook, sheets: number[], opts: SheetDrawOptions, only?: (index: number) => boolean): Promise<{ pages: Page[]; count: number }> {
+  // (a zone that is not one is the request's mistake, told before any page is drawn)
+  if (opts.timeZone !== undefined) checkTimeZone(opts.timeZone)
   const drawers: SheetDrawer[] = []
   const budget = Math.max(1, opts.maxItems ?? MAX_ITEMS)
   let count = 0
@@ -221,6 +287,8 @@ export async function workbookPages(wb: XlsxWorkbook, sheets: number[], opts: Sh
     drawers.push(d)
   }
   const pages: Page[] = []
+  // (the drawer of each page: a cut tells the pages that count the pages how many there are)
+  const owner: SheetDrawer[] = []
   let index = 0
   let number = 1
   let held = 0
@@ -232,6 +300,8 @@ export async function workbookPages(wb: XlsxWorkbook, sheets: number[], opts: Sh
       // is kept; the ones after it are not drawn, nor are the sheets after them, as at the page cap)
       if (held >= budget) {
         opts.onWarning?.(`Only the first ${index} pages are written: drawing more would take too much memory`)
+        // (the pages kept say "of 3" when three are written, not the number planned: only a header or footer with &N is drawn again)
+        for (let k = 0; k < pages.length; k++) await owner[k].renumber(pages[k], index)
         for (const x of drawers) x.release()
         return { pages, count: index }
       }
@@ -239,6 +309,7 @@ export async function workbookPages(wb: XlsxWorkbook, sheets: number[], opts: Sh
       if (i === 0) page.title = d.plan.name
       held += weigh(page.items)
       pages.push(page)
+      owner.push(d)
     }
     d.release()
   }
@@ -256,6 +327,7 @@ export class SheetDrawer {
   private colStyles = new Map<number, number>()
   private rowCache = new Map<number, Row>()
   private merges: Merge[]
+  private mergeIdx?: MergeIndex
   private drawings: SheetDrawing[] = []
   private drawn = new Map<SheetDrawing, Promise<DrawItem[]>>()
   private images = new Map<string, Promise<ImageData | null>>()
@@ -263,6 +335,10 @@ export class SheetDrawer {
   /** the headers and footers read, by their text, and the parts of them laid out that no page number changes */
   private hf = new Map<string, { parts: HfParts; laid: Map<string, { items: DrawItem[]; height: number }> }>()
   private hfCut = false
+  /** the pages whose header or footer names the number of pages (`&N`): where it starts in them, and what it was drawn with */
+  private counting = new WeakMap<Page, { at: number; num: PageNumbers }>()
+  private usedTotal = false
+  private pageCut = false
 
   private constructor(
     private wb: XlsxWorkbook,
@@ -333,6 +409,11 @@ export class SheetDrawer {
 
   private warn(text: string) {
     this.opts.onWarning?.(text)
+  }
+
+  /** the merged cells with a row in [a, b] (indexed on the first ask) */
+  private mergesOver(a: number, b: number): Merge[] {
+    return (this.mergeIdx ??= new MergeIndex(this.merges)).over(a, b)
   }
 
   /** the rows read for the pages drawn so far are let go */
@@ -662,20 +743,22 @@ export class SheetDrawer {
     const oy = m.top + (setup.vCenter ? Math.max(0, (roomH - H * s) / 2) : 0)
 
     // rows the page reads: its own, the repeated ones, and the first rows of the merged cells over them
-    const need: [number, number][] = [[p.body.r0, p.body.r1]]
-    if (tr) need.push(tr)
-    for (const mg of this.merges) if (mg.r0 < p.body.r0 && mg.r1 >= p.body.r0) need.push([mg.r0, mg.r0])
+    // (and the row beside each, whose borders are the same edges as the ones of the page's first and last rows)
+    const need: [number, number][] = [[p.body.r0 - 1, Math.min(MAX_ROWS - 1, p.body.r1 + 1)]]
+    if (tr) need.push([tr[0] - 1, Math.min(MAX_ROWS - 1, tr[1] + 1)])
+    for (const mg of this.mergesOver(p.body.r0, p.body.r0)) if (mg.r0 < p.body.r0) need.push([mg.r0, mg.r0])
     // (the rows of the pages before are let go: a long sheet is not held whole)
     if (this.rowCache.size > MAX_CACHED_ROWS) this.rowCache.clear()
     for (const [a, b] of need) await this.load(a, b)
 
     const spill: [number, number] = [p.area.c0, p.area.c1]
     const items: DrawItem[] = []
+    const room: PageRoom = { left: Math.max(1, this.opts.maxPageItems ?? MAX_PAGE_ITEMS), cut: false }
     const block = async (rows: [number, number], cols: [number, number], x: number, y: number, body: boolean) => {
       const w = this.span(this.colAxis, cols[0], cols[1])
       const h = this.span(this.rowAxis, rows[0], rows[1])
       if (w <= 0 || h <= 0) return
-      const inner = await this.region({ r0: rows[0], r1: rows[1], c0: cols[0], c1: cols[1] }, spill, setup.gridLines)
+      const inner = await this.region({ r0: rows[0], r1: rows[1], c0: cols[0], c1: cols[1] }, spill, setup.gridLines, room)
       if (body) inner.push(...(await this.drawingsIn({ r0: rows[0], r1: rows[1], c0: cols[0], c1: cols[1] })))
       items.push({ t: 'group', transform: translate(x, y), clip: rectPath(0, 0, w, h), items: inner })
     }
@@ -687,10 +770,26 @@ export class SheetDrawer {
     await block([p.body.r0, p.body.r1], [p.body.c0, p.body.c1], bx, by, true)
     if (setup.headings) items.push(...(await this.headings(p, headW, headH)))
 
+    if (room.cut && !this.pageCut) {
+      this.pageCut = true
+      this.warn(`A page of ${this.plan.name} holds more than ${this.opts.maxPageItems ?? MAX_PAGE_ITEMS} drawing items: the cells past them are left out`)
+    }
     const page: DrawItem[] = [{ t: 'path', d: rectPath(0, 0, pw, ph), fill: { t: 'color', color: { r: 255, g: 255, b: 255, a: 1 } } }]
     page.push({ t: 'group', transform: multiply(scaleM(s), translate(ox, oy)), items })
+    const at = page.length
+    this.usedTotal = false
     page.push(...(await this.headerFooter(num, pw, ph)))
-    return { w: pw, h: ph, items: page }
+    const written: Page = { w: pw, h: ph, items: page }
+    if (this.usedTotal) this.counting.set(written, { at, num })
+    return written
+  }
+
+  /** a page drawn with the number of pages planned, its header and footer drawn again for the number written (`&N`) */
+  async renumber(page: Page, total: number): Promise<void> {
+    const was = this.counting.get(page)
+    if (!was) return
+    page.items.length = was.at
+    page.items.push(...(await this.headerFooter({ ...was.num, total }, page.w, page.h)))
   }
 
   /** the column letters over the page's cells and the row numbers left of them, in boxes */
@@ -729,7 +828,7 @@ export class SheetDrawer {
    * The cells of `b` drawn with (0, 0) at the top left of its first cell: fills, gridlines (`grid`), text, borders.
    * Text of a cell beside it in columns `spill` that runs over its cells is drawn too.
    */
-  private async region(b: Band, spill: [number, number], grid: boolean): Promise<DrawItem[]> {
+  private async region(b: Band, spill: [number, number], grid: boolean, room: PageRoom): Promise<DrawItem[]> {
     const x0 = this.colAxis.pos(b.c0)
     const y0 = this.rowAxis.pos(b.r0)
     const X = (c: number) => this.colAxis.pos(c) - x0
@@ -742,8 +841,8 @@ export class SheetDrawer {
     const covered = new Map<number, Merge>()
     const anchors: Merge[] = []
     // the merged cells over the region, and those beside it, which stop text running over it
-    for (const m of this.merges) {
-      if (m.r1 < b.r0 || m.r0 > b.r1 || m.c1 < b.c0 - SPILL_COLS || m.c0 > b.c1 + SPILL_COLS) continue
+    for (const m of this.mergesOver(b.r0, b.r1)) {
+      if (m.c1 < b.c0 - SPILL_COLS || m.c0 > b.c1 + SPILL_COLS) continue
       if (m.c1 >= b.c0 && m.c0 <= b.c1) anchors.push(m)
       for (let r = Math.max(m.r0, b.r0); r <= Math.min(m.r1, b.r1); r++) for (let c = Math.max(m.c0, b.c0 - SPILL_COLS); c <= Math.min(m.c1, b.c1 + SPILL_COLS); c++) covered.set(key(r, c), m)
     }
@@ -753,9 +852,59 @@ export class SheetDrawer {
     }
     /** vertical gridlines a text runs over, by row: the x of each */
     const hiddenLines = new Map<number, Set<number>>()
+    /** the columns of each row with a fill of their own, found once a row has tilted text */
+    const filledAt = new Map<number, number[]>()
+    // the items drawn so far, as `MAX_PAGE_ITEMS` counts them: past the room the page has, the cells left are not drawn
+    let spent = 0
+    let nf = 0
+    let nb = 0
+    let nt = 0
+    const over = (): boolean => {
+      spent += fills.length - nf + (borders.length - nb) + weigh(texts.slice(nt))
+      nf = fills.length
+      nb = borders.length
+      nt = texts.length
+      if (spent < room.left) return false
+      room.cut = true
+      return true
+    }
+
+    type Side = 'borderTop' | 'borderBottom' | 'borderLeft' | 'borderRight'
+    /** the border a place gives to one side: its own, and for the edge of a merged cell the first cell's where it has none */
+    const given = (r: number, c: number, side: Side): Border | undefined => {
+      const rr = r >= 0 && c >= 0 ? this.rowCache.get(r) : undefined
+      if (!rr) return undefined
+      const own = parseBorder(this.styles[styleAt(c, rr)]?.[side])
+      const m = covered.get(key(r, c))
+      if (!m) return own
+      const outward = side === 'borderLeft' ? c === m.c0 : side === 'borderRight' ? c === m.c1 : side === 'borderTop' ? r === m.r0 : r === m.r1
+      if (!outward) return undefined
+      const first = this.rowCache.get(m.r0)
+      return own ?? parseBorder(first ? this.styles[styleAt(m.c0, first)]?.[side] : undefined)
+    }
+    // the shown column (row) before and after one: a hidden one has no edge
+    const before = (axis: SizeAxis, i: number) => {
+      for (i--; i >= 0 && axis.size(i) === 0; i--);
+      return i
+    }
+    const after = (axis: SizeAxis, i: number, max: number) => {
+      for (i++; i < max && axis.size(i) === 0; i++);
+      return i
+    }
+    /**
+     * The border drawn on an edge two places share, each giving its own: the heavier one (`stronger`), the right or
+     * lower place's when they weigh the same. The grid does not choose: each cell has its borders inside its own box,
+     * side by side, so Excel's rule is used, and one line is drawn. `first`: the place left of / above the edge.
+     */
+    const shared = (mine: Border | undefined, other: Border | undefined, first: boolean): Border | undefined => {
+      if (!mine || !other) return mine
+      const d = strength(mine) - strength(other)
+      return d > 0 || (d === 0 && !first) ? mine : undefined
+    }
 
     // merged cells: their first cell's fill and text over the whole of them, borders around them
     for (const m of anchors) {
+      if (over()) break
       const row = this.row(m.r0)
       const cell = row.cells.get(m.c0)
       const si = styleAt(m.c0, row)
@@ -768,27 +917,34 @@ export class SheetDrawer {
       fills.push(...this.fill(css, x, y, w, h))
       if (cell && cell[1] !== '') texts.push(...(await this.cellText(cell, css, x, y, w, h, null)).items)
       // the edges of a merged cell: each place along an edge gives its own border, the first cell's stands in for the others
-      const sideOf = (r: number, c: number, side: 'borderTop' | 'borderBottom' | 'borderLeft' | 'borderRight') => {
+      const sideOf = (r: number, c: number, side: Side) => {
         const rr = this.rowCache.get(r)
         const css2 = rr ? this.styles[styleAt(c, rr)] : undefined
         return parseBorder(css2?.[side]) ?? parseBorder(css[side])
       }
+      const above = before(this.rowAxis, m.r0)
+      const below = after(this.rowAxis, m.r1, MAX_ROWS)
+      const left = before(this.colAxis, m.c0)
+      const right = after(this.colAxis, m.c1, MAX_COL)
       for (const c of this.colAxis.shown(Math.max(m.c0, b.c0 - 1), Math.min(m.c1, b.c1 + 1))) {
-        this.edge(borders, sideOf(m.r0, c, 'borderTop'), X(c), y, X(c + 1), y)
-        this.edge(borders, sideOf(m.r1, c, 'borderBottom'), X(c), y + h, X(c + 1), y + h)
+        this.edge(borders, shared(sideOf(m.r0, c, 'borderTop'), given(above, c, 'borderBottom'), false), X(c), y, X(c + 1), y)
+        this.edge(borders, shared(sideOf(m.r1, c, 'borderBottom'), given(below, c, 'borderTop'), true), X(c), y + h, X(c + 1), y + h)
       }
       for (const r of this.rowAxis.shown(Math.max(m.r0, b.r0), Math.min(m.r1, b.r1))) {
-        this.edge(borders, sideOf(r, m.c0, 'borderLeft'), x, Y(r), x, Y(r + 1))
-        this.edge(borders, sideOf(r, m.c1, 'borderRight'), x + w, Y(r), x + w, Y(r + 1))
+        this.edge(borders, shared(sideOf(r, m.c0, 'borderLeft'), given(r, left, 'borderRight'), false), x, Y(r), x, Y(r + 1))
+        this.edge(borders, shared(sideOf(r, m.c1, 'borderRight'), given(r, right, 'borderLeft'), true), x + w, Y(r), x + w, Y(r + 1))
       }
       borders.push(...this.diagonals(css, x, y, w, h))
     }
 
-    for (const r of this.rowAxis.shown(b.r0, b.r1)) {
+    rows: for (const r of this.rowAxis.shown(b.r0, b.r1)) {
       const row = this.row(r)
       const y = Y(r)
       const h = this.rowAxis.size(r)
+      const above = before(this.rowAxis, r)
+      const below = after(this.rowAxis, r, MAX_ROWS)
       for (const c of this.colAxis.shown(b.c0, b.c1)) {
+        if (over()) break rows
         if (covered.has(key(r, c))) continue
         const si = styleAt(c, row)
         const css = this.styles[si]
@@ -796,10 +952,15 @@ export class SheetDrawer {
         const x = X(c)
         const w = this.colAxis.size(c)
         fills.push(...this.fill(css, x, y, w, h))
-        this.edge(borders, parseBorder(css.borderTop), x, y, x + w, y)
-        this.edge(borders, parseBorder(css.borderBottom), x, y + h, x + w, y + h)
-        this.edge(borders, parseBorder(css.borderLeft), x, y, x, y + h)
-        this.edge(borders, parseBorder(css.borderRight), x + w, y, x + w, y + h)
+        // (what a neighbour gives is looked for only where the cell has a border to give)
+        const side = (v: string | number | undefined, at: () => Border | undefined, first: boolean) => {
+          const own = parseBorder(v)
+          return own ? shared(own, at(), first) : undefined
+        }
+        this.edge(borders, side(css.borderTop, () => given(above, c, 'borderBottom'), false), x, y, x + w, y)
+        this.edge(borders, side(css.borderBottom, () => given(below, c, 'borderTop'), true), x, y + h, x + w, y + h)
+        this.edge(borders, side(css.borderLeft, () => given(r, before(this.colAxis, c), 'borderRight'), false), x, y, x, y + h)
+        this.edge(borders, side(css.borderRight, () => given(r, after(this.colAxis, c, MAX_COL), 'borderLeft'), true), x + w, y, x + w, y + h)
         borders.push(...this.diagonals(css, x, y, w, h))
       }
       // the row's text: its cells in the region, and those beside it that run over it
@@ -808,6 +969,7 @@ export class SheetDrawer {
       const hi = Math.max(b.c1, Math.min(spill[1], b.c1 + SPILL_COLS))
       const filled = row.filled.filter((c) => c >= lo && c <= hi && !covered.has(key(r, c)))
       for (let k = 0; k < filled.length; k++) {
+        if (over()) break rows
         const c = filled[k]
         const cell = row.cells.get(c)!
         const w = this.colAxis.size(c)
@@ -823,7 +985,17 @@ export class SheetDrawer {
         const own = c >= b.c0 && c <= b.c1
         // a cell off the region matters only when its text can reach it
         if (!own && (c < b.c0 ? right < b.c0 : left > b.c1)) continue
-        const { items, reach } = await this.cellText(cell, css, X(c), y, w, h, { x0: X(left), x1: X(right + 1) })
+        // (tilted text runs on over the cells to the right, but not over one with a fill: the grid draws it after)
+        const covers = (): [number, number][] => {
+          let cols = filledAt.get(r)
+          if (!cols) {
+            cols = []
+            for (const cc of this.colAxis.shown(b.c0, b.c1)) if (this.styles[row.cells.get(cc)?.[2] ?? -1]?.background !== undefined && !covered.has(key(r, cc))) cols.push(cc)
+            filledAt.set(r, cols)
+          }
+          return cols.filter((cc) => cc > c).map((cc) => [X(cc), X(cc + 1)])
+        }
+        const { items, reach } = await this.cellText(cell, css, X(c), y, w, h, { x0: X(left), x1: X(right + 1) }, covers)
         texts.push(...items)
         if (grid && reach) {
           let set = hiddenLines.get(r)
@@ -833,7 +1005,8 @@ export class SheetDrawer {
       }
     }
 
-    if (grid) {
+    // (a page cut at the room it has draws no gridlines: the cells they would run along are not drawn)
+    if (grid && !room.cut) {
       const stroke: StrokeStyle = { paint: { t: 'color', color: GRID }, width: 0.75 }
       const seg = (x0: number, y0: number, x1: number, y1: number) => lines.push({ t: 'path', d: [{ k: 'M', x: x0, y: y0 }, { k: 'L', x: x1, y: y1 }], stroke })
       // a gridline is drawn in as few pieces as it has runs: the pieces that meet end to end (the cells of a column
@@ -876,6 +1049,7 @@ export class SheetDrawer {
       for (const [at, run] of down) seg(at, run[0], at, run[1])
       for (const [at, run] of across) seg(run[0], at, run[1], at)
     }
+    room.left -= spent
     return [...fills, ...lines, ...texts, ...borders]
   }
 
@@ -984,7 +1158,7 @@ export class SheetDrawer {
    * A cell's text in its box (x, y, w, h): aligned, wrapped, shrunk or turned as its format says, clipped to the cell,
    * or to the empty cells around it it may run over (`run`): then `reach` is how far it goes.
    */
-  private async cellText(cell: CellOut, css: CellCss, x: number, y: number, w: number, h: number, run: { x0: number; x1: number } | null): Promise<{ items: DrawItem[]; reach?: [number, number] }> {
+  private async cellText(cell: CellOut, css: CellCss, x: number, y: number, w: number, h: number, run: { x0: number; x1: number } | null, covers?: () => [number, number][]): Promise<{ items: DrawItem[]; reach?: [number, number] }> {
     const [, raw, , kind, color, runs] = cell
     if (!raw) return { items: [] }
     const style = this.runStyle(css, color)
@@ -1042,9 +1216,20 @@ export class SheetDrawer {
       const bh = Math.max(...pts.map((p) => p[1])) - minY
       const bx = align === 'right' ? w - padR - bw : align === 'center' ? (w - bw) / 2 : padL
       const m: Matrix = [cos, -sin, sin, cos, x + bx - minX, y + top(bh) - minY]
-      // tilted text runs out to the right, over the cells beside it, not up or down
-      const tilt = Math.abs(rot) < 90 && align === 'left'
-      return { items: [clipped([{ t: 'group', transform: m, items: out.items }], x, tilt ? x + w + 4000 : x + w)] }
+      // tilted text runs out to the right, over the cells beside it, not up or down: as the grid does for a text that is
+      // not wrapped and starts at the left (its clip is 4,000 px wider than the cell). The cells with a fill that come
+      // after it in the grid's order paint over it: it is not drawn there.
+      const tilt = Math.abs(rot) < 90 && (align === 'left' || align === 'justify') && !wrap
+      const turned: DrawItem = { t: 'group', transform: m, items: out.items }
+      if (!tilt) return { items: [clipped([turned], x, x + w)] }
+      const clip: Seg[] = []
+      let from = x
+      for (const [a, z] of covers?.() ?? []) {
+        if (a > from) clip.push(...rectPath(from, y, a - from, h))
+        from = Math.max(from, z)
+      }
+      clip.push(...rectPath(from, y, x + w + 4000 - from, h))
+      return { items: [{ t: 'group', clip, items: [turned] }] }
     }
     if (wrap) {
       const laid = await layoutParagraphs(this.opts.fonts, paras(1, lineAlign), inner, { wrap: true, onMissing })
@@ -1081,16 +1266,18 @@ export class SheetDrawer {
     const factor = setup.scaleHf ? s : 1
     const date = this.opts.date ?? new Date()
     const locale = this.opts.locale ?? 'en-US'
+    const timeZone = this.opts.timeZone
     const field = (r: HfRun): string => {
       switch (r.field) {
         case 'page':
           return String(num.number + (r.add ?? 0))
         case 'pages':
+          this.usedTotal = true
           return String(num.total)
         case 'date':
-          return safe(() => date.toLocaleDateString(locale), date.toISOString().slice(0, 10))
+          return safe(() => new Intl.DateTimeFormat(locale, { timeZone }).format(date), date.toISOString().slice(0, 10))
         case 'time':
-          return safe(() => date.toLocaleTimeString(locale, { hour: 'numeric', minute: '2-digit' }), date.toISOString().slice(11, 16))
+          return safe(() => new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit', timeZone }).format(date), date.toISOString().slice(11, 16))
         case 'sheet':
           return name
         case 'file':
@@ -1253,6 +1440,11 @@ export class SheetDrawer {
     if (!/^image\/(png|jpeg|gif)$/.test(image.type)) this.warn(`Pictures in ${image.type.replace(/^image\//, '').toUpperCase()} are not drawn in a PDF yet`)
     return [{ t: 'image', image, x: 0, y: 0, w, h }]
   }
+}
+
+/** how heavy a border is, for the one an edge shows: its width first, then double over single, solid over dashed over dotted */
+function strength(b: Border): number {
+  return b.w * 4 + (b.style === 'double' ? 3 : b.style === 'solid' ? 2 : b.style === 'dashed' ? 1 : 0)
 }
 
 /** `1px solid #000` as styles.ts writes a border */

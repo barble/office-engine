@@ -29,6 +29,9 @@ export const S = {
   indent: 14,
   dashed: 15,
   diag: 16,
+  thick: 17,
+  tiltWrap: 18,
+  thinRed: 19,
 } as const
 
 /** fonts, fills, borders and the cell formats of `S` */
@@ -36,12 +39,14 @@ export const STYLES =
   `${HEAD}<styleSheet xmlns="${NS}"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0.00"/></numFmts>` +
   '<fonts count="3"><font><sz val="11"/><color rgb="FF000000"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="16"/><color rgb="FF1F3864"/><name val="Calibri"/></font></fonts>' +
   '<fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF4472C4"/></patternFill></fill></fills>' +
-  '<borders count="5"><border/>' +
+  '<borders count="7"><border/>' +
   '<border><left style="thin"><color rgb="FF000000"/></left><right style="thin"><color rgb="FF000000"/></right><top style="thin"><color rgb="FF000000"/></top><bottom style="thin"><color rgb="FF000000"/></bottom></border>' +
   '<border><bottom style="double"><color rgb="FF000000"/></bottom></border>' +
   '<border><bottom style="mediumDashed"><color rgb="FFC00000"/></bottom></border>' +
-  '<border diagonalUp="1"><diagonal style="thin"><color rgb="FF000000"/></diagonal></border></borders>' +
-  '<cellXfs count="17"><xf/>' +
+  '<border diagonalUp="1"><diagonal style="thin"><color rgb="FF000000"/></diagonal></border>' +
+  '<border><left style="thick"><color rgb="FFC00000"/></left><right style="thick"><color rgb="FFC00000"/></right><top style="thick"><color rgb="FFC00000"/></top><bottom style="thick"><color rgb="FFC00000"/></bottom></border>' +
+  '<border><left style="thin"><color rgb="FFC00000"/></left><right style="thin"><color rgb="FFC00000"/></right><top style="thin"><color rgb="FFC00000"/></top><bottom style="thin"><color rgb="FFC00000"/></bottom></border></borders>' +
+  '<cellXfs count="20"><xf/>' +
   '<xf fontId="1" fillId="3" borderId="1"><alignment horizontal="center"/></xf>' +
   '<xf borderId="1"/>' +
   '<xf numFmtId="164" borderId="1"/>' +
@@ -58,6 +63,9 @@ export const STYLES =
   '<xf><alignment indent="2"/></xf>' +
   '<xf borderId="3"/>' +
   '<xf borderId="4"/>' +
+  '<xf borderId="5"/>' +
+  '<xf><alignment textRotation="45" wrapText="1"/></xf>' +
+  '<xf borderId="6"/>' +
   '</cellXfs></styleSheet>'
 
 /** a 2 × 2 RGB PNG (red, green / blue, white) */

@@ -5,6 +5,7 @@ import { gzipSync } from 'node:zlib'
 import { BusyError, convert, ConvertError, Converter, createHandler, findFonts, pageRanges, TimeoutError, withGenerics } from '../packages/convert/src/index'
 import { testFont } from './font-builder'
 import { book, rows } from './xlsx-builder'
+import { printBook, row } from './xlsx-print-builder'
 import { rowsToXlsx } from '../src/core/convert'
 import { Engine } from '../src/core/worker/engine'
 import { ZipArchive } from '../src/core/zip'
@@ -330,6 +331,42 @@ describe('PDF', () => {
     for (const f of ['sample.xls', 'sample.ods', 'sample.csv']) expect(pages((await convert(S(f), { to: 'pdf', name: f, fonts })).data)).toBeGreaterThan(0)
   })
 
+  test('the time zone dates are written in: a workbook\'s header, the request\'s mistake when it is not a zone', async () => {
+    const hf = '<headerFooter><oddHeader>&amp;T</oddHeader></headerFooter>'
+    const wb = await printBook({ sheets: [{ name: 'A', rows: row(1, ['x']), tail: hf }] })
+    const bytes = new Uint8Array(await wb.arrayBuffer())
+    const header = async (timeZone?: string) => {
+      const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
+      const r = await convert(bytes, { name: 'a.xlsx', to: 'pdf', fonts, ...(timeZone ? { timeZone } : {}) })
+      const doc = await pdfjs.getDocument({ data: r.data.slice(), useSystemFonts: false, isEvalSupported: false }).promise
+      const tc = await (await doc.getPage(1)).getTextContent()
+      await doc.destroy()
+      return tc.items.map((x) => ('str' in x ? x.str : '')).join('').replace(/\s/g, '')
+    }
+    const clock = (timeZone: string) => new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', timeZone }).format(new Date()).replace(/\s/g, '')
+    // two zones 25 hours apart never read the same time; each reads the clock of its own zone (a minute may turn meanwhile)
+    for (const zone of ['Pacific/Kiritimati', 'Pacific/Pago_Pago']) {
+      const before = clock(zone)
+      const shown = await header(zone)
+      expect([before, clock(zone)]).toContain(shown.replace('x', ''))
+    }
+    // a zone that is not one: refused, by the function and by the service (400, also when asked of a workbook that has no header)
+    expect(await convert(bytes, { name: 'a.xlsx', to: 'pdf', fonts, timeZone: 'Mars/Olympus' }).catch((e) => e.code)).toBe('unsupported')
+    expect(await convert(S('sample.docx'), { to: 'pdf', fonts, timeZone: '' }).catch((e) => e.code)).toBe('unsupported')
+    const handle = createHandler(new Converter({ workers: 0, fonts }))
+    const post = (file: string, data: Uint8Array, fields: Record<string, string>) => {
+      const fd = new FormData()
+      fd.append('files', new File([data as BlobPart], file))
+      for (const [k, v] of Object.entries(fields)) fd.append(k, v)
+      return handle(new Request('http://x/convert', { method: 'POST', body: fd }))
+    }
+    const bad = await post('a.xlsx', bytes, { to: 'pdf', timeZone: 'Mars/Olympus' })
+    expect(bad.status).toBe(400)
+    expect(await bad.text()).toContain('Unknown time zone')
+    expect((await post('a.xlsx', bytes, { to: 'pdf', timeZone: 'Europe/Berlin' })).status).toBe(200)
+    expect((await post('a.docx', S('sample.docx'), { to: 'pdf', timeZone: 'Asia/Tokyo' })).status).toBe(200)
+  })
+
   test('text no font file serves is set in Helvetica, and said so', async () => {
     const r = await convert(S('sample.pptx'), { to: 'pdf', fonts: [] })
     expect(latin1(r.data)).toContain('/BaseFont/Helvetica')
@@ -400,6 +437,17 @@ describe('PDF', () => {
     const pdf = new Uint8Array(readFileSync(`${dir}/deck.pdf`))
     expect(count(pdf)).toBe(2)
     expect(latin1(pdf)).toMatch(/\+Calibri/)
+  })
+
+  test('--time-zone: a zone is passed on, one that is not is a wrong command line', () => {
+    writeFileSync(`${dir}/memo.docx`, S('sample.docx'))
+    const run = (zone: string) => Bun.spawnSync(['bun', `${import.meta.dir}/../packages/convert/src/cli.ts`, '--fonts', `${dir}/calibri.ttf`, '--no-system-fonts', '--time-zone', zone, '-f', 'memo.docx', 'memo.pdf'], { cwd: dir })
+    const bad = run('Mars/Olympus')
+    expect(bad.exitCode).toBe(2)
+    expect(bad.stderr.toString()).toContain('--time-zone: Unknown time zone')
+    expect(existsSync(`${dir}/memo.pdf`)).toBe(false)
+    expect(run('Europe/Berlin').exitCode).toBe(0)
+    expect(existsSync(`${dir}/memo.pdf`)).toBe(true)
   })
 })
 
