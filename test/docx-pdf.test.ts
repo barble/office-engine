@@ -934,6 +934,23 @@ describe('headers, footers and fields', () => {
       expect(pageText(pages[0])).toContain('between')
     })
 
+    test('a header read a second time for a field it never ends numbers its list as the first time', async () => {
+      const item = (t: string) => `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>${t}</w:t></w:r></w:p>`
+      const header = (stray: string) => ({
+        files: {
+          'word/numbering.xml': wordPart('numbering', '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="720" w:hanging="720"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'),
+          'word/header1.xml': HDR('header', item('one') + item('two') + item('three') + stray),
+        },
+        rels: `<Relationship Id="rN" Type="${R}/numbering" Target="numbering.xml"/><Relationship Id="rH1" Type="${R}/header" Target="header1.xml"/>`,
+        types: '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>',
+        sectPr: `<w:headerReference w:type="default" r:id="rH1"/>${sect()}`,
+      })
+      const marks = async (stray: string) => texts((await layout(para('body'), header(stray)))[0].items).map((t) => t.text).filter((t) => /^\d+\.$/.test(t))
+      expect(await marks('')).toEqual(['1.', '2.', '3.'])
+      // (a `begin` alone: the header is read again, and its items are not numbered on from the first reading)
+      expect(await marks('<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:t>open</w:t></w:r></w:p>')).toEqual(['1.', '2.', '3.'])
+    })
+
     test('a sound file is read by the rule for sound files: a field whose instruction goes over paragraphs hides what is in it', async () => {
       const r = (inner: string) => `<w:r>${inner}</w:r>`
       const ch = (t: string) => r(`<w:fldChar w:fldCharType="${t}"/>`)

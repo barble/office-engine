@@ -264,6 +264,15 @@ export class Numbering {
     this.counters.clear()
   }
 
+  /** the counters as they stand, to be put back (`recount`) before the same paragraphs are numbered a second time */
+  counted(): Map<string, number[]> {
+    return new Map([...this.counters].map(([k, v]) => [k, v.slice()]))
+  }
+
+  recount(kept: Map<string, number[]>) {
+    this.counters = new Map([...kept].map(([k, v]) => [k, v.slice()]))
+  }
+
   /**
    * First list instance whose level 0 is a bullet / a number, without overrides. Not one whose levels number
    * headings (`heading`: whether a paragraph style is one): an item put in it took a heading's number, and moved

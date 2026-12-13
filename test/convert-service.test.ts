@@ -315,6 +315,7 @@ describe('PDF', () => {
     expect(pageRanges('1-1000000000')).toBeNull()
   })
 
+  // (four files laid out and written: 3.6 s on the test VM, past the 5 s a test has by default when the machine is busy)
   test('a workbook (also a .xls, .ods or .csv file) as a PDF: the sheets shown, or the one named; the pages asked for', async () => {
     const pages = (pdf: Uint8Array) => latin1(pdf).match(/\/Type\/Page\b/g)?.length ?? 0
     const r = await convert(S('sample.xlsx'), { to: 'pdf', name: 'sales.xlsx', fonts })
@@ -329,7 +330,7 @@ describe('PDF', () => {
     expect(await convert(S('sample.xlsx'), { to: 'pdf', fonts, slides: [all] }).catch((e) => e.code)).toBe('unsupported')
     expect(await convert(S('sample.xlsx'), { to: 'pdf', fonts, sheet: 'Nope' }).catch((e) => e.code)).toBe('unsupported')
     for (const f of ['sample.xls', 'sample.ods', 'sample.csv']) expect(pages((await convert(S(f), { to: 'pdf', name: f, fonts })).data)).toBeGreaterThan(0)
-  })
+  }, 30_000)
 
   test('the time zone dates are written in: a workbook\'s header, the request\'s mistake when it is not a zone', async () => {
     const hf = '<headerFooter><oddHeader>&amp;T</oddHeader></headerFooter>'

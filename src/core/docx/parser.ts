@@ -1392,9 +1392,18 @@ export class DocxDocument {
       conv.unfield(out)
       return { out, cut: conv.openFields.size > 0 }
     }
-    // (a part with a field it never ends is read again by the rule for those: see `ConvHooks.fieldsCut`)
-    const first = read(false)
-    return first.cut ? read(true).out : first.out
+    // (the lists of the part are numbered from where the counters stand, and leave them there: the part is read once
+    // for each layout pass, and again when it is shown or edited, and its items are the same numbers each time)
+    const lists = this.numbering.counted()
+    try {
+      // (a part with a field it never ends is read again by the rule for those: see `ConvHooks.fieldsCut`)
+      const first = read(false)
+      if (!first.cut) return first.out
+      this.numbering.recount(lists)
+      return read(true).out
+    } finally {
+      this.numbering.recount(lists)
+    }
   }
 
   /**
@@ -1424,9 +1433,13 @@ export class DocxDocument {
       for (const blocks of out.values()) conv.unfield(blocks)
       return { out, cut: conv.openFields.size > 0 }
     }
-    // (notes with a field they never end are read again by the rule for those: see `ConvHooks.fieldsCut`)
+    // (notes with a field they never end are read again by the rule for those: see `ConvHooks.fieldsCut`; their
+    // lists are numbered from where the counters stand each time, and leave them there)
+    const lists = this.numbering.counted()
     const first = read(false)
+    if (first.cut) this.numbering.recount(lists)
     const out = first.cut ? read(true).out : first.out
+    this.numbering.recount(lists)
     // (listed in the order the references stand in the text, as they are numbered: not in the file's order)
     const ordered = new Map<string, Block[]>()
     for (const id of this.noteSeq[kind].keys()) {

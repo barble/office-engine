@@ -62,10 +62,11 @@ export const MAX_ITEMS = 3_000_000
  * Drawing items the cells of one page hold, at most (the budget above cannot cut inside a page: one page of 1 px
  * cells, each with a fill, a border and text, holds millions). A page that stays legible has some thousand cells: at
  * 6 pt text (8 px high) in cells 20 px wide, a sheet of paper holds about 3,600; a cell with a fill, four borders and
- * text is 12 items at most, so 100,000 items are some 8,000 such cells, twice as many as a legible page has, and 135
- * times an ordinary page (740). Past it the cells left are not drawn, with a warning.
+ * text is 12 items at most, so 250,000 items are some 20,000 such cells, five times what a legible page has (a table
+ * of 100 × 150 cells fitted to one page is still whole), and 340 times an ordinary page (740): 100 MB of items at
+ * most. Past it the cells left are not drawn, with a warning.
  */
-export const MAX_PAGE_ITEMS = 100_000
+export const MAX_PAGE_ITEMS = 250_000
 
 /** the items of a page, as `MAX_ITEMS` counts them */
 function weigh(items: DrawItem[]): number {
@@ -270,7 +271,8 @@ interface PageNumbers {
  */
 export async function workbookPages(wb: XlsxWorkbook, sheets: number[], opts: SheetDrawOptions, only?: (index: number) => boolean): Promise<{ pages: Page[]; count: number }> {
   // (a zone that is not one is the request's mistake, told before any page is drawn)
-  if (opts.timeZone !== undefined) checkTimeZone(opts.timeZone)
+  // (the zone's name as the runtime writes it: `Intl` takes no name with spaces around it)
+  if (opts.timeZone !== undefined) opts = { ...opts, timeZone: checkTimeZone(opts.timeZone) }
   const drawers: SheetDrawer[] = []
   const budget = Math.max(1, opts.maxItems ?? MAX_ITEMS)
   let count = 0
@@ -892,6 +894,12 @@ export class SheetDrawer {
       return i
     }
     /**
+     * what the place across an edge gives it, where that place is drawn in this region too: at the region's own
+     * edge (a page break, the end of the repeated rows) the place across is on another page or in another block,
+     * and a cell draws the border it has, as Excel prints it
+     */
+    const across = (r: number, c: number, side: Side): Border | undefined => (r >= b.r0 && r <= b.r1 && c >= b.c0 && c <= b.c1 ? given(r, c, side) : undefined)
+    /**
      * The border drawn on an edge two places share, each giving its own: the heavier one (`stronger`), the right or
      * lower place's when they weigh the same. The grid does not choose: each cell has its borders inside its own box,
      * side by side, so Excel's rule is used, and one line is drawn. `first`: the place left of / above the edge.
@@ -927,12 +935,12 @@ export class SheetDrawer {
       const left = before(this.colAxis, m.c0)
       const right = after(this.colAxis, m.c1, MAX_COL)
       for (const c of this.colAxis.shown(Math.max(m.c0, b.c0 - 1), Math.min(m.c1, b.c1 + 1))) {
-        this.edge(borders, shared(sideOf(m.r0, c, 'borderTop'), given(above, c, 'borderBottom'), false), X(c), y, X(c + 1), y)
-        this.edge(borders, shared(sideOf(m.r1, c, 'borderBottom'), given(below, c, 'borderTop'), true), X(c), y + h, X(c + 1), y + h)
+        this.edge(borders, shared(sideOf(m.r0, c, 'borderTop'), across(above, c, 'borderBottom'), false), X(c), y, X(c + 1), y)
+        this.edge(borders, shared(sideOf(m.r1, c, 'borderBottom'), across(below, c, 'borderTop'), true), X(c), y + h, X(c + 1), y + h)
       }
       for (const r of this.rowAxis.shown(Math.max(m.r0, b.r0), Math.min(m.r1, b.r1))) {
-        this.edge(borders, shared(sideOf(r, m.c0, 'borderLeft'), given(r, left, 'borderRight'), false), x, Y(r), x, Y(r + 1))
-        this.edge(borders, shared(sideOf(r, m.c1, 'borderRight'), given(r, right, 'borderLeft'), true), x + w, Y(r), x + w, Y(r + 1))
+        this.edge(borders, shared(sideOf(r, m.c0, 'borderLeft'), across(r, left, 'borderRight'), false), x, Y(r), x, Y(r + 1))
+        this.edge(borders, shared(sideOf(r, m.c1, 'borderRight'), across(r, right, 'borderLeft'), true), x + w, Y(r), x + w, Y(r + 1))
       }
       borders.push(...this.diagonals(css, x, y, w, h))
     }
@@ -957,10 +965,10 @@ export class SheetDrawer {
           const own = parseBorder(v)
           return own ? shared(own, at(), first) : undefined
         }
-        this.edge(borders, side(css.borderTop, () => given(above, c, 'borderBottom'), false), x, y, x + w, y)
-        this.edge(borders, side(css.borderBottom, () => given(below, c, 'borderTop'), true), x, y + h, x + w, y + h)
-        this.edge(borders, side(css.borderLeft, () => given(r, before(this.colAxis, c), 'borderRight'), false), x, y, x, y + h)
-        this.edge(borders, side(css.borderRight, () => given(r, after(this.colAxis, c, MAX_COL), 'borderLeft'), true), x + w, y, x + w, y + h)
+        this.edge(borders, side(css.borderTop, () => across(above, c, 'borderBottom'), false), x, y, x + w, y)
+        this.edge(borders, side(css.borderBottom, () => across(below, c, 'borderTop'), true), x, y + h, x + w, y + h)
+        this.edge(borders, side(css.borderLeft, () => across(r, before(this.colAxis, c), 'borderRight'), false), x, y, x, y + h)
+        this.edge(borders, side(css.borderRight, () => across(r, after(this.colAxis, c, MAX_COL), 'borderLeft'), true), x + w, y, x + w, y + h)
         borders.push(...this.diagonals(css, x, y, w, h))
       }
       // the row's text: its cells in the region, and those beside it that run over it
@@ -1450,10 +1458,15 @@ function strength(b: Border): number {
 /** `1px solid #000` as styles.ts writes a border */
 function parseBorder(v: string | number | undefined): Border | undefined {
   if (typeof v !== 'string') return undefined
+  // (a sheet has a handful of borders, each asked for by every cell that has it and by its neighbours)
+  if (PARSED.has(v)) return PARSED.get(v)
   const m = /^([\d.]+)px (solid|dashed|dotted|double) (.+)$/.exec(v.trim())
-  if (!m) return undefined
-  return { w: Number(m[1]), style: m[2], color: parseColor(m[3]) ?? BLACK }
+  const out = m ? { w: Number(m[1]), style: m[2], color: parseColor(m[3]) ?? BLACK } : undefined
+  if (PARSED.size >= 4096) PARSED.clear()
+  PARSED.set(v, out)
+  return out
 }
+const PARSED = new Map<string, Border | undefined>()
 
 function safe(fn: () => string, dflt: string): string {
   try {

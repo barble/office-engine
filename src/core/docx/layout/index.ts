@@ -103,7 +103,7 @@ export async function docxPages(input: FlowInput, opts: DocxDrawOptions): Promis
     object: (x, f) => drawObject(env, x, image, f),
   }
   // (a date read in a time zone: the fields format it by its parts, which are those of the zone)
-  const zone = opts.timeZone ? checkTimeZone(opts.timeZone) : undefined
+  const zone = opts.timeZone !== undefined ? checkTimeZone(opts.timeZone) : undefined
   const now = zone ? inTimeZone(opts.now ?? new Date(), zone) : opts.now
   return flow(env, input, { ...(now ? { now } : {}), ...(opts.limit ? { limit: opts.limit } : {}) })
 }

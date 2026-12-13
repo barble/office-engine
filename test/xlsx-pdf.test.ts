@@ -385,6 +385,24 @@ describe('cells drawn as the grid draws them', () => {
     expect(edges(mixed.page).filter(([, y0, , y1]) => y0 === y1 && Math.abs(y0 - (TOP + 20)) < 1.5).map((l) => [l[1], l[5]])).toEqual([[TOP + 19, '0,0,0'], [TOP + 21, '0,0,0']])
   })
 
+  test('at the edge of a page a cell draws the border it has: the cell across the break is on another page', async () => {
+    const lines = (page: Page) => edges(page).filter(([, y0, , y1]) => y0 === y1)
+    const ys = (page: Page) => [...new Set(lines(page).map((l) => Math.round(l[1])))]
+    // 80 rows of cells boxed all around: each page has a line above its first row, and one under each of its rows
+    const boxed = await open([{ name: 'P', rows: Array.from({ length: 80 }, (_, i) => row(i + 1, [{ s: S.boxed, v: i }, { s: S.boxed }])).join('') }])
+    const { pages } = await workbookPages(boxed.wb, [0], opts())
+    expect(pages.length).toBe(2)
+    const rows = pages.map((p) => texts(p).filter((t) => /^\d+$/.test(t.text)).length)
+    expect(rows[0] + rows[1]).toBe(80)
+    expect(pages.map((p) => ys(p).length)).toEqual([rows[0] + 1, rows[1] + 1])
+    // a thick border under the last row of a page and a thin one over the first row of the next: each on its page
+    const cut = await open([{ name: 'B', rows: [1, 2, 3, 4, 5].map((r) => row(r, [{ s: r === 3 ? S.thick : r === 4 ? S.boxed : 0, v: r }])).join(''), tail: '<rowBreaks count="1" manualBreakCount="1"><brk id="3" max="16383" man="1"/></rowBreaks>' }])
+    const two = (await workbookPages(cut.wb, [0], opts())).pages
+    expect(two.length).toBe(2)
+    expect(horizontal(two[0], TOP + 60).map((l) => [l[4], l[5]])).toEqual([[3, '192,0,0']])
+    expect(horizontal(two[1], TOP).map((l) => [l[4], l[5]])).toEqual([[1, '0,0,0']])
+  })
+
   test('the border of a merged cell against its neighbour: the same rule', async () => {
     // A1:B2 merged, boxed (thin); C1 has thick borders, C2 none: its right edge is thick beside C1 and thin beside C2
     const rows = row(1, [{ s: S.boxed, v: 'm' }, { s: S.boxed }, { s: S.thick }]) + row(2, [{ s: S.boxed }, { s: S.boxed }])
@@ -448,6 +466,8 @@ describe('cells drawn as the grid draws them', () => {
     expect(await header('Asia/Tokyo')).toContain('12/9/20268:30AM')
     expect(await header('America/Los_Angeles')).toContain('12/8/20263:30PM')
     expect(await header('UTC')).toContain('12/8/202611:30PM')
+    // (a name with spaces around it, in another case: the zone it names)
+    expect(await header(' asia/tokyo ')).toContain('12/9/20268:30AM')
     // the default is the machine's own, as before
     const own = `${date.toLocaleDateString('en-US')} ${date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`.replace(/\s/g, '')
     expect(await header()).toContain(own)
