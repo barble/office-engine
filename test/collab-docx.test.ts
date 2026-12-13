@@ -241,6 +241,25 @@ describe('collab docx', () => {
     for (const x of [a, b]) x.collab.close()
   })
 
+  test('a paragraph one editor distributes (w:jc distribute) is distributed for the other, and in both files', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 0)
+    const b = await open(hub, 'Bob', () => 0)
+    await settle([a.collab, b.collab])
+    const [p, bi] = editable(a.st)[1]
+    const at = { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } }
+    a.editor.setPara({ align: 'distribute' }, { align: 'distribute' }, at)
+    await settle([a.collab, b.collab])
+    const align = (st: DocState) => (st.blocks.find((x) => x.t === 'p' && x.pid === p.pid) as Paragraph).ps.align
+    expect([align(a.st), align(b.st)]).toEqual(['distribute', 'distribute'])
+    for (const x of [a, b]) {
+      const zip = await ZipArchive.open(new BlobSource(await x.client.call('save')))
+      expect((await zip.text('word/document.xml')).match(/<w:jc w:val="distribute"\/>/g)).toHaveLength(1)
+    }
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+
   test('a rebase puts back a paragraph that stood between two tables, which a pending join had taken away', async () => {
     const hub = new CollabHub()
     const a = await open(hub, 'Ann', () => 0)
