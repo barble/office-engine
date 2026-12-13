@@ -164,9 +164,12 @@ class PdfWriter {
         this.warn(`The font ${font.names.family} could not be embedded (${(e as Error).message}): its text is set in Helvetica`)
       }
     }
-    const kids: number[] = pages.map(() => this.alloc())
-    const outline: { title: string; page: number; h: number; level: number }[] = []
-    for (const [pi, page] of pages.entries()) {
+    const kids: number[] = []
+    const outline: { title: string; level: number; page: number; top: number }[] = []
+    // every page's object number first: a link may go to a page written after it
+    for (let i = 0; i < pages.length; i++) kids.push(this.alloc())
+    for (let pi = 0; pi < pages.length; pi++) {
+      const page = pages[pi]
       const ref = kids[pi]
       const content = this.alloc()
       const W = page.w * PT
@@ -177,46 +180,57 @@ class PdfWriter {
       await this.stream(content, '', latin1(ctx.ops.join('\n')))
       const annots: number[] = []
       for (const l of ctx.links) {
-        // a link into the document goes to its page; one to a page that is not written goes nowhere and is left out
-        const to = l.dest ? pages[l.dest.page] : undefined
-        if (l.dest && !to) continue
+        let action: string
+        if (l.dest) {
+          // a page of this file: one that is not written is no link
+          const to = pages[l.dest.page]
+          if (!Number.isInteger(l.dest.page) || !to) continue
+          action = `/Dest[${kids[l.dest.page]} 0 R/XYZ null ${n((to.h - Math.max(0, Math.min(to.h, l.dest.y ?? 0))) * PT)} null]`
+        } else action = `/A<</S/URI/URI${uriString(l.url)}>>`
         const a = this.alloc()
-        const action = l.dest && to ? `/A<</S/GoTo/D[${kids[l.dest.page]} 0 R/XYZ 0 ${n((to.h - (l.dest.y ?? 0)) * PT)} 0]>>` : `/A<</S/URI/URI${uriString(l.url)}>>`
         this.set(a, `<</Type/Annot/Subtype/Link/Rect[${l.rect.map(n).join(' ')}]/Border[0 0 0]${action}>>`)
         annots.push(a)
       }
       this.set(ref, `<</Type/Page/Parent ${tree} 0 R/MediaBox[0 0 ${n(W)} ${n(H)}]/Resources ${this.resources(ctx.res)}/Contents ${content} 0 R${annots.length ? `/Annots[${annots.map((a) => `${a} 0 R`).join(' ')}]` : ''}>>`)
-      if (page.title) outline.push({ title: page.title, page: ref, h: H, level: 0 })
-      for (const o of page.outline ?? []) outline.push({ title: o.title, page: ref, h: (page.h - (o.y ?? 0)) * PT, level: Math.max(0, Math.min(o.level, 9)) })
+      if (page.outline) {
+        for (const o of page.outline) {
+          if (o.title) outline.push({ title: o.title, level: Math.min(9, Math.max(0, Math.floor(o.level) || 0)), page: ref, top: (page.h - Math.max(0, Math.min(page.h, o.y ?? 0))) * PT })
+        }
+      } else if (page.title) outline.push({ title: page.title, level: 0, page: ref, top: H })
     }
     this.set(tree, `<</Type/Pages/Kids[${kids.map((k) => `${k} 0 R`).join(' ')}]/Count ${kids.length}>>`)
     await this.writeFonts()
     let outlines = ''
     if (this.opts.outline !== false && outline.length) {
       const root = this.alloc()
-      const refs = outline.map(() => this.alloc())
-      // nested by level: an entry's parent is the last one before it of a lower level
-      const parent: number[] = []
-      const stack: number[] = []
-      outline.forEach((o, i) => {
-        while (stack.length && outline[stack[stack.length - 1]].level >= o.level) stack.pop()
-        parent.push(stack.length ? stack[stack.length - 1] : -1)
-        stack.push(i)
-      })
-      const children = new Map<number, number[]>()
-      parent.forEach((p, i) => (children.get(p) ?? children.set(p, []).get(p)!).push(i))
-      const count = (i: number): number => (children.get(i) ?? []).reduce((a, c) => a + 1 + count(c), 0)
-      for (const [p, list] of children) {
-        list.forEach((i, k) => {
-          const o = outline[i]
-          const kids = children.get(i)
-          const links = `${k ? `/Prev ${refs[list[k - 1]]} 0 R` : ''}${k < list.length - 1 ? `/Next ${refs[list[k + 1]]} 0 R` : ''}`
-          const sub = kids ? `/First ${refs[kids[0]]} 0 R/Last ${refs[kids[kids.length - 1]]} 0 R/Count ${count(i)}` : ''
-          this.set(refs[i], `<</Title ${pdfString(o.title)}/Parent ${p < 0 ? root : refs[p]} 0 R${links}${sub}/Dest[${o.page} 0 R/XYZ 0 ${n(o.h)} 0]>>`)
+      // a tree by level: an entry is under the last one before it of a lower level (a level skipped is no level; the
+      // levels are at most 9, a document's headings, so the tree is no deeper than that)
+      interface Node {
+        ref: number
+        kids: Node[]
+        entry?: (typeof outline)[number]
+      }
+      const top: Node = { ref: root, kids: [] }
+      const stack: { level: number; node: Node }[] = [{ level: -1, node: top }]
+      for (const o of outline) {
+        while (stack.length > 1 && stack[stack.length - 1].level >= o.level) stack.pop()
+        const node: Node = { ref: this.alloc(), kids: [], entry: o }
+        stack[stack.length - 1].node.kids.push(node)
+        stack.push({ level: o.level, node })
+      }
+      const count = (nd: Node): number => nd.kids.reduce((k, c) => k + 1 + count(c), 0)
+      const write = (parent: Node) => {
+        parent.kids.forEach((nd, i) => {
+          const o = nd.entry!
+          const sib = `${i ? `/Prev ${parent.kids[i - 1].ref} 0 R` : ''}${i < parent.kids.length - 1 ? `/Next ${parent.kids[i + 1].ref} 0 R` : ''}`
+          // (open: every bookmark shows its own)
+          const below = nd.kids.length ? `/First ${nd.kids[0].ref} 0 R/Last ${nd.kids[nd.kids.length - 1].ref} 0 R/Count ${count(nd)}` : ''
+          this.set(nd.ref, `<</Title ${pdfString(o.title)}/Parent ${parent.ref} 0 R${sib}${below}/Dest[${o.page} 0 R/XYZ null ${n(o.top)} null]>>`)
+          write(nd)
         })
       }
-      const top = children.get(-1)!
-      this.set(root, `<</Type/Outlines/First ${refs[top[0]]} 0 R/Last ${refs[top[top.length - 1]]} 0 R/Count ${refs.length}>>`)
+      write(top)
+      this.set(root, `<</Type/Outlines/First ${top.kids[0].ref} 0 R/Last ${top.kids[top.kids.length - 1].ref} 0 R/Count ${count(top)}>>`)
       outlines = `/Outlines ${root} 0 R/PageMode/UseOutlines`
     }
     this.set(catalog, `<</Type/Catalog/Pages ${tree} 0 R${outlines}>>`)

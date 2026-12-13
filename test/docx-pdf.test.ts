@@ -635,7 +635,7 @@ describe('headers, footers and fields', () => {
     expect(pickPages(pages, [0, 1])[0].items.find((i) => i.t === 'link')).toBeUndefined()
     // in the PDF: a link to the page of the bookmark, and the heading in the outline
     const pdf = new TextDecoder('latin1').decode(await writePdf(pages))
-    expect(pdf).toMatch(/\/S\/GoTo\/D\[\d+ 0 R\/XYZ/)
+    expect(pdf).toMatch(/\/Subtype\/Link\/Rect\[[^\]]*\]\/Border\[0 0 0\]\/Dest\[\d+ 0 R\/XYZ null /)
     expect(pdf).toContain('/Title (Chapter)')
   })
 

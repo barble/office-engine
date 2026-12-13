@@ -83,8 +83,8 @@ export type DrawItem =
   | { t: 'image'; image: ImageData; x: number; y: number; w: number; h: number; opacity?: number }
   | { t: 'group'; transform?: Matrix; clip?: Seg[]; clipRule?: 'nonzero' | 'evenodd'; opacity?: number; items: DrawItem[] }
   /**
-   * a link over an area (not drawn); `dest`: a link into the document, to page `page` (its index among the pages
-   * written) at `y` px from its top (then `url` is not used: '')
+   * a link over an area (not drawn): to `url`, or with `dest` to a page of the same file (its index among the pages
+   * written, `y` px from its top; `url` is then not read)
    */
   | { t: 'link'; x: number; y: number; w: number; h: number; url: string; dest?: { page: number; y?: number } }
 
@@ -95,6 +95,9 @@ export interface Page {
   items: DrawItem[]
   /** the page's title (a slide's): a PDF's outline */
   title?: string
-  /** bookmarks of the page (a document's headings) in a PDF's outline, nested by level (0 the top), at y px (default its top) */
+  /**
+   * bookmarks on the page (headings), nested by `level` (0 the top) across pages, at `y` px from its top (default the
+   * top): a PDF's outline. A page with a `title` and no `outline` has its title as one bookmark of level 0.
+   */
   outline?: { title: string; level: number; y?: number }[]
 }
