@@ -26,6 +26,23 @@ interface FieldState {
   href?: string
   /** the field's number among the document's (two fields of one instruction side by side are two results) */
   n: number
+  // (what the fields from the outermost up to this one hold, worked out once as each is opened or reaches its result:
+  // the lookups of a run then cost nothing however deep the fields are nested)
+  /** one of them is in its instruction, or is a page field */
+  hid?: boolean
+  /** one of them is in its instruction */
+  instrAny?: boolean
+  /** the innermost of them in its result whose result the PDF layout works out again */
+  late?: FieldState
+  /** the innermost link */
+  link?: string
+}
+
+function settle(f: FieldState, below: FieldState | undefined): void {
+  f.hid = !!below?.hid || f.phase === 'instr' || !!f.kind
+  f.instrAny = !!below?.instrAny || f.phase === 'instr'
+  f.late = f.phase === 'result' && LATE_FIELD.test(f.instr) ? f : below?.late
+  f.link = f.href ?? below?.link
 }
 
 interface Sink {
@@ -76,6 +93,23 @@ const sameMarks = (a: string[] | undefined, b: string[] | undefined) => (a?.leng
 
 /** fields whose result the PDF layout works out again: their result text carries the instruction (`fld`) */
 const LATE_FIELD = /^\s*(PAGEREF|DATE|TIME)\b/i
+
+/**
+ * Text a field the file never ends is marked with is shown as written: a begin with no end is not a field the layout
+ * works out again, so neither its cached result nor the text after it is replaced by what it computes.
+ */
+function unfield(blocks: Block[], open: ReadonlySet<number>): void {
+  for (const b of blocks) {
+    if (b.t === 'p') {
+      for (const r of b.runs) {
+        if (r.t === 'text' && r.fn !== undefined && open.has(r.fn)) {
+          delete r.fld
+          delete r.fn
+        } else if (r.t === 'box') unfield(r.blocks, open)
+      }
+    } else if (b.t === 'tbl') for (const row of b.rows) for (const cell of row.cells) unfield(cell.blocks, open)
+  }
+}
 
 function fieldKind(instr: string): 'PAGE' | 'NUMPAGES' | undefined {
   const m = /^\s*(PAGE|NUMPAGES|SECTIONPAGES)\b/i.exec(instr)
@@ -270,18 +304,28 @@ function textOfRuns(e: XEl): string {
  */
 function pageFieldRuns(runs: Iterable<XEl>): Set<XEl> {
   const out = new Set<XEl>()
-  const open: { instr: string; runs: XEl[]; phase: 'instr' | 'result' }[] = []
+  // (the runs read so far, once; a field keeps where its own start: the work does not grow with the fields left open)
+  const all: XEl[] = []
+  const open: { instr: string; from: number; phase: 'instr' | 'result' }[] = []
+  /** the open fields still in their instruction */
+  let inInstr = 0
   for (const r of runs) {
     if (r.n !== 'r') continue
-    for (const f of open) f.runs.push(r)
+    all.push(r)
     for (const c of r.c) {
       if (c.n === 'fldChar') {
-        if (c.a.fldCharType === 'begin') open.push({ instr: '', runs: [r], phase: 'instr' })
-        else if (c.a.fldCharType === 'separate' && open.length) open[open.length - 1].phase = 'result'
-        else if (c.a.fldCharType === 'end') {
+        if (c.a.fldCharType === 'begin') {
+          open.push({ instr: '', from: all.length - 1, phase: 'instr' })
+          inInstr++
+        } else if (c.a.fldCharType === 'separate' && open.length) {
+          const top = open[open.length - 1]
+          if (top.phase === 'instr') inInstr--
+          top.phase = 'result'
+        } else if (c.a.fldCharType === 'end') {
           const f = open.pop()
+          if (f?.phase === 'instr') inInstr--
           // (a field inside the instruction of another is not one the converter models: its runs are kept as they are)
-          if (f && fieldKind(f.instr) && !open.some((o) => o.phase === 'instr')) for (const x of f.runs) out.add(x)
+          if (f && fieldKind(f.instr) && !inInstr) for (let i = f.from; i < all.length; i++) out.add(all[i])
         }
       } else if (c.n === 'instrText' && open.length && open[open.length - 1].phase === 'instr') open[open.length - 1].instr += c.t
     }
@@ -332,6 +376,13 @@ export function markerOf(numbering: Numbering, num: NumPr, markRs: RunStyle): { 
 export class Converter {
   private fields: FieldState[] = []
   private fieldSeq = 0
+  /** the numbers of the fields begun and not ended (yet): once everything is read, those of fields the file never ends */
+  readonly openFields = new Set<number>()
+
+  /** the text of fields the file never ends, in `blocks` read by this converter, as written (see `unfield`) */
+  unfield(blocks: Block[]): void {
+    if (this.openFields.size) unfield(blocks, this.openFields)
+  }
   private tableLayer?: Layer
   /** the tracked change (w:ins / w:del) the runs being read belong to */
   private tc?: TrackMark
@@ -642,17 +693,22 @@ export class Converter {
     for (const c of r.c) {
       const f = this.fields[this.fields.length - 1]
       // only the result of the outermost field is shown: no instruction, and nothing of a field inside an instruction
-      const hidden = this.fields.some((x) => x.phase === 'instr' || x.kind)
-      const inInstr = (n: number) => this.fields.slice(0, n).some((x) => x.phase === 'instr')
+      const hidden = !!f?.hid
+      const inInstr = (n: number) => !!this.fields[n - 1]?.instrAny
       switch (c.n) {
         case 'fldChar': {
           const type = c.a.fldCharType
-          if (type === 'begin') this.fields.push({ instr: '', phase: 'instr', n: ++this.fieldSeq })
-          else if (type === 'separate' && f) {
+          if (type === 'begin') {
+            const g: FieldState = { instr: '', phase: 'instr', n: ++this.fieldSeq }
+            settle(g, f)
+            this.fields.push(g)
+            this.openFields.add(g.n)
+          } else if (type === 'separate' && f) {
             f.phase = 'result'
             f.kind = fieldKind(f.instr)
             const link = /HYPERLINK\s+(?:\\l\s+)?"([^"]+)"/.exec(f.instr)
             if (link) f.href = /\\l/.test(f.instr) ? '#' + link[1] : link[1]
+            settle(f, this.fields[this.fields.length - 2])
             if (f.kind && !inInstr(this.fields.length - 1)) sink.push({ t: 'field', kind: f.kind, ...fieldInstr(f.instr), s, src })
           } else if (type === 'end') {
             if (f && f.phase === 'instr') {
@@ -660,6 +716,7 @@ export class Converter {
               if (kind && !inInstr(this.fields.length - 1)) sink.push({ t: 'field', kind, ...fieldInstr(f.instr), s, src })
             }
             this.fields.pop()
+            this.openFields.delete(f?.n ?? 0)
           }
           break
         }
@@ -671,8 +728,8 @@ export class Converter {
           if (hidden) break
           if (c.t) {
             // (the result of a field the PDF layout works out again: its instruction comes along)
-            const late = [...this.fields].reverse().find((x) => x.phase === 'result' && LATE_FIELD.test(x.instr))
-            text(c.t, s, [...this.fields].reverse().find((x) => x.href)?.href ?? href, late?.instr.trim(), late?.n)
+            const late = f?.late
+            text(c.t, s, f?.link ?? href, late?.instr.trim(), late?.n)
           }
           break
         case 'tab':
@@ -1236,6 +1293,14 @@ export class DocxDocument {
   /** page setup or header / footer references were changed in this session (sections rebuilt on save) */
   sectTouched = false
 
+  /** the converter that read the body (stream), for what it knows once the whole body is read */
+  private bodyConv?: Converter
+
+  /** the text of fields the body never ends, in `blocks` streamed from it, as written (they are known once it is all read) */
+  unfield(blocks: Block[]): void {
+    this.bodyConv?.unfield(blocks)
+  }
+
   /** the headers / footers, converted with the styles as they are now; undefined when the document has none */
   async headers(): Promise<HeaderFooters | undefined> {
     const r = this.hfRefs
@@ -1259,11 +1324,12 @@ export class DocxDocument {
     const conv = new Converter(this.styles, this.numbering, this.theme, await this.pkg.rels(rel.target))
     const out: Block[] = []
     for (const c of root.c) conv.blocks(c, out)
+    conv.unfield(out)
     return out
   }
 
   /**
-   * The footnotes or endnotes of the document by their w:id, each as blocks whose first paragraph starts with the
+   * The footnotes or endnotes of the document by their w:id (in the order of their references), each as blocks whose first paragraph starts with the
    * note's mark (the number its reference shows). Read for the PDF layout, after `stream` (which numbers the notes).
    */
   async notes(kind: 'foot' | 'end'): Promise<Map<string, Block[]>> {
@@ -1284,7 +1350,14 @@ export class DocxDocument {
       for (const c of n.c) conv.blocks(c, blocks)
       out.set(id, blocks)
     }
-    return out
+    for (const blocks of out.values()) conv.unfield(blocks)
+    // (listed in the order the references stand in the text, as they are numbered: not in the file's order)
+    const ordered = new Map<string, Block[]>()
+    for (const id of this.noteSeq[kind].keys()) {
+      const blocks = out.get(id)
+      if (blocks) ordered.set(id, blocks)
+    }
+    return ordered
   }
 
   async stream(cb: DocxStreamCallbacks): Promise<void> {
@@ -1384,6 +1457,7 @@ export class DocxDocument {
       },
     })
     capture.finish()
+    this.bodyConv = conv
     for (const id of conv.seen) this.comments.inBody.add(id)
     this.items = capture.items
     this.prefix = capture.prefix

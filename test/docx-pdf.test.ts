@@ -153,6 +153,99 @@ describe('lines on the page', () => {
     expect(texts(left.items)[0].x).toBe(96)
   })
 
+  describe('mixed directions', () => {
+    const rtlP = (text: string) => `<w:p><w:pPr><w:bidi/></w:pPr><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`
+    const ltrP = (text: string) => `<w:p><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`
+    const word = (ts: Text[], text: string) => ts.find((t) => t.text === text)!
+    const width = (t: Text) => t.advances.reduce((a, b) => a + b, 0)
+
+    test('a number after Hebrew in a right-to-left paragraph: its digits in order, to the left of the Hebrew', async () => {
+      const [page] = await layout(rtlP('אבג 123'))
+      const ts = texts(page.items)
+      const heb = word(ts, 'אבג')
+      const num = word(ts, '123')
+      expect(ts.length).toBe(2)
+      expect(num.clusters).toEqual([0, 1, 2])
+      expect(heb.clusters).toEqual([2, 1, 0])
+      // the number, a space, the Hebrew ending at the right margin
+      expect(num.x + width(num) + 8).toBeCloseTo(heb.x, 1)
+      expect(heb.x + width(heb)).toBeCloseTo(96 + 624, 1)
+    })
+
+    test('a number inside Hebrew in a left-to-right paragraph: the Hebrew runs reversed around it, its digits in order', async () => {
+      const [page] = await layout(ltrP('אבג 123 דהו'))
+      const ts = texts(page.items)
+      const [first, heb2] = [word(ts, 'דהו'), word(ts, 'אבג')]
+      const num = word(ts, '123')
+      expect(num.clusters).toEqual([0, 1, 2])
+      expect(first.clusters).toEqual([2, 1, 0])
+      expect(heb2.clusters).toEqual([2, 1, 0])
+      // read from the left: the last Hebrew word, the number, the first Hebrew word, as a Hebrew reader goes through them
+      expect(first.x).toBe(96)
+      expect(first.x).toBeLessThan(num.x)
+      expect(num.x).toBeLessThan(heb2.x)
+    })
+
+    test('a Latin word between Hebrew words: in a right-to-left paragraph it keeps its letters in order and stands between them', async () => {
+      const [page] = await layout(rtlP('אבג abc דהו'))
+      const ts = texts(page.items)
+      const abc = word(ts, 'abc')
+      expect(abc.clusters).toEqual([0, 1, 2])
+      expect(word(ts, 'דהו').x).toBeLessThan(abc.x)
+      expect(abc.x).toBeLessThan(word(ts, 'אבג').x)
+      expect(word(ts, 'אבג').x + width(word(ts, 'אבג'))).toBeCloseTo(720, 1)
+    })
+
+    test('Hebrew inside a left-to-right paragraph is reversed in place; the text around it is not', async () => {
+      const [page] = await layout(ltrP('abc אבג def'))
+      const ts = texts(page.items).sort((a, b) => a.x - b.x)
+      expect(ts.map((t) => t.text)).toEqual(['abc ', 'אבג', ' def'])
+      expect(ts[0].x).toBe(96)
+      expect(ts[1].clusters).toEqual([2, 1, 0])
+      expect(ts[0].x + width(ts[0])).toBeCloseTo(ts[1].x, 1)
+      expect(ts[1].x + width(ts[1])).toBeCloseTo(ts[2].x, 1)
+    })
+
+    test('a space between two runs of a right-to-left paragraph goes with the words around it', async () => {
+      const body = `<w:p><w:pPr><w:bidi/></w:pPr><w:r><w:t xml:space="preserve">Hello </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>world</w:t></w:r></w:p>`
+      const [page] = await layout(body)
+      const ts = texts(page.items)
+      // the words in their reading order from the left
+      expect(word(ts, 'Hello ').x).toBeLessThan(word(ts, 'world').x)
+      expect(word(ts, 'world').x + width(word(ts, 'world'))).toBeCloseTo(720, 1)
+    })
+
+    test('lines break inside mixed text: each line ends at its edge, every character is drawn once, a surrogate pair stays whole', async () => {
+      const text = 'אבג דהו abc 123 וזח טיכ 😀 חזק'
+      const narrow = { sectPr: sect(4320, 15840, 1440) }
+      for (const [name, body] of [['rtl', rtlP(text)], ['ltr', ltrP(text)]] as const) {
+        const [page] = await layout(body, narrow)
+        const ts = texts(page.items)
+        const ys = [...new Set(ts.map((t) => t.y))]
+        expect(ys.length).toBeGreaterThan(2)
+        // every non-space character once
+        const drawn = ts.flatMap((t) => [...t.text]).filter((c) => c !== ' ').sort()
+        expect(drawn).toEqual([...text].filter((c) => c !== ' ').sort())
+        if (name === 'rtl')
+          for (const y of ys) {
+            // (a right-to-left line ends at the right margin: 96 + 96)
+            const line = ts.filter((t) => t.y === y)
+            const right = Math.max(...line.map((t) => t.x + width(t)))
+            expect(right).toBeCloseTo(192, 1)
+          }
+        else for (const y of ys) expect(Math.min(...ts.filter((t) => t.y === y).map((t) => t.x))).toBeCloseTo(96, 1)
+      }
+    })
+
+    test('Arabic digits and decimal numbers are numbers too: their digits stay in order', async () => {
+      const [page] = await layout(ltrP('مرحبا ١٢٣ 1.5'))
+      const ts = texts(page.items)
+      expect(word(ts, '١٢٣').clusters).toEqual([0, 1, 2])
+      expect(word(ts, '1.5').clusters).toEqual([0, 1, 2])
+      expect(word(ts, 'مرحبا').clusters).toEqual([4, 3, 2, 1, 0])
+    })
+  })
+
   test('alignment and justification: a justified line fills its width, the last line does not', async () => {
     const pages = await layout(para('aaa bbb ccc ddd eee fff', '<w:jc w:val="both"/>'), { sectPr: sect(5040, 15840, 1440) })
     // 2160 twips of text: 144 px; "aaa bbb ccc " fits (144 - 8: its spaces stretch to the right margin)
@@ -355,6 +448,47 @@ describe('tables', () => {
     expect(all.length).toBe(70)
   })
 
+  test('header rows are never left alone at the foot of a page: the table starts on the next page', async () => {
+    const rows = [['H0'], ['H1'], ...Array.from({ length: 5 }, (_, i) => [`r${i}`])]
+    // (a page holds 54 lines: after 52 or 53 only the first header row, or a part of it, is left; after 54 nothing)
+    for (const before of [52, 53, 54]) {
+      const pages = await layout(many(before) + table(rows, { header: 2 }))
+      expect(pages.length).toBe(2)
+      expect(pageText(pages[0])).not.toMatch(/H0|H1|r\d/)
+      const cells = texts(pages[1].items).map((t) => t.text)
+      expect(cells).toEqual(['H0', 'H1', 'r0', 'r1', 'r2', 'r3', 'r4'])
+    }
+  })
+
+  test('header rows that fit but not the first body row after them: all go on the next page', async () => {
+    const rows = [['H0'], ['H1'], ['a\nb\nc'], ['r1'], ['r2']]
+    const pages = await layout(many(51) + table(rows, { header: 2, trPr: (r) => (r === 2 ? '<w:cantSplit/>' : '') }))
+    expect(pageText(pages[0])).not.toMatch(/H0|H1|a/)
+    expect(texts(pages[1].items).map((t) => t.text)).toEqual(['H0', 'H1', 'a', 'b', 'c', 'r1', 'r2'])
+  })
+
+  test('a table that splits after some body rows repeats its header rows on the next page', async () => {
+    const rows = [['H0'], ['H1'], ...Array.from({ length: 5 }, (_, i) => [`r${i}`])]
+    const pages = await layout(many(50) + table(rows, { header: 2 }))
+    expect(pages.length).toBe(2)
+    const cells = pages.map((p) => texts(p.items).map((t) => t.text).filter((t) => !/^p\d+$/.test(t)))
+    expect(cells).toEqual([['H0', 'H1', 'r0', 'r1'], ['H0', 'H1', 'r2', 'r3', 'r4']])
+  })
+
+  test('header rows taller than the page: the table still ends, every row once', async () => {
+    const tall = Array.from({ length: 60 }, (_, i) => `T${i}`).join('\n')
+    const rows = [[tall], [tall], ['a'], ['b']]
+    for (const before of [0, 30]) {
+      const pages = await layout(many(before) + table(rows, { header: 2 }))
+      expect(pages.length).toBeLessThan(10)
+      const all = pages.flatMap((p) => texts(p.items).map((t) => t.text))
+      expect(all.filter((t) => t === 'a').length).toBeGreaterThanOrEqual(1)
+      expect(all.filter((t) => t === 'b').length).toBeGreaterThanOrEqual(1)
+      // (each header line is drawn on its page; none is lost)
+      for (const l of ['T0', 'T59']) expect(all.filter((t) => t === l).length).toBeGreaterThanOrEqual(2)
+    }
+  })
+
   test('a row taller than what is left of the page is cut between its lines (unless it may not be)', async () => {
     const tall = Array.from({ length: 30 }, (_, i) => `L${i + 1}`).join('\n')
     let pages = await layout(many(40) + table([[tall]]))
@@ -512,6 +646,44 @@ describe('headers, footers and fields', () => {
     expect(pageText(page).split('\n')).toEqual(['2026', '03', '20262026'])
   })
 
+  describe('a field the file never ends', () => {
+    const now = new Date(2024, 0, 5)
+    const open = (instr: string, cached: string) => `<w:r><w:t xml:space="preserve">head </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ${instr} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>${cached}</w:t></w:r>`
+
+    test('is not worked out: its result and all the text after it stay as written', async () => {
+      for (const instr of ['DATE', 'TIME', 'PAGEREF nowhere']) {
+        const body = `<w:p>${open(instr, 'cached')}<w:r><w:t xml:space="preserve"> tail one</w:t></w:r></w:p>` + para('second para')
+        const [page] = await layout(body, {}, now)
+        expect(pageText(page).split('\n')).toEqual(['head cached tail one', 'second para'])
+      }
+    })
+
+    test('one in a table cell does not touch the text outside it', async () => {
+      const cell = `<w:tbl><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid><w:tr><w:tc><w:p>${open('DATE', 'cached')}<w:r><w:t xml:space="preserve"> in cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+      const [page] = await layout(cell + para('after'), {}, now)
+      expect(pageText(page).split('\n')).toEqual(['head cached in cell', 'after'])
+    })
+
+    test('a field that ends is worked out; one that does not, before or after it, does not change that', async () => {
+      const closed = `<w:p><w:r><w:t xml:space="preserve">a </w:t></w:r>${fld('DATE \\@ "yyyy"', '1999')}<w:r><w:t xml:space="preserve"> b</w:t></w:r></w:p>`
+      const [page] = await layout(closed + `<w:p>${open('DATE', 'cached')}</w:p>` + para('after') + closed, {}, now)
+      expect(pageText(page).split('\n')).toEqual(['a 2024 b', 'head cached', 'after', 'a 2024 b'])
+    })
+
+    test('a field that goes over several paragraphs (a table of contents) and holds fields: all are still worked out', async () => {
+      const link = (n: number, page: string) => `<w:hyperlink w:anchor="_Toc${n}"><w:r><w:t>Chapter ${n}</w:t></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>${fld(`PAGEREF _Toc${n} \\h`, page)}</w:hyperlink>`
+      const begin = '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+      const end = '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+      const toc = `<w:p>${begin}${link(1, '9')}</w:p><w:p>${link(2, '9')}</w:p><w:p>${link(3, '9')}${end}</w:p>`
+      const target = (n: number) => `<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:bookmarkStart w:id="${n}" w:name="_Toc${n}"/><w:r><w:t>Chapter ${n}</w:t></w:r><w:bookmarkEnd w:id="${n}"/></w:p>`
+      const pages = await layout(toc + para('between') + target(1) + many(60) + target(2) + target(3))
+      expect(pages.length).toBe(2)
+      expect(pageText(pages[0]).split('\n').slice(0, 3)).toEqual(['Chapter 1 1', 'Chapter 2 2', 'Chapter 3 2'])
+      // (the text after the field is its own)
+      expect(pageText(pages[0])).toContain('between')
+    })
+  })
+
   test('PAGE in a paragraph going on on the next page shows that page there; in a table on each page its rows are on', async () => {
     const long = `<w:p><w:r><w:t>${Array.from({ length: 70 }, (_, i) => `L${i}`).join('\n').replace(/\n/g, '</w:t><w:br/><w:t>')}</w:t></w:r><w:r><w:t xml:space="preserve"> page </w:t></w:r>${fld('PAGE')}</w:p>`
     const pages = await layout(long)
@@ -605,6 +777,25 @@ describe('notes, floats, pictures', () => {
     expect(ls).toEqual(['Texti', 'last', 'i The note.'])
   })
 
+  test('endnotes are listed in the order of their references, numbered as the references are; one no reference calls is not printed', async () => {
+    const note = (id: number, text: string) => `<w:endnote w:id="${id}"><w:p><w:r><w:endnoteRef/></w:r><w:r><w:t xml:space="preserve"> ${text}</w:t></w:r></w:p></w:endnote>`
+    // (endnotes.xml lists 3, 9, 5; the text refers to 5, then 3; 9 is never called)
+    const xml = wordPart('endnotes', note(3, 'three') + note(9, 'nine') + note(5, 'five'))
+    const ref = (id: number) => `<w:r><w:endnoteReference w:id="${id}"/></w:r>`
+    const body = `<w:p><w:r><w:t>one</w:t></w:r>${ref(5)}</w:p><w:p><w:r><w:t>two</w:t></w:r>${ref(3)}</w:p>`
+    const [page] = await layout(body, { files: { 'word/endnotes.xml': xml }, rels: `<Relationship Id="rN" Type="${R}/endnotes" Target="endnotes.xml"/>` })
+    expect(lines(page).map((l) => l.text)).toEqual(['onei', 'twoii', 'i five', 'ii three'])
+  })
+
+  test('footnotes are numbered by their references too, however footnotes.xml lists them', async () => {
+    const note = (id: number, text: string) => `<w:footnote w:id="${id}"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> ${text}</w:t></w:r></w:p></w:footnote>`
+    const xml = wordPart('footnotes', note(3, 'three') + note(5, 'five'))
+    const ref = (id: number) => `<w:r><w:footnoteReference w:id="${id}"/></w:r>`
+    const body = `<w:p><w:r><w:t>one</w:t></w:r>${ref(5)}</w:p><w:p><w:r><w:t>two</w:t></w:r>${ref(3)}</w:p>`
+    const [page] = await layout(body, { files: { 'word/footnotes.xml': xml }, rels: `<Relationship Id="rN" Type="${R}/footnotes" Target="footnotes.xml"/>` })
+    expect(lines(page).map((l) => l.text)).toEqual(['one1', 'two2', '1 five', '2 three'])
+  })
+
   const anchor = (wrap: string, pos: string, cx = 914400, cy = 914400) =>
     `<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="1" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>${pos}<wp:extent cx="${cx}" cy="${cy}"/>${wrap}<wp:docPr id="1" name="P"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rImg"/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`
   const img: DocxParts = { files: { 'word/media/a.png': TINY_PNG }, rels: `<Relationship Id="rImg" Type="${R}/image" Target="media/a.png"/>`, types: '<Default Extension="png" ContentType="image/png"/>' }
@@ -687,6 +878,21 @@ describe('notes, floats, pictures', () => {
   })
 })
 
+/** the streams of a PDF inflated and joined, as text (its ToUnicode maps are in them) */
+async function inflated(pdf: Uint8Array): Promise<string> {
+  const binary = (b: Uint8Array) => Array.from(b, (x) => String.fromCharCode(x)).join('')
+  let out = ''
+  for (const m of binary(pdf).matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)) {
+    const bytes = Uint8Array.from(m[1], (c) => c.charCodeAt(0))
+    try {
+      out += binary(new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer()))
+    } catch {
+      // (not a deflated stream)
+    }
+  }
+  return out
+}
+
 describe('the PDF of a document', () => {
   test('pages with fonts embedded, text a reader can copy, the headings as an outline', async () => {
     const styles = '<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="H2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>'
@@ -715,7 +921,7 @@ describe('the PDF of a document', () => {
     expect(/\/Count (\d+)/.exec(all)![1]).toBe('2')
     const one = new TextDecoder('latin1').decode(new Uint8Array(await ((await engine.call('pdf', [{ pages: [1] }])) as Blob).arrayBuffer()))
     expect(/\/Type\/Pages\/Kids\[[^\]]+\]\/Count (\d+)/.exec(one)![1]).toBe('1')
-    expect(engine.call('pdf', [{ pages: [5] }])).rejects.toThrow('No page 6: the document has 2')
+    await expect(engine.call('pdf', [{ pages: [5] }])).rejects.toThrow('No page 6: the document has 2')
     expect(warnings).toEqual([])
   })
 
@@ -733,10 +939,15 @@ describe('the PDF of a document', () => {
     const pid = blocks[0].pid!
     await e2.call('docx.edit', [{ anchor: pid, list: [{ pid, from: pid, parts: [[{ text: 'after' }]] }] }])
     const pdf = new Uint8Array(await ((await e2.call('pdf', [{}])) as Blob).arrayBuffer())
-    const text = new TextDecoder('latin1').decode(pdf)
-    expect(text).toContain('/Count 1')
-    // (the glyphs are the subset's: the edit shows in the ToUnicode map of the font)
-    expect(text.includes('after') || pdf.length > 0).toBe(true)
-    void engine
+    expect(new TextDecoder('latin1').decode(pdf)).toContain('/Count 1')
+    // (the glyphs are the subset's: the edit shows in the ToUnicode map of the font, whose characters are those drawn)
+    const map = await inflated(pdf)
+    for (const ch of 'after') expect(map).toContain(`<${ch.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}>`)
+    // ("before" has a b and an o that "after" has not)
+    expect(map).not.toContain('<0062>')
+    expect(map).not.toContain('<006F>')
+    // the document opened as it was is not changed by the edit
+    const unedited = await engine.call('pdf', [{}])
+    expect(await inflated(new Uint8Array(await (unedited as Blob).arrayBuffer()))).not.toContain('<0061>')
   })
 })

@@ -888,7 +888,8 @@ class Flow {
       }
       // no whole row fits: cut this one, or go to the next page
       const row = tb.rows[ri]
-      const cut = row.cantSplit ? 0 : await this.partCut(tb, ri, 0)
+      // (a header row is cut only on a page it starts: lower down it goes on the next page, with the rows after it)
+      const cut = row.cantSplit || (ri < tb.head && !(this.atTop || atTop())) ? 0 : await this.partCut(tb, ri, 0)
       if (cut > 0) {
         page.y += this.placed(() => (tb.drawPart(ri, 0, cut, frame.x, page.y, sink), cut))
         await this.rowNotes(tb, ri, 0, cut)

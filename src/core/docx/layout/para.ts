@@ -65,8 +65,10 @@ export interface TextSeg {
   leaders?: Partial<Record<TabLeader, { glyph: number; adv: number; font: Font | StdFont }>>
   /** the list marker */
   marker?: boolean
-  /** right-to-left text (Hebrew, Arabic…): its glyphs are drawn from right to left */
+  /** right-to-left text (Hebrew, Arabic…): its glyphs are drawn from right to left (an odd `lvl`) */
   rtl?: boolean
+  /** the embedding level of text of a paragraph with right-to-left text: 0 and 2 run left to right, 1 right to left */
+  lvl?: number
 }
 
 /** a picture, a chart, a text box in the line: drawn by itself */
@@ -143,9 +145,98 @@ export interface Line {
   notes: NoteRef[]
 }
 
-/** characters of the right-to-left scripts, and of the left-to-right letters */
+/** characters of the right-to-left scripts */
 const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/
-const LTR = /[A-Za-z\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff]/
+
+const isRtlCp = (cp: number) => (cp >= 0x590 && cp <= 0x8ff) || (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff) || cp === 0x200f
+const isDigitCp = (cp: number) => (cp >= 0x30 && cp <= 0x39) || (cp >= 0x660 && cp <= 0x669) || (cp >= 0x6f0 && cp <= 0x6f9)
+
+/**
+ * The direction of each UTF-16 unit of `text` by the basic rules of the Unicode bidirectional algorithm (no explicit
+ * embeddings): 1 for right-to-left letters, 2 for numbers (digits with `. , : / -` between them: drawn left to right, but
+ * after right-to-left text standing in its sequence), 0 for the rest. A number after left-to-right text is left to
+ * right; a neutral (space, punctuation) between two of one direction goes the way they do, otherwise the way of the
+ * paragraph (`base`: 1 when it is right to left). The two units of a surrogate pair go alike.
+ */
+function resolveBidi(text: string, base: 0 | 1): Uint8Array {
+  const n = text.length
+  // 0 left to right, 1 right to left, 2 number, 3 neutral
+  const cls = new Uint8Array(n).fill(3)
+  let prev = 3
+  for (let i = 0; i < n; ) {
+    const cp = text.codePointAt(i)!
+    const w = cp > 0xffff ? 2 : 1
+    let c: number
+    if (isDigitCp(cp)) c = 2
+    else if (isRtlCp(cp)) c = 1
+    else if ((cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || cp === 0x200e) c = 0
+    else if (cp < 0xaa) c = 3
+    // (a mark goes the way of the letter it is on)
+    else c = cp >= 0x300 && /\p{M}/u.test(String.fromCodePoint(cp)) ? prev : /\p{L}/u.test(String.fromCodePoint(cp)) ? 0 : 3
+    for (let k = 0; k < w; k++) cls[i + k] = c
+    prev = c
+    i += w
+  }
+  // a separator between two digits is part of the number
+  for (let i = 1; i + 1 < n; i++) if (cls[i] === 3 && cls[i - 1] === 2 && cls[i + 1] === 2 && '.,:/-'.includes(text[i])) cls[i] = 2
+  // a number after left-to-right text (or at the start of a left-to-right paragraph) is left to right
+  let strong: number = base
+  for (let i = 0; i < n; i++) {
+    if (cls[i] < 2) strong = cls[i]
+    else if (cls[i] === 2 && strong === 0) cls[i] = 0
+  }
+  // neutrals: a number counts as right to left next to them
+  const side = (c: number) => (c === 0 ? 0 : 1)
+  for (let i = 0; i < n; ) {
+    if (cls[i] !== 3) {
+      i++
+      continue
+    }
+    let j = i
+    while (j < n && cls[j] === 3) j++
+    const left = i > 0 ? side(cls[i - 1]) : base
+    const right = j < n ? side(cls[j]) : base
+    cls.fill(left === right ? left : base, i, j)
+    i = j
+  }
+  return cls
+}
+
+/** the embedding level of text of direction `d` (see `resolveBidi`) in a paragraph of level `base` */
+const levelOf = (d: number, base: 0 | 1) => (d === 1 ? 1 : d === 2 ? 2 : base ? 2 : 0)
+
+/** where the directions of a text change (to tell whether text measured for other neighbours is still the same) */
+function dirSig(d: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < d.length; i++) if (i === 0 || d[i] !== d[i - 1]) out += `${i}:${d[i]};`
+  return out
+}
+
+/** the items of a line in the order they are drawn from the left: the reversals of the bidirectional algorithm's rule L2 */
+function visualOrder<T>(items: T[], levels: number[]): T[] {
+  let max = 0
+  let minOdd = Infinity
+  for (const l of levels) {
+    if (l > max) max = l
+    if (l & 1 && l < minOdd) minOdd = l
+  }
+  const out = items.slice()
+  const lv = levels.slice()
+  for (let l = max; l >= minOdd; l--) {
+    for (let i = 0; i < out.length; ) {
+      if (lv[i] < l) {
+        i++
+        continue
+      }
+      let j = i
+      while (j < out.length && lv[j] >= l) j++
+      out.splice(i, j - i, ...out.slice(i, j).reverse())
+      lv.splice(i, j - i, ...lv.slice(i, j).reverse())
+      i = j
+    }
+  }
+  return out
+}
 
 /** appends a list to another one item by item (a spread of a long list would pass the runtime's limit of arguments) */
 function add<T>(to: T[], from: T[]) {
@@ -177,14 +268,34 @@ function orderOf(clusters: number[]): 'asc' | 'desc' | null {
   return asc ? 'asc' : desc ? 'desc' : null
 }
 
-/** text in one style measured: its pieces in the fonts that serve it, the line metrics of the first */
-async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: string; note?: NoteRef; ptab?: PTab; marker?: boolean; tc?: Inline['tc']; math?: boolean }): Promise<TextSeg[]> {
+type TextExtra = { href?: string; note?: NoteRef; ptab?: PTab; marker?: boolean; tc?: Inline['tc']; math?: boolean }
+
+/**
+ * Text in one style measured, one segment for each stretch of one direction (`dirs`: the directions of its units as the
+ * paragraph's text gives them, else worked out from the text alone; `base`: the paragraph's level, 1 when it is right to left).
+ */
+async function measureText(env: Env, text: string, s: RunStyle, extra: TextExtra & { dirs?: Uint8Array; base?: 0 | 1 }): Promise<TextSeg[]> {
+  const { dirs: given, base = 0, ...rest } = extra
+  const dirs = given && given.length === text.length ? given : base || RTL.test(text) ? resolveBidi(text, base) : undefined
+  if (!dirs) return measureOne(env, text, s, rest)
+  const out: TextSeg[] = []
+  for (let a = 0; a < text.length; ) {
+    let b = a + 1
+    while (b < text.length && dirs[b] === dirs[a]) b++
+    add(out, await measureOne(env, text.slice(a, b), s, rest, levelOf(dirs[a], base)))
+    a = b
+  }
+  return out
+}
+
+/** text of one direction in one style measured: its pieces in the fonts that serve it, the line metrics of the first */
+async function measureOne(env: Env, text: string, s: RunStyle, extra: TextExtra, lvl?: number): Promise<TextSeg[]> {
   // small capitals: lower case letters as capitals of 4/5 the size (each stretch measured alone)
   if (s.smallCaps && !s.caps && /\p{Ll}/u.test(text)) {
     const out: TextSeg[] = []
     for (const m of text.matchAll(/\p{Ll}+|[^\p{Ll}]+/gu)) {
       const lower = /\p{Ll}/u.test(m[0])
-      add(out, await measureText(env, lower ? m[0].toUpperCase() : m[0], lower ? { ...s, smallCaps: false, sz: (s.sz ?? env.size) * 0.8 } : { ...s, smallCaps: false }, extra))
+      add(out, await measureOne(env, lower ? m[0].toUpperCase() : m[0], lower ? { ...s, smallCaps: false, sz: (s.sz ?? env.size) * 0.8 } : { ...s, smallCaps: false }, extra, lvl))
     }
     return out
   }
@@ -279,8 +390,7 @@ async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: 
     ...(extra.note ? { note: extra.note } : {}),
     ...(extra.ptab ? { ptab: extra.ptab } : {}),
     ...(extra.marker ? { marker: true } : {}),
-    // (a run of both: right to left when its right-to-left letters are the more)
-    ...(RTL.test(shown) && (!LTR.test(shown) || (shown.match(new RegExp(RTL.source, 'g'))?.length ?? 0) > (shown.match(new RegExp(LTR.source, 'g'))?.length ?? 0)) ? { rtl: true } : {}),
+    ...(lvl !== undefined ? { lvl, ...(lvl & 1 ? { rtl: true } : {}) } : {}),
   }
   if (shown.includes('\t')) seg.leaders = await leaders(env, s, size)
   return [seg]
@@ -428,7 +538,26 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
   }
   const lateCache = lateRuns.get(env) ?? new WeakMap<object, { text: string; segs: TextSeg[] }>()
   lateRuns.set(env, lateCache)
-  if (p.marker && p.marker.text) add(segs, await once(p.marker, () => measureText(env, p.marker!.text + (p.marker!.tab ? '\t' : ''), p.marker!.s, { marker: true })))
+  // the directions of the paragraph's text, worked out over all of it (a space between two runs goes the way both sides do)
+  const base = ps.bidi ? 1 : 0
+  const dirs = new Map<number, Uint8Array>()
+  if (base || p.runs.some((x) => x.t === 'text' && RTL.test(x.text))) {
+    const parts: [number, string][] = []
+    if (p.marker?.text) parts.push([-1, p.marker.text + (p.marker.tab ? '\t' : '')])
+    p.runs.forEach((x, ri) => {
+      if (x.t === 'text') parts.push([ri, (x.fld ? (late.get(ri) ?? x.text) : x.text).replace(/\u00ad/g, '')])
+      else if (x.t === 'field') parts.push([ri, fieldText(x, f)])
+      else if (x.t === 'ref') parts.push([ri, x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text])
+      // (a picture or box; one that floats takes no room in the line)
+      else if (!x.fl) parts.push([ri, '\uFFFC'])
+    })
+    const all = resolveBidi(parts.map((x) => x[1]).join(''), base)
+    let at = 0
+    for (const [ri, t] of parts) dirs.set(ri, all.subarray(at, (at += t.length)))
+  }
+  /** a run's cache key: its text, and the directions it is measured with */
+  const keyOf = (ri: number, text: string) => (dirs.size ? `${text}\0${base}${dirSig(dirs.get(ri) ?? new Uint8Array(0))}` : text)
+  if (p.marker && p.marker.text) add(segs, await once(p.marker, () => measureText(env, p.marker!.text + (p.marker!.tab ? '\t' : ''), p.marker!.s, { marker: true, dirs: dirs.get(-1), base })))
   const code = codeColors(p)
   let at = 0
   for (const [ri, x] of p.runs.entries()) {
@@ -444,24 +573,24 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
           segs.push(
             ...(await once(x, async () => {
               const out: TextSeg[] = []
-              for (const [a, b, c] of code(from, from + x.text.length)) add(out, await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href) }))
+              for (const [a, b, c] of code(from, from + x.text.length)) add(out, await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href), base }))
               return out
             })),
           )
           break
         }
-        const measure = () => measureText(env, text.replace(/\u00ad/g, ''), x.s, { href: linkOf(x.href), tc: x.tc })
-        add(segs, await (x.fld ? byText(x, text, measure) : once(x, measure)))
+        const measure = () => measureText(env, text.replace(/\u00ad/g, ''), x.s, { href: linkOf(x.href), tc: x.tc, dirs: dirs.get(ri), base })
+        add(segs, await (x.fld || dirs.size ? byText(x, keyOf(ri, text), measure) : once(x, measure)))
         break
       }
       case 'field':
-        add(segs, await measureText(env, fieldText(x, f), x.s, { tc: x.tc }))
+        add(segs, await measureText(env, fieldText(x, f), x.s, { tc: x.tc, dirs: dirs.get(ri), base }))
         break
       case 'ref': {
         const text = x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text
         const math = !!x.math || /^"Cambria Math"/.test(x.s.font ?? '')
-        const measure = () => measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math })
-        if (text) add(segs, await (x.fld ? byText(x, text, measure) : once(x, measure)))
+        const measure = () => measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math, dirs: dirs.get(ri), base })
+        if (text) add(segs, await (x.fld || dirs.size ? byText(x, keyOf(ri, text), measure) : once(x, measure)))
         break
       }
       case 'img':
@@ -814,16 +943,26 @@ export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawIt
   // the line's runs in the order they are drawn: a right-to-left paragraph's from its end (its runs' own order kept)
   let parts: [PSeg, number, number, number][] = []
   forEachSeg(m, ln.from, ln.to, (s, a, b, si) => void parts.push([s, a, b, si]))
-  if (rtl) {
-    // runs of left-to-right text next to one another keep their order; the groups and right-to-left runs go from the end
-    const groups: (typeof parts)[] = []
+  // (right-to-left text, and numbers and left-to-right text in it, stand in the order the bidirectional algorithm gives)
+  const base = rtl ? 1 : 0
+  if (rtl || parts.some(([s]) => s.k === 'text' && s.lvl)) {
+    // (the spaces that end the line stand at the paragraph's end of it, whatever text they follow)
+    const ordered: typeof parts = []
+    const levels: number[] = []
+    let trail = 0
     for (const part of parts) {
-      const ltr = !(part[0].k === 'text' && part[0].rtl)
-      const last = groups[groups.length - 1]
-      if (ltr && last && !(last[0][0].k === 'text' && last[0][0].rtl)) last.push(part)
-      else groups.push([part])
+      const [s, a, b, si] = part
+      const own = s.k === 'text' && s.lvl !== undefined ? s.lvl : base
+      const cut = s.k === 'obj' || si < inkEnd.s ? b : si > inkEnd.s ? a : Math.min(b, Math.max(a, inkEnd.i))
+      if (cut > a) ordered.push([s, a, cut, si]), levels.push(own)
+      if (cut < b) {
+        ordered.push([s, cut, b, si]), levels.push(base)
+        if (s.k === 'text') for (let i = cut; i < b; i++) trail += s.adv[i]
+      }
     }
-    parts = groups.reverse().flat()
+    parts = visualOrder(ordered, levels)
+    // (in a right-to-left paragraph they hang out at the left)
+    if (rtl) x -= trail
   }
   for (const [s, a, b, si] of parts) {
     if (s.k === 'obj') {
@@ -882,8 +1021,11 @@ function emit(out: DrawItem[], s: TextSeg, a: number, b: number, x: number, base
     if (s.pieces[mid].to > a) hi = mid
     else lo = mid + 1
   }
-  for (let pk = lo; pk < s.pieces.length && s.pieces[pk].from < b; pk++) {
-    const p = s.pieces[pk]
+  let end = lo
+  while (end < s.pieces.length && s.pieces[end].from < b) end++
+  for (let k = lo; k < end; k++) {
+    // (right-to-left text: its pieces too go from the last to the first)
+    const p = s.pieces[s.rtl ? end - 1 - (k - lo) : k]
     const from = Math.max(a, p.from)
     const to = Math.min(b, p.to)
     if (to <= from) continue

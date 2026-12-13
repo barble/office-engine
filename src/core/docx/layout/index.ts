@@ -39,6 +39,8 @@ export async function readDocx(doc: DocxDocument): Promise<FlowInput> {
   const blocks: Block[] = []
   let meta: DocxMeta | undefined
   await doc.stream({ onBlocks: (b) => b.forEach((x) => blocks.push(x)), onMeta: (m) => (meta = m), initialHoldMs: 0 })
+  // (a field the file never ends: its text goes as written)
+  doc.unfield(blocks)
   const notes = { foot: await doc.notes('foot'), end: await doc.notes('end') }
   return { blocks, meta: meta!, hf: (id) => doc.headerFooter(id), notes }
 }
