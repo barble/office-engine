@@ -55,6 +55,112 @@ describe('xlsx editing', () => {
     expect(v.errors).toEqual([])
   })
 
+  type Held = { hold: boolean; held: (() => void)[] }
+  /** the sample, with the worker's answers about a cell held back on demand (`hold`, until `release`) */
+  async function openHeld() {
+    const v = await viewer({ editable: true, onSave: true }, { wait: false })
+    await v.page.waitForFunction(() => !!window.__setProps)
+    await v.page.evaluate(() =>
+      window.__setProps({
+        src: 'samples/sample.xlsx',
+        onLoad: (client) => {
+          const w = window as unknown as { __cell: Held }
+          w.__cell = { hold: false, held: [] }
+          const call = client.call.bind(client)
+          client.call = async (method, ...args) => {
+            const result = await call(method, ...args)
+            if (method === 'xlsx.cell' && w.__cell.hold) await new Promise<void>((ok) => w.__cell.held.push(ok))
+            return result
+          }
+        },
+      }),
+    )
+    await v.page.locator('.de-ebar').waitFor()
+    const hold = () => v.page.evaluate(() => { (window as unknown as { __cell: Held }).__cell.hold = true })
+    const release = () =>
+      v.page.evaluate(() => {
+        const c = (window as unknown as { __cell: Held }).__cell
+        c.hold = false
+        for (const ok of c.held.splice(0)) ok()
+      })
+    return { v, hold, release }
+  }
+
+  test('F2, then keys typed before the worker has said what the cell holds: they go after its value, not in its place', async () => {
+    const { v, hold, release } = await openHeld()
+    await v.typeCell('J10', 'keep')
+    // what the cell holds is asked of the worker as it is selected, and again by F2: both answers are held
+    await hold()
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.type('abc')
+    const editor = v.page.locator('textarea.de-cell-edit')
+    expect(await editor.count()).toBe(0)
+    expect(await v.shown('J10')).toBe('keep')
+    await release()
+    await v.page.waitForFunction(() => (document.querySelector('textarea.de-cell-edit') as HTMLTextAreaElement | null)?.value === 'keepabc', null, { timeout: 10_000 })
+    await v.page.keyboard.type('d')
+    await v.page.keyboard.press('Enter')
+    await v.waitShown('J10', 'keepabcd')
+    expect(v.errors).toEqual([])
+  })
+
+  test('F2, then another cell, Escape or F2 again before the worker has answered: the keys go where the reader is, the edit asked for is let go', async () => {
+    const { v, hold, release } = await openHeld()
+    const editorIs = (text: string) =>
+      v.page.waitForFunction((t) => (document.querySelector('textarea.de-cell-edit') as HTMLTextAreaElement | null)?.value === t, text, { timeout: 10_000 })
+    await v.typeCell('J10', 'keep')
+    // F2, then down a cell and a key: the key starts an edit there, at once
+    await hold()
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.press('ArrowDown')
+    await v.page.keyboard.type('x')
+    await editorIs('x')
+    // the answer about the cell left behind opens nothing there and leaves this edit alone
+    await release()
+    await v.page.waitForTimeout(300)
+    await editorIs('x')
+    await v.page.keyboard.press('Enter')
+    await v.waitShown('J11', 'x')
+    expect(await v.shown('J10')).toBe('keep')
+    // F2, then Escape: no editor once the answer is there (the formula bar on another cell first: F2 has to ask)
+    await v.formula('J11')
+    await hold()
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.press('Escape')
+    await release()
+    await v.page.waitForTimeout(300)
+    expect(await v.page.locator('textarea.de-cell-edit').count()).toBe(0)
+    // F2 twice with a key between: the key is kept for the edit the second one opens
+    await v.formula('J11')
+    await hold()
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.type('a')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.type('b')
+    await release()
+    await editorIs('keepab')
+    await v.page.keyboard.press('Enter')
+    await v.waitShown('J10', 'keepab')
+    // F2, then another sheet: the answer opens no edit for the sheet left behind, and a key there starts one of its own
+    await v.formula('J11')
+    await hold()
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.locator('.de-tab[role=tab]', { hasText: 'Data' }).click()
+    await v.page.locator('.de-tab[role=tab][aria-selected=true]', { hasText: 'Data' }).waitFor()
+    await release()
+    await v.page.waitForTimeout(300)
+    expect(await v.page.locator('textarea.de-cell-edit').count()).toBe(0)
+    await v.page.keyboard.type('q')
+    await editorIs('q')
+    await v.page.keyboard.press('Escape')
+    expect(v.errors).toEqual([])
+  })
+
   test('Escape discards the edit: a new value, a changed value, and a formula', async () => {
     const v = await open()
     await v.typeCell('J10', 'keep')
@@ -854,6 +960,45 @@ describe('xlsx fill handle and F4 (QA 19/11/2026, N1-019)', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('the fill options tag goes with Undo, and its menu opens under it also from the keyboard', async () => {
+    const v = await open()
+    const tag = v.page.locator('.de-fill-tag')
+    const drag = async (from: string, to: string) => {
+      await v.clickCell(from)
+      const h = (await v.page.locator('.de-fill-handle').first().boundingBox())!
+      const end = await v.cellPoint(to)
+      await v.page.mouse.move(h.x + h.width / 2, h.y + h.height / 2)
+      await v.page.mouse.down()
+      await v.page.mouse.move(end.x, end.y, { steps: 6 })
+      await v.page.mouse.up()
+    }
+    await v.typeCell('K10', '5')
+    await drag('K10', 'K13')
+    await shownIs(v, 'K13', '5')
+    await tag.waitFor()
+    // Undo takes the fill back and the tag with it: it could only write the fill over the cells again
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await shownIs(v, 'K13', '')
+    await tag.waitFor({ state: 'detached' })
+    // the tag's menu from the keyboard: under the tag, not at the corner of the page
+    await drag('K10', 'K13')
+    await tag.waitFor()
+    await tag.focus()
+    await v.page.keyboard.press('Enter')
+    const menu = v.page.locator('.de-ctx[role="menu"]')
+    await menu.waitFor()
+    const t = (await tag.boundingBox())!
+    const m = (await menu.boundingBox())!
+    expect(Math.abs(m.x - t.x)).toBeLessThan(40)
+    expect(m.y).toBeGreaterThanOrEqual(t.y)
+    expect(m.y).toBeLessThan(t.y + t.height + 40)
+    // its own refill keeps the tag
+    await menu.getByText('Fill series').click()
+    await shownIs(v, 'K13', '8')
+    await tag.waitFor()
+    expect(v.errors).toEqual([])
+  })
+
   test('F4 cycles $ on the reference at the caret of a formula', async () => {
     const v = await open()
     await v.clickCell('K10')
@@ -1211,6 +1356,14 @@ describe('xlsx numbers typed in a locale (#17)', () => {
     await v.page.waitForTimeout(300)
   }
   const stylesXml = async (v: Viewer) => (await unzip(new Blob([(await v.save()).bytes]))).text('xl/styles.xml')
+  /** the box shows a size typed once the worker has set it: until then the size the cell had (a fixed wait read that) */
+  const sizeShows = async (v: Viewer, text: string) => {
+    await v.page
+      .waitForFunction((t) => (document.querySelector('input[aria-label="Font size"]') as HTMLInputElement | null)?.value === t, text, { timeout: 10_000 })
+      // (not in time: the comparison below says what is there)
+      .catch(() => {})
+    expect(await sizeBox(v).inputValue()).toBe(text)
+  }
 
   test('de-DE: 1,5 and 1.234,5 are numbers, 1.5 is text; the formula bar shows 1,5 and an edit of it stays 1.5', async () => {
     const v = await openIn('de-DE')
@@ -1225,6 +1378,8 @@ describe('xlsx numbers typed in a locale (#17)', () => {
     await v.clickCell('J10')
     await v.page.keyboard.press('F2')
     await v.page.keyboard.type('0')
+    // (the edit opens once the worker has said what the cell holds: an Enter before that goes to the grid)
+    await v.page.waitForFunction(() => (document.querySelector('textarea.de-cell-edit') as HTMLTextAreaElement | null)?.value === '1,50', null, { timeout: 10_000 })
     await v.page.keyboard.press('Enter')
     await v.page.waitForTimeout(200)
     expect(await v.formula('J10')).toBe('1,5')
@@ -1259,7 +1414,7 @@ describe('xlsx numbers typed in a locale (#17)', () => {
     await typeSize(de, '12.5')
     expect(await sizeBox(de).inputValue()).toBe(was)
     await typeSize(de, '12,5')
-    expect(await sizeBox(de).inputValue()).toBe('12,5')
+    await sizeShows(de, '12,5')
     expect(await stylesXml(de)).toContain('<sz val="12.5"/>')
     expect(de.errors).toEqual([])
 
@@ -1273,10 +1428,10 @@ describe('xlsx numbers typed in a locale (#17)', () => {
     expect(await stylesXml(none)).not.toContain('<sz val="12.5"/>')
     // without a locale the size box alone reads a decimal comma (#17): a size has no grouping
     await typeSize(none, '12,5')
-    expect(await sizeBox(none).inputValue()).toBe('12.5')
+    await sizeShows(none, '12.5')
     expect(await stylesXml(none)).toContain('<sz val="12.5"/>')
     await typeSize(none, '14.5')
-    expect(await sizeBox(none).inputValue()).toBe('14.5')
+    await sizeShows(none, '14.5')
     expect(await stylesXml(none)).toContain('<sz val="14.5"/>')
     expect(none.errors).toEqual([])
   })

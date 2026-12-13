@@ -29,9 +29,12 @@ import type { FontSource } from '../fonts'
 import { FontBook, type TextSpec } from '../font/book'
 import type { Shaper } from '../font/text'
 import { checkedComment, type CommentStore } from '../comments'
-import { slidePage } from '../pptx/draw'
-import { writePdf } from '../pdf/writer'
+import { notesPage, slidePage, slideShare, type SlideShare } from '../pptx/draw'
+import { writePdf, type PdfOptions } from '../pdf/writer'
+import { docxPages, pickPages, readDocx } from '../docx/layout'
 import { pageToSvg } from '../draw/svg'
+import { toPortable } from '../draw/portable'
+import type { DrawItem } from '../draw/types'
 import type { Page } from '../draw/types'
 import type { SlideModel } from '../pptx/types'
 import { workbookPages, type SheetDrawOptions } from '../xlsx/draw'
@@ -285,6 +288,8 @@ export class Engine {
         return this.measure(args[0] as TextSpec[])
       case 'pdf':
         return this.pdf((args[0] ?? {}) as PdfExport)
+      case 'pages':
+        return toPortable(await this.pages((args[0] ?? {}) as PdfExport))
       case 'pptx.svg':
         return pageToSvg(await this.slidePage(await this.need(this.pptx).slide(args[0] as number)))
       case 'xlsx.svg': {
@@ -303,6 +308,10 @@ export class Engine {
         return this.need(this.xlsx).block(args[0] as number, args[1] as number, args[2] as number)
       case 'xlsx.cell':
         return this.need(this.xlsx).cell(args[0] as number, args[1] as number, args[2] as number)
+      case 'xlsx.stats':
+        return this.need(this.xlsx).stats(args[0] as number, args[1] as Range)
+      case 'xlsx.fillTarget':
+        return this.need(this.xlsx).fillTarget(args[0] as number, args[1] as Range)
       case 'xlsx.drawings':
         return readSheetDrawings(this.need(this.xlsx), args[0] as number)
       case 'xlsx.find':
@@ -342,6 +351,12 @@ export class Engine {
    * before `fonts.set`, on an engine that runs where its host does.
    */
   readFont?: (src: string) => Promise<ArrayBuffer | Uint8Array>
+  /**
+   * Writes the PDF file of `pdf` instead of the library's writer (a PDF library of the host's own: PDF/A, signing…):
+   * given the pages of drawing commands and the file's details. Set on an engine that runs where its host does; in a
+   * browser's worker, the host takes the pages with `pages` and runs its backend on its side.
+   */
+  pdfBackend?: (pages: Page[], info: PdfOptions) => Promise<Uint8Array | Blob> | Uint8Array | Blob
   /** the font files of `fonts.set` */
   private fonts = new FontBook([])
 
@@ -355,12 +370,13 @@ export class Engine {
   }
 
   /** a slide laid out as a page, its text in the font files of `fonts.set` */
-  private slidePage(slide: SlideModel): Promise<Page> {
+  private slidePage(slide: SlideModel, share?: SlideShare): Promise<Page> {
     const pkg = this.need(this.pkg)
     return slidePage(slide, {
       fonts: this.fonts,
       part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
       onWarning: (text) => this.warn(text),
+      ...(share ? { share } : {}),
     })
   }
 
@@ -387,7 +403,7 @@ export class Engine {
   }
 
   /** a workbook's sheets as pages (#47): the sheets and pages asked for, numbered through */
-  private async xlsxPdf(wb: XlsxWorkbook, opts: PdfExport): Promise<Blob> {
+  private async sheetPages(wb: XlsxWorkbook, opts: PdfExport): Promise<Page[]> {
     const all = wb.sheets
     const asked = opts.sheets ?? 'all'
     if (asked !== 'all' && asked !== 'active' && !Array.isArray(asked)) throw new Error('`sheets` is a list of sheet indices, \'active\' or \'all\'')
@@ -410,25 +426,67 @@ export class Engine {
       this.warn('The sheets have nothing to print: the PDF has one empty page')
       pages.push({ w: 816, h: 1056, items: [] })
     }
-    const bytes = await writePdf(pages, { ...(opts.title ? { title: opts.title } : {}), onWarning: (text) => this.warn(text) })
-    return new Blob([bytes], { type: 'application/pdf' })
+    return pages
   }
 
-  private async pdf(opts: PdfExport): Promise<Blob> {
-    if (this.xlsx) return this.xlsxPdf(this.xlsx, opts)
+  /**
+   * the pages of `pdf`: a document's pages (`documentPages`), a workbook's (`sheetPages`), or the slides asked for,
+   * their notes pages, links between slides as links between pages
+   */
+  private async pages(opts: PdfExport): Promise<Page[]> {
+    if (this.docx) return this.documentPages(opts)
+    if (this.xlsx) return this.sheetPages(this.xlsx, opts)
     const pres = this.pptx
-    if (!pres) throw new Error('PDF output is written for presentations only so far (p10node/office-engine#44)')
+    if (!pres) throw new Error('PDF output is written for documents, workbooks and presentations')
     const all = pres.meta.slides
     for (const i of opts.slides ?? []) if (!all[i]) throw new Error(`No slide #${i}`)
     // hidden slides only when asked for, even when named: a list of pages does not show what was hidden
     const which = (opts.slides ?? all.map((s) => s.index)).filter((i) => opts.hidden || !all[i].hidden)
     if (!which.length) throw new Error(opts.slides?.length ? 'Every slide asked for is hidden: ask for them with `hidden: true`' : opts.slides ? 'No slides were asked for' : 'Every slide is hidden: ask for them with `hidden: true`')
-    const pages: Page[] = []
+    const slides: Page[] = []
+    const notes: Page[] = []
+    // a link to a slide goes to its page; to one not written, nowhere
+    const at = new Map<number, number>()
+    if (opts.notes !== 'only') which.forEach((s, k) => at.set(s, k))
+    const share = slideShare()
     for (const i of which) {
-      pages.push(await this.slidePage(await pres.slide(i)))
+      const model = await pres.slide(i)
+      const page = await this.slidePage(model, share)
+      if (opts.notes !== 'only') slides.push({ ...page, items: retarget(page.items, at) })
+      if (opts.notes) {
+        const np = await notesPage(page, model.notes, { fonts: this.fonts, w: pres.meta.notesW, h: pres.meta.notesH, onWarning: (text) => this.warn(text) })
+        // after the slides, a notes page is no second bookmark of its slide's title: the slide's own page has it
+        notes.push(opts.notes === 'only' ? np : untitled(np))
+      }
     }
-    const bytes = await writePdf(pages, { ...(opts.title ? { title: opts.title } : {}), onWarning: (text) => this.warn(text) })
-    return new Blob([bytes], { type: 'application/pdf' })
+    return [...slides, ...notes]
+  }
+
+  private async pdf(opts: PdfExport): Promise<Blob> {
+    const pages = await this.pages(opts)
+    const info: PdfOptions = { ...(opts.title ? { title: opts.title } : {}), onWarning: (text) => this.warn(text) }
+    const bytes = this.pdfBackend ? await this.pdfBackend(pages, info) : await writePdf(pages, info)
+    return bytes instanceof Blob ? (bytes.type ? bytes : new Blob([bytes], { type: 'application/pdf' })) : new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/pdf' })
+  }
+
+  /**
+   * A document's pages for its PDF (#48): laid out by the library, its text in the font files of `fonts.set`. Read
+   * again from the file as it would be saved, so the view's own state is not touched.
+   */
+  private async documentPages(opts: PdfExport): Promise<Page[]> {
+    const doc = this.need(this.docx)
+    const pkg = doc.dirty ? new OpcPackage(await ZipArchive.open(new BlobSource(await saveDocx(doc)))) : this.need(this.pkg)
+    const copy = await DocxDocument.open(pkg, doc.mainPath)
+    const all = await docxPages(await readDocx(copy), {
+      fonts: this.fonts,
+      part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
+      onWarning: (text) => this.warn(text),
+    })
+    // (pages the document does not have are the request's mistake: a RangeError)
+    for (const i of opts.pages ?? []) if (!all[i]) throw new RangeError(`No page ${i + 1}: the document has ${all.length}`)
+    const pages = opts.pages ? pickPages(all, opts.pages) : all
+    if (!pages.length) throw new RangeError('No pages were asked for')
+    return pages
   }
 
   /** the comments of the open document */
@@ -481,4 +539,23 @@ export class Engine {
     if (!v) throw new Error(this.kind ? `Operation not available for ${this.kind}` : 'Document not opened')
     return v
   }
+}
+
+/** a page without its title: no bookmark of the outline goes to it */
+function untitled(page: Page): Page {
+  const { title: _title, ...rest } = page
+  return rest
+}
+
+/** links to slides made links to the pages they are written on (`at`: slide → page); those to no page dropped */
+function retarget(items: DrawItem[], at: Map<number, number>): DrawItem[] {
+  const out: DrawItem[] = []
+  for (const it of items) {
+    if (it.t === 'group') out.push({ ...it, items: retarget(it.items, at) })
+    else if (it.t === 'link' && it.dest) {
+      const page = at.get(it.dest.page)
+      if (page !== undefined) out.push({ ...it, dest: { ...it.dest, page } })
+    } else out.push(it)
+  }
+  return out
 }

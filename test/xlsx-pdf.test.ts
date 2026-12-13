@@ -3,6 +3,7 @@
  * the grid shows its cells, and written as a PDF whose text can be extracted.
  */
 import { describe, expect, test } from 'bun:test'
+import type { PortablePages } from '../src/core/draw/portable'
 import type { DrawItem, Page } from '../src/core/draw/types'
 import { MAX_COL, MAX_ROWS } from '../src/core/xlsx/limits'
 import { hfFor, nameAreas, pageSetup, pageSize, parseHeaderFooter, printNames } from '../src/core/xlsx/pagesetup'
@@ -383,6 +384,22 @@ describe('PDF of a workbook', () => {
     // options of another shape are said so, as a list of sheets is
     await expect(engine.call('pdf', [{ sheets: 'foo' as unknown as 'all' }])).rejects.toThrow(/`sheets` is a list/)
     await expect(engine.call('pdf', [{ pages: 3 as unknown as number[] }])).rejects.toThrow(/`pages` is a list/)
+  })
+
+  test('the pages for a backend of the host\'s own, as a deck\'s and a document\'s; that backend writes the workbook\'s PDF', async () => {
+    const { engine } = await open([{ name: 'One', rows: row(1, ['a', 'b']) }, { name: 'Two', rows: row(1, ['c']) }])
+    const portable = (await engine.call('pages', [{ sheets: [1] }])) as PortablePages
+    expect(portable.pages.length).toBe(1)
+    expect(portable.fonts.map((f) => f.family)).toEqual(['Calibri'])
+    let seen = 0
+    engine.pdfBackend = (p, info) => {
+      seen = p.length
+      return new TextEncoder().encode(`%PDF-host ${info.title}`)
+    }
+    const blob = (await engine.call('pdf', [{ title: 'Book' }])) as Blob
+    expect(seen).toBe(2)
+    expect(blob.type).toBe('application/pdf')
+    expect(await blob.text()).toBe('%PDF-host Book')
   })
 
   test('the SVG backend draws the same page', async () => {

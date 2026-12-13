@@ -14,6 +14,7 @@ import { decodeEntities, parseXml } from '../xml'
 import { BUILTIN_FORMATS, isDateFormat } from './numfmt'
 import { readTyped, type TypedNumber } from '../number-input'
 import { parseSheetStyles } from './styles'
+import { getDate1904, isoToSerial, serialSeconds, serialToYmd, setDate1904 } from './formula/dates'
 import type { BookOp, BorderKind, CellInput, ClipCell, ColInfo, FilterValues, FindOptions, FmtPatch, ListRule, ListValues, Merge, Range, Refused, RowAttrs, SetOptions, SheetOp, SheetProgress, XlsxClip, XlsxEditResult } from './types'
 import { LIST_REFUSED, listFormula, mapValidations, stops, validationAt, validationsXml, withinRange, withoutRange, type DataValidation } from './validation'
 import { expandShared, overflows, restore, setColStyle, setColWidth, setFormula, setMerge, setRowHeight, shiftSheet, snapshot, type Snapshot } from './structure'
@@ -655,7 +656,7 @@ export class XlsxEditor {
       case 'clear':
         return this.denyLocked(d, op.range)
       case 'fill':
-        return this.denyLocked(d, op.dir === 'down' ? { ...op.range, r0: op.range.r0 + 1 } : { ...op.range, c0: op.range.c0 + 1 })
+        return this.denyLocked(d, fillWritten(op.range, op.dir, op.mode, op.src))
       case 'paste': {
         const w = op.cells.reduce((m, row) => Math.max(m, row.length), 0)
         if (!op.cells.length || !w) return
@@ -1367,7 +1368,7 @@ export class XlsxEditor {
         return this.paste(sheet, d, op)
       case 'fill':
         await this.wb.ensure(d, op.range.r0, op.range.r1)
-        return this.fill(sheet, d, op.range, op.dir)
+        return this.fill(sheet, d, op.range, op.dir, op.mode, op.src)
       case 'sort':
         await this.wb.ensure(d, op.range.r0, op.range.r1)
         return this.sort(sheet, d, op.range, op.col, !!op.desc, op.order)
@@ -1737,7 +1738,8 @@ export class XlsxEditor {
     return inputs.length ? this.setCells(sheet, inputs) : null
   }
 
-  private fill(sheet: number, d: SheetData, range: Range, dir: 'down' | 'right'): XlsxEditResult {
+  private fill(sheet: number, d: SheetData, range: Range, dir: 'down' | 'right', mode?: 'series', src?: Range): XlsxEditResult {
+    if (mode === 'series' && src) return this.seriesFill(sheet, d, range, dir, src)
     expandShared(d)
     const changes: CellChange[] = []
     for (let r = range.r0; r <= range.r1; r++) {
@@ -1753,6 +1755,93 @@ export class XlsxEditor {
         const nf = sf ? translateFormula(sf, r - sr, c - sc) : undefined
         const ch: CellChange = { key, prev: getEntry(d, r, c), prevF: d.formulas.get(key), next: src ? [src[0], nf ? '=' + nf : src[1], src[2]] : null, nextF: nf }
         if (nf) ch.nextD = d.dynamic.has(sr * MAX_COL + sc)
+        changes.push(ch)
+      }
+    }
+    this.apply(d, changes, 'next')
+    return this.record(sheet, changes, range)
+  }
+
+  /**
+   * Excel's "Fill Series": extrapolate the values of `src` into the rest of `range` (which holds src) instead of
+   * repeating them. A number (or a date, serial or `t="d"`) advances by the difference of its last two source
+   * values (1 when there is only one); anything else repeats the source block. Formulas keep relative references.
+   */
+  private seriesFill(sheet: number, d: SheetData, range: Range, dir: 'down' | 'right', given: Range): XlsxEditResult {
+    // (the source comes from a peer or a host: it is checked before anything is read or changed)
+    const src = seriesSource(range, dir, given)
+    expandShared(d)
+    const changes: CellChange[] = []
+    const xfs = this.wb.styles.xfs
+    const date1904 = this.wb.date1904
+    const iso = (serial: number): string => {
+      const prev = getDate1904()
+      setDate1904(date1904)
+      try {
+        const p = serialToYmd(serial)
+        const secs = serialSeconds(serial)
+        const day = `${p.y.toString().padStart(4, '0')}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`
+        if (!secs) return day
+        const h = Math.floor(secs / 3600)
+        const m = Math.floor((secs % 3600) / 60)
+        const s = Math.round(secs % 60)
+        return `${day}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+      } finally {
+        setDate1904(prev)
+      }
+    }
+    const numeric = (e: Entry | null): { n: number; date: boolean } | null => {
+      if (!e) return null
+      if (e[0] === T_NUM && Number.isFinite(e[1] as number)) return { n: e[1] as number, date: isDateFormat(xfs[e[2]]?.numFmt ?? '') }
+      if (e[0] === T_DATE) {
+        const n = isoToSerial(String(e[1]), date1904)
+        if (n !== null && Number.isFinite(n)) return { n, date: true }
+      }
+      return null
+    }
+    const len = dir === 'down' ? src.r1 - src.r0 + 1 : src.c1 - src.c0 + 1
+    for (let a = dir === 'down' ? range.c0 : range.r0; a <= (dir === 'down' ? range.c1 : range.r1); a++) {
+      const at = (i: number): [number, number] => dir === 'down' ? [src.r0 + i, a] : [a, src.c0 + i]
+      const samples: { e: Entry | null; n: number | null; date: boolean; f?: string }[] = []
+      for (let i = 0; i < len; i++) {
+        const [r, c] = at(i)
+        const e = getEntry(d, r, c)
+        const f = d.formulas.get(r * MAX_COL + c)
+        const v = f ? null : numeric(e)
+        samples.push({ e, n: v?.n ?? null, date: v?.date ?? false, f })
+      }
+      const isNum = samples.length > 0 && samples.every((s) => s.n !== null)
+      const step = isNum ? (len >= 2 ? (samples[len - 1].n! - samples[len - 2].n!) : 1) : 0
+      const last = samples[len - 1]
+      for (let p = dir === 'down' ? range.r0 : range.c0; p <= (dir === 'down' ? range.r1 : range.c1); p++) {
+        const r = dir === 'down' ? p : a
+        const c = dir === 'down' ? a : p
+        if (r >= src.r0 && r <= src.r1 && c >= src.c0 && c <= src.c1) continue
+        if (d.merges.some((m) => m.r0 <= r && r <= m.r1 && m.c0 <= c && c <= m.c1 && (m.r0 !== r || m.c0 !== c))) continue
+        const key = r * MAX_COL + c
+        const k = (dir === 'down' ? r - src.r1 : c - src.c1)
+        const pickIndex = (k - 1) % len
+        const pick = samples[pickIndex]
+        let next: Entry | null = null
+        let nf: string | undefined
+        let dynamicFrom = -1
+        if (pick.f) {
+          // a formula is copied with its relative references, as Excel's fill does
+          const [sr, sc] = at(pickIndex)
+          nf = translateFormula(pick.f, r - sr, c - sc)
+          dynamicFrom = sr * MAX_COL + sc
+          if (pick.e) next = [...pick.e] as Entry
+        } else if (isNum && last.e && step !== 0) {
+          // (as Excel stores it: 15 significant digits, so 0.2 + 0.1 is 0.3 and not 0.30000000000000004; a date-time
+          // has no more than 11 of them, which this leaves as they are)
+          const n = Number((last.n! + step * k).toPrecision(15))
+          if (Number.isFinite(n)) next = last.date && last.e[0] === T_DATE ? [T_DATE, iso(n), last.e[2]] : [last.e[0], n, last.e[2]]
+        } else if (pick.e) {
+          // text, booleans and an unchanged number: repeat the source block
+          next = [...pick.e] as Entry
+        }
+        const ch: CellChange = { key, prev: getEntry(d, r, c), prevF: d.formulas.get(key), next: next ? [next[0], nf ? '=' + nf : next[1], next[2]] : null, nextF: nf }
+        if (nf) ch.nextD = dynamicFrom >= 0 && d.dynamic.has(dynamicFrom)
         changes.push(ch)
       }
     }
@@ -2525,6 +2614,29 @@ function layoutState(d: SheetData): LayoutState {
     gridLines: d.gridLines,
     filter: filterState(d),
   }
+}
+
+/**
+ * The source of a series fill, as it must be: the first rows (columns) of the range along `dir`, across all its
+ * columns (rows). Anything else is refused: the figures come from peers and hosts, and the fill reads them.
+ */
+function seriesSource(range: Range, dir: 'down' | 'right', src: Range): Range {
+  const down = dir === 'down'
+  const [a0, a1, b0, b1] = down ? [src.r0, src.r1, range.r0, range.r1] : [src.c0, src.c1, range.c0, range.c1]
+  if (!Number.isInteger(a0) || !Number.isInteger(a1) || a0 !== b0 || a1 < a0 || a1 > b1) {
+    throw new Error(`The cells a series is filled from must be the first ${down ? 'rows' : 'columns'} of the cells it fills.`)
+  }
+  return down ? { r0: src.r0, r1: src.r1, c0: range.c0, c1: range.c1 } : { c0: src.c0, c1: src.c1, r0: range.r0, r1: range.r1 }
+}
+
+/**
+ * the cells a fill writes: all but those it copies from (the first row / column), or reads the series from (`src`);
+ * none when the range is no more than them
+ */
+function fillWritten(range: Range, dir: 'down' | 'right', mode?: 'series', src?: Range): Range | undefined {
+  const from = mode === 'series' && src ? seriesSource(range, dir, src) : dir === 'down' ? { ...range, r1: range.r0 } : { ...range, c1: range.c0 }
+  const written = dir === 'down' ? { ...range, r0: from.r1 + 1 } : { ...range, c0: from.c1 + 1 }
+  return written.r0 <= written.r1 && written.c0 <= written.c1 ? written : undefined
 }
 
 /** whether the sheet's filter has row `r` hidden */

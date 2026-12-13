@@ -131,6 +131,56 @@ describe('N2-004: tables in pasted HTML', () => {
     await again.call('docx.start')
     expect(got.filter((b) => b.t === 'tbl').length).toBe(before + 1)
   })
+
+  test('undo of a table pasted into a paragraph puts the paragraph back whole; redo, the table between its halves', async () => {
+    const { ed, st } = await editor()
+    const pa = st.blocks.findIndex((b) => text(b).startsWith('This document'))
+    const whole = text(st.blocks[pa])
+    const before = blocksText(st)
+    const tables = () => st.blocks.filter((b) => b.t === 'tbl').length
+    const had = tables()
+    ed.pasteRich(caretAt(String(pa), 4), clip(TABLE))
+    await until(ed, () => tables() === had + 1)
+    ed.undo()
+    await until(ed, () => tables() === had)
+    // (the half after the table was lost: the paragraph came back as its first half, which has its id)
+    expect(text(st.blocks[pa])).toBe(whole)
+    expect(blocksText(st)).toEqual(before)
+    ed.redo()
+    await until(ed, () => tables() === had + 1)
+    expect([text(st.blocks[pa]), st.blocks[pa + 1].t, text(st.blocks[pa + 2])]).toEqual(['This', 'tbl', whole.slice(4)])
+    ed.undo()
+    await until(ed, () => tables() === had)
+    // and the file says the same
+    const again = await DocumentClient.open((await ed['client'].call('save')) as Blob, { worker: false })
+    clients.push(again)
+    const got: Block[] = []
+    again.on('docx:blocks', (b) => got.push(...b))
+    await again.call('docx.start')
+    expect(got.map(text)).toEqual(before)
+  })
+})
+
+describe('table undo where a paragraph is cut in parts', () => {
+  test('a table put after the second part of a paragraph split by a page break: undo takes the table away and keeps both parts', async () => {
+    const { ed, st } = await editor()
+    // (the two parts have the same id)
+    const i = st.blocks.findIndex((b, k) => b.t === 'p' && b.pid !== undefined && st.blocks[k + 1]?.t === 'p' && (st.blocks[k + 1] as Paragraph).pid === b.pid)
+    expect(i).toBeGreaterThan(0)
+    const before = st.blocks.map((b) => (b.t === 'p' ? `p${b.pid}` : b.t))
+    const tables = () => st.blocks.filter((b) => b.t === 'tbl').length
+    const had = tables()
+    ed.input.lastSel = caretAt(String(i + 1))
+    ed.insertTable(1, 1)
+    await until(ed, () => tables() === had + 1)
+    expect(st.blocks[i + 2].t).toBe('tbl')
+    ed.undo()
+    await until(ed, () => tables() === had)
+    expect(st.blocks.map((b) => (b.t === 'p' ? `p${b.pid}` : b.t))).toEqual(before)
+    ed.redo()
+    await until(ed, () => tables() === had + 1)
+    expect(st.blocks[i + 2].t).toBe('tbl')
+  })
 })
 
 describe('N2-005: pictures in pasted HTML', () => {

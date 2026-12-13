@@ -167,7 +167,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   /** the pages are laid out again before this render is painted: what depends on where things are waits for that */
   const relayout = useRef(false)
   const measureRef = useRef<HTMLDivElement>(null)
-  const widthKey = `${contentW}|${meta?.font}|${meta?.sz}`
+  const widthKey = `${contentW}|${meta?.font}|${meta?.sz}|${meta?.tab}`
   const lastKey = useRef(widthKey)
   if (lastKey.current !== widthKey) {
     lastKey.current = widthKey
@@ -663,7 +663,13 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
 
   const replaceMatch = (m: Match, text: string) => opInsert(editor, { a: { pa: m.pa, o: m.a }, f: { pa: m.pa, o: m.b } }, text)
 
-  const docStyle: CSSProperties = { fontFamily: meta?.font, fontSize: meta ? `${meta.sz}pt` : undefined }
+  // (the document's default tab stop, and its lines under the spaces a line ends with: read by `.de-p`)
+  const docStyle = {
+    fontFamily: meta?.font,
+    fontSize: meta ? `${meta.sz}pt` : undefined,
+    '--docx-tab': meta?.tab ? `${meta.tab}pt` : undefined,
+    '--docx-ul-trail': meta?.ulTrail ? 'none' : undefined,
+  } as CSSProperties
 
   // ---- File → Download as / Print: the pages as laid out on screen ----
   useFileOps({
@@ -1012,20 +1018,39 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const jumped = curPage && jumpBi >= curPage.start && jumpBi < curPage.end ? jumpBi : -1
   const atBlock = Math.max(topBlock, caretBi, jumped)
   const activeHeading = headings.reduce((acc, h, i) => (h.bi <= atBlock ? i : acc), -1)
-  const gotoBlock = (bi: number) => {
+  // A block past what is laid out yet (a long document still being measured, a slow machine) is gone to once its page is
+  // there, unless something else has happened meanwhile (`dropJump`, a newer jump): the click was not lost.
+  const waiting = useRef<{ block: Block; id: number; from: ReturnType<typeof jumpFrom> } | null>(null)
+  // (the caret goes to the start of the block: only which block it is matters)
+  const gotoBlock = (bi: number, from = jumpFrom(stampOf(st.blocks[bi], false))) => {
     const sc = scrollRef.current
     const pi = pagesOf(pages, bi)[0]
-    if (!sc || pi < 0) return
+    waiting.current = null
+    if (!sc || !st.blocks[bi]) return
+    if (pi < 0) {
+      const id = jump.current.id + 1
+      jump.current = { id, at: performance.now() }
+      waiting.current = { block: st.blocks[bi], id, from }
+      return
+    }
     setJumpBi(bi)
     scrollToY(tops[pi] - 16)
-    // (the caret goes to the start of the block: only which block it is matters)
-    const from = jumpFrom(stampOf(st.blocks[bi], false))
     afterScroll(() => {
       const el = pagesRef.current?.querySelector(`[data-pa="${bi}"]`)
       if (el) scrollByY(el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 24)
       if (jumpLands(from, stampOf(st.blocks[bi], false))) editor.input.restore({ a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } })
     })
   }
+  useEffect(() => {
+    const w = waiting.current
+    if (!w) return
+    // (the block itself is looked for: blocks put in or taken out before it meanwhile change where it is, and one
+    // rewritten or gone is no longer what was clicked)
+    const bi = w.id === jump.current.id ? st.blocks.indexOf(w.block) : -1
+    if (bi < 0) waiting.current = null
+    else if (pagesOf(pages, bi)[0] >= 0) gotoBlock(bi, w.from)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pages])
 
   // ---- controller: zoom, page, headings, undo ----
   const { ctl, headless } = viewer

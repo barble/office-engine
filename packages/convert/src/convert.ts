@@ -29,13 +29,13 @@ export type Kind = 'docx' | 'xlsx' | 'pptx'
 
 /** what each kind of document can be written as; the first is what it opens as (`docx` for a .doc, an .odt, a .md…) */
 export const WRITES: Record<Kind, readonly Target[]> = {
-  docx: ['docx', 'txt', 'md', 'html'],
+  docx: ['docx', 'pdf', 'txt', 'md', 'html'],
   xlsx: ['xlsx', 'pdf', 'csv', 'tsv'],
   pptx: ['pptx', 'pdf', 'txt'],
 }
 
-/** the issue PDF output of a kind of document waits for */
-const PDF_LATER: Partial<Record<Kind, string>> = { docx: 'p10node/office-engine#48' }
+/** the issue PDF output of a kind of document waits for: none now, every kind is written (kept for a kind added before its PDF) */
+const PDF_LATER: Partial<Record<Kind, string>> = {}
 
 const MIME: Record<string, string> = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -73,12 +73,19 @@ export interface ConvertOptions {
    */
   fonts?: FontFile[]
   /**
-   * PDF output of a presentation: the slides written, by index from 0 (default all); hidden ones only with `hidden`. Of
-   * a workbook: the pages written, by index from 0 among all the pages of its sheets
+   * PDF output of a presentation: the slides written, by index from 0 (default all); hidden ones only with `hidden`.
+   * Of a document or a workbook: its pages (as `pages`)
    */
   slides?: number[]
+  /**
+   * PDF output of a document or a workbook: the pages written, by index from 0 (default all); a workbook's among all
+   * the pages of its sheets
+   */
+  pages?: number[]
   /** PDF output: hidden slides or sheets are written too (default false: not even when `slides` / `sheet` names them) */
   hidden?: boolean
+  /** PDF output of a presentation: notes pages after the slides (`true`), or instead of them (`'only'`) */
+  notes?: boolean | 'only'
   /** gives up the conversion: the promise rejects with an `AbortError` */
   signal?: AbortSignal
 }
@@ -171,10 +178,11 @@ const pdfInput = () => new ConvertError('A PDF file cannot be converted: it is o
 
 /**
  * What the input's own bytes already refuse, before a thread or the font list is waited for: a PDF file (nothing reads
- * its pages here), and PDF output of a document (none yet). Undefined when the engine has to decide.
+ * its pages here), and PDF output of a kind of document that has none yet (`PDF_LATER`: the file's kind is looked for
+ * only when one waits). Undefined when the engine has to decide.
  */
 export async function refusedBytes(data: Uint8Array, name: string | undefined, to: Target | undefined): Promise<ConvertError | undefined> {
-  return pdfRefused(data, name) ?? (to === 'pdf' ? pdfLater(await kindOfBytes(data)) : undefined)
+  return pdfRefused(data, name) ?? (to === 'pdf' && Object.keys(PDF_LATER).length ? pdfLater(await kindOfBytes(data)) : undefined)
 }
 
 /** a PDF file as input, which is never converted: told at once, by its first bytes */
@@ -237,8 +245,10 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
       throw new ConvertError(`A ${KIND_NAME[info.kind]} cannot be written as ${to.toUpperCase()}: ${WRITES[info.kind].map((t) => t.toUpperCase()).join(', ')}`, 'unsupported')
     }
     const call = (method: string, ...args: unknown[]) => engine.call(method as never, args)
-    /** PDF output: text is set in the font files given, else the system's */
-    const useFonts = async () => {
+
+    let out: Blob | string
+    /** the font files PDFs are set in: the fonts given, else the system's */
+    const pdfFonts = async () => {
       // the fonts read from the disk by their paths, files no conversion has to read twice
       engine.readFont = readFontFile
       listeners.add((event, data) => {
@@ -247,8 +257,6 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
       await call('fonts.set', opts.fonts ?? (await systemFonts()))
       aborted(opts.signal)
     }
-
-    let out: Blob | string
     if (info.kind === 'docx') {
       // the blocks come as events while the body is read; `docx.start` resolves once it is read whole
       const blocks: Block[] = []
@@ -261,7 +269,15 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
       aborted(opts.signal)
       if (failed) throw new Error(failed)
       if (to === 'docx') out = (await call('save')) as Blob
-      else if (to === 'txt') out = docxToText(blocks)
+      else if (to === 'pdf') {
+        await pdfFonts()
+        const pages = opts.pages ?? opts.slides
+        if (pages?.some((i) => !Number.isInteger(i) || i < 0)) throw new ConvertError('Pages are counted from 0', 'unsupported')
+        out = (await call('pdf', { ...(pages ? { pages } : {}), title: baseName(name) }).catch((e: unknown) => {
+          // (pages the document does not have: the request's, not the file's)
+          throw e instanceof RangeError ? new ConvertError(e.message, 'unsupported') : e
+        })) as Blob
+      } else if (to === 'txt') out = docxToText(blocks)
       else {
         const images = await pictureData(blocks, (t) => call('part', t) as Promise<Blob>)
         out = to === 'md' ? docxToMarkdown(blocks, images) : docxToHtml(blocks, { title: baseName(name), images })
@@ -269,13 +285,14 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
     } else if (info.kind === 'xlsx') {
       if (to === 'xlsx') out = (await call('save')) as Blob
       else if (to === 'pdf') {
-        await useFonts()
+        await pdfFonts()
         // one sheet when one is named, else every sheet shown; `slides` (Gotenberg's page ranges) are the PDF's pages
+        const pages = opts.pages ?? opts.slides
         const sheets = opts.sheet !== undefined && opts.sheet !== '' ? [sheetIndex(info, opts.sheet)] : 'all'
         if (Array.isArray(sheets) && info.xlsx!.sheets[sheets[0]].hidden && !opts.hidden) throw new ConvertError('The sheet asked for is hidden: ask for it with `hidden: true`', 'unsupported')
         if (sheets === 'all' && !info.xlsx!.sheets.length) throw new ConvertError('The workbook has no worksheets to print: its chart sheets are not printed', 'unsupported')
         if (sheets === 'all' && !opts.hidden && info.xlsx!.sheets.every((s) => s.hidden)) throw new ConvertError('Every sheet is hidden: ask for them with `hidden: true`', 'unsupported')
-        out = (await call('pdf', { sheets, ...(opts.slides ? { pages: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) }).catch((e: Error) => {
+        out = (await call('pdf', { sheets, ...(pages ? { pages } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) }).catch((e: Error) => {
           // pages asked for that the sheets do not have: the request's mistake
           throw /^No page \d+/.test(e.message) ? new ConvertError(e.message, 'unsupported') : e
         })) as Blob
@@ -290,7 +307,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
     } else {
       if (to === 'pptx') out = (await call('save')) as Blob
       else if (to === 'pdf') {
-        await useFonts()
+        await pdfFonts()
         const all = info.pptx!.slides
         if (opts.slides) for (const i of opts.slides) if (!Number.isInteger(i) || i < 0 || i >= all.length) throw new ConvertError(`No slide ${i + 1}: the presentation has ${all.length}`, 'unsupported')
         // every slide hidden, or none asked for: the request, not the file. Seen here, in the slides the file has, not
@@ -300,7 +317,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
           const what = opts.slides?.length ? 'Every slide asked for is hidden: ask for them with `hidden: true`' : opts.slides ? 'No slides were asked for' : 'Every slide is hidden: ask for them with `hidden: true`'
           throw new ConvertError(what, 'unsupported')
         }
-        out = (await call('pdf', { ...(opts.slides ? { slides: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) })) as Blob
+        out = (await call('pdf', { ...(opts.slides ? { slides: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), ...(opts.notes ? { notes: opts.notes } : {}), title: baseName(name) })) as Blob
       } else {
         const slides: SlideModel[] = []
         for (const s of info.pptx!.slides) {

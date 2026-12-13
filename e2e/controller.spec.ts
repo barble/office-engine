@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { ViewerController, ViewerState } from '../src'
-import { docxBlocks, docxParas, paraText, runsOf, fromB64, useBrowser, viewer, xlsxSheet, type Viewer } from './harness'
+import { docxBlocks, docxParas, paraText, runsOf, fromB64, testTime, useBrowser, viewer, xlsxSheet, type Viewer } from './harness'
 
 useBrowser()
 
@@ -107,7 +107,8 @@ describe('controller and headless mode', () => {
       await v.page.waitForFunction(() => !!window.__setProps)
       await v.page.evaluate(() => window.__setProps({ src: 'samples/slow-old.docx' }))
       await v.page.waitForFunction(() => window.__ctl.snapshot().loading)
-      for (let i = 0; !oldRequest && i < 50; i++) await v.page.waitForTimeout(10)
+      // (asked for some time after the loading begins: half a second was too short on a slow machine)
+      for (const until = Date.now() + 15_000; !oldRequest && Date.now() < until; ) await v.page.waitForTimeout(20)
       expect(oldRequest).toBeDefined()
       await v.page.evaluate((kind) => window.__overlap(1, { src: `samples/sample.${kind}` }), kind)
       await v.waitEvent('load')
@@ -276,6 +277,40 @@ describe('controller and headless mode', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('docx: select all while a long paste is still being laid out: formatting reaches the whole document', async () => {
+    const v = await viewer({ controller: true, src: 'samples/sample.docx', headless: true, editable: true, onSave: true, hostControls: true })
+    const { page } = v
+    await until(v, 's.editing')
+    // the sample's text, table included, replaced by plain paragraphs (a format does nothing on a table)
+    await v.selectText('Quarterly Report', 'end')
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.type('Line 0')
+    // pasted, the 150 lines are measured a few per render, and the pages at the end cut again meanwhile
+    await page.evaluate((text) => {
+      const data = new DataTransfer()
+      data.setData('text/plain', text)
+      document.querySelector('.de-pages')!.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertFromPaste', dataTransfer: data, bubbles: true, cancelable: true, composed: true }))
+    }, Array.from({ length: 150 }, (_, i) => `\nLine ${i + 1}`).join(''))
+    await until(v, 's.page && s.page.count > 3')
+    await page.keyboard.press('ControlOrMeta+a')
+    // a page cut again under the select-all replaced the nodes of its DOM range, which the browser left collapsed in
+    // the text: taken for a caret the reader had put there, the select-all was dropped and Bold went to that caret
+    await page.waitForTimeout(150)
+    await page.evaluate(() => window.__ctl.format({ op: 'toggle', mark: 'bold' }))
+    await until(v, 's.format.bold')
+    // the select-all is still held after that: a shortcut from the keyboard (Ctrl held, then the letter) reaches it all too
+    await page.keyboard.press('ControlOrMeta+i')
+    await until(v, 's.format.italic')
+    await page.evaluate(() => window.__ctl.save())
+    const saved = await v.waitEvent('save')
+    const paras = (await docxParas(fromB64(saved.b64 as string))).filter((p) => paraText(p).startsWith('Line '))
+    expect(paras).toHaveLength(151)
+    expect(paras.filter((p) => !runsOf(p).every((r) => r.s.b)).map(paraText)).toEqual([])
+    expect(paras.filter((p) => !runsOf(p).every((r) => r.s.i)).map(paraText)).toEqual([])
+    expect(v.errors).toEqual([])
+  })
+
+  // (150 lines typed, a key at a time: half a minute here, more than the usual 90 s on a busy machine)
   test('docx: select all, then a host control: formatting reaches the whole document, not only the pages shown', async () => {
     const v = await viewer({ controller: true, src: 'samples/sample.docx', headless: true, editable: true, onSave: true, hostControls: true })
     const { page } = v
@@ -306,7 +341,7 @@ describe('controller and headless mode', () => {
     const notBold = paras.filter((p) => !runsOf(p).every((r) => r.s.b)).map((p) => JSON.stringify(runsOf(p).map((r) => [r.text, r.s.b ?? null])))
     expect(notBold).toEqual([])
     expect(v.errors).toEqual([])
-  })
+  }, testTime(240_000))
 
   test("xlsx: the active cell's format through the controller", async () => {
     const v = await viewer({ controller: true, src: 'samples/sample.xlsx', editable: true, onSave: true, headless: true })

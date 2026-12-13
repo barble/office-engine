@@ -93,14 +93,24 @@ export function paraLines(el: HTMLElement): Lines {
  */
 export function lineStarts(el: HTMLElement, ys: number[]): number[] | undefined {
   const top = el.getBoundingClientRect().top
-  // the paragraph's runs, each one element: an object, or a text node
+  // the paragraph's runs, each one element: an object, a tab laid out to its stop, or a text node
   const runs: { o: number; n: number; el: HTMLElement; text?: Text }[] = []
   for (const sp of el.querySelectorAll<HTMLElement>(':scope > [data-o], :scope > a > [data-o]')) {
     if (sp.hasAttribute('data-empty')) continue
-    const o = Number(sp.dataset.o)
-    if (sp.hasAttribute('data-obj')) runs.push({ o, n: 1, el: sp })
-    else if (sp.childNodes.length === 1 && sp.firstChild!.nodeType === 3) runs.push({ o, n: (sp.firstChild as Text).length, el: sp, text: sp.firstChild as Text })
-    else return undefined
+    let o = Number(sp.dataset.o)
+    if (sp.hasAttribute('data-obj')) {
+      runs.push({ o, n: 1, el: sp })
+      continue
+    }
+    for (let c = sp.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3) {
+        if ((c as Text).length) runs.push({ o, n: (c as Text).length, el: sp, text: c as Text })
+      }
+      // (the tab has no width of its own: it is where the gap before it is)
+      else if (c.nodeType === 1 && (c as Element).classList.contains('de-tabchar') && c.textContent === '\t') runs.push({ o, n: 1, el: c as HTMLElement })
+      else return undefined
+      o += c.textContent!.length
+    }
   }
   if (!runs.length) return undefined
   const len = runs[runs.length - 1].o + runs[runs.length - 1].n

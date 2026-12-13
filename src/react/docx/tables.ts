@@ -119,6 +119,25 @@ export function deleteCol(t: Table, g: number): Table | null {
   return { ...t, rows: rows.filter((r) => r.cells.length), cols: total && cols.length ? scaleCols(cols, total) : cols }
 }
 
+/** whether two top-level blocks are the same one: a paragraph by its id, a table by its id or its body item */
+export function sameBlock(a: Block, b: Block): boolean {
+  if (a.t === 'p') return b.t === 'p' && a.pid !== undefined && a.pid === b.pid
+  if (a.t === 'tbl') return b.t === 'tbl' && ((a.tid !== undefined && a.tid === b.tid) || (a.item !== undefined && a.item === b.item))
+  return false
+}
+
+/**
+ * `next`, to take the place of `body[bi, bi + count)`, without the blocks the body already holds elsewhere: a table, or a
+ * paragraph none of whose parts is in that range. An undo, a redo or a collaborator's table edit brings back blocks it
+ * saw taken away; when another edit kept them meanwhile (a collaborator's table put between them), they would be there
+ * twice: two tables in the editor and one in the file.
+ */
+export function notElsewhere(body: Block[], bi: number, count: number, next: Block[]): Block[] {
+  const range = body.slice(bi, bi + count)
+  const outside = [...body.slice(0, bi), ...body.slice(bi + count)]
+  return next.filter((b) => !outside.some((x) => sameBlock(x, b)) || (b.t === 'p' && range.some((x) => sameBlock(x, b))))
+}
+
 /** New table model (rows × cols) with simple single borders. */
 export function newTable(rowsN: number, colsN: number, width: number, mk: () => Paragraph): Table {
   const border = '0.5pt solid #000000'

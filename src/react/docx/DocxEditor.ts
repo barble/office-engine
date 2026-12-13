@@ -12,7 +12,7 @@ import type { DocumentClient } from '../../core/worker/client'
 import { opDelete, opInsert, opInsertRuns, ordered, RichInput, type ReplaceOpts, type RichHost } from '../edit/input'
 import { htmlToParas, type PastedCell, type PastedPara } from '../../core/html'
 import { docxBodyHtml, docxToText } from '../file/text'
-import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, insertCol, insertRow, mergeCells, newTable, patchCells, rectOf, setBorders, tableFromRows, unmergeCell, type BorderPreset, type CellRect } from './tables'
+import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, insertCol, insertRow, mergeCells, newTable, notElsewhere, patchCells, rectOf, sameBlock, setBorders, tableFromRows, unmergeCell, type BorderPreset, type CellRect } from './tables'
 import { changeSpans, hasChanges, resolveRuns, trackEdit } from './track'
 import type { Lines } from './paginate'
 import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, plen, rebaseRuns, rlen, runAt, runsText, shiftPa, splitRuns, type Pos, type RRun, type Sel } from '../edit/rich'
@@ -832,10 +832,57 @@ export class DocxEditor implements RichHost<Paragraph> {
     return empty
   }
 
-  /** table undo / redo: paragraphs still in place keep their current text (edited since, maybe by collaborators) */
-  private keepCurrent(list: Block[], bi: number, count: number): Block[] {
+  /**
+   * where the blocks of `list` stand now: the block they start at and how many of them follow in a row (`runOf`).
+   * A paragraph cut in parts by page breaks has its id on every part: the part the others follow is the one. Nothing:
+   * the first of them is gone (a collaborator removed it). `empty`: where an empty list stood.
+   */
+  private placeOf(list: Block[], empty: number): { bi: number; n: number } | undefined {
+    const first = list[0]
+    if (!first) return { bi: empty, n: 0 }
+    let best: { bi: number; n: number } | undefined
+    this.st.blocks.forEach((x, i) => {
+      if (x !== first && !sameBlock(first, x)) return
+      const n = this.runOf(list, i)
+      // (as many after one part as after another: the part itself, when it is still the block the list has)
+      if (!best || n > best.n || (n === best.n && x === first)) best = { bi: i, n }
+    })
+    // (a block without an id that is no longer the same object: where it was)
+    return best ?? (first.t === 'p' || first.t === 'tbl' ? undefined : { bi: empty, n: this.runOf(list, empty) })
+  }
+
+  /**
+   * how many blocks from `bi` on are blocks of `list`: as many as it holds, unless a collaborator's edit took some away
+   * or put others between them (those stay)
+   */
+  private runOf(list: Block[], bi: number): number {
+    // each block of the list stands for one (another part of the same paragraph, after it, is not one of them)
+    const left = [...list]
+    let n = 0
+    for (; bi + n < this.st.blocks.length; n++) {
+      const x = this.st.blocks[bi + n]
+      const j = left.includes(x) ? left.indexOf(x) : left.findIndex((b) => sameBlock(b, x))
+      if (j < 0) break
+      left.splice(j, 1)
+    }
+    return n
+  }
+
+  /**
+   * table undo / redo, `list` taking the place of the blocks of `from`. A paragraph still in place keeps what it holds
+   * now (edited since, maybe by a collaborator, or shown anew). Unless the entry itself wrote it (a pasted table split
+   * it: `from` has its first half) and nobody edited it since: it becomes what `list` has, whole again. A block the
+   * document holds elsewhere is not put in again.
+   */
+  private keepCurrent(list: Block[], from: Block[], bi: number, count: number): Block[] {
     const cur = new Map(this.st.blocks.slice(bi, bi + count).flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
-    return list.map((b) => (b.t === 'p' && b.pid !== undefined && cur.has(b.pid) ? cur.get(b.pid)! : b))
+    const kept = list.map((b) => {
+      const now = b.t === 'p' && b.pid !== undefined ? cur.get(b.pid) : undefined
+      if (!now) return b
+      const was = from.find((x) => x.t === 'p' && x.pid === now.pid)
+      return was && was !== b && this.sameNow(was, now) ? b : now
+    })
+    return notElsewhere(this.st.blocks, bi, count, kept)
   }
 
   /** counts the edits of paragraphs, here and by collaborators, to tell which came first */
@@ -900,10 +947,10 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (e.page) this.repage(e.page.undo)
     if (e.hf) this.rehf(e.hf.undo)
     if (e.blocks) {
-      const bi = this.whereNow(e.blocks.after, String(e.blocks.bi))
+      const at = this.placeOf(e.blocks.after, e.blocks.bi)
       // the blocks were removed by a collaborator: nothing left to undo
-      if (bi === undefined) return
-      this.replaceBlocks(Number(bi), e.blocks.after.length, this.keepCurrent(e.blocks.before, Number(bi), e.blocks.after.length), e.selBefore, false)
+      if (!at) return
+      this.replaceBlocks(at.bi, at.n, this.keepCurrent(e.blocks.before, e.blocks.after, at.bi, at.n), e.selBefore, false)
       this.future.push(e)
       return
     }
@@ -942,9 +989,9 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (e.page) this.repage(e.page.redo)
     if (e.hf) this.rehf(e.hf.redo)
     if (e.blocks) {
-      const bi = this.whereNow(e.blocks.before, String(e.blocks.bi))
-      if (bi === undefined) return
-      this.replaceBlocks(Number(bi), e.blocks.before.length, this.keepCurrent(e.blocks.after, Number(bi), e.blocks.before.length), e.selAfter, false)
+      const at = this.placeOf(e.blocks.before, e.blocks.bi)
+      if (!at) return
+      this.replaceBlocks(at.bi, at.n, this.keepCurrent(e.blocks.after, e.blocks.before, at.bi, at.n), e.selAfter, false)
       this.history.push(e)
       return
     }
@@ -1222,6 +1269,27 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (anchorP && (added.length || removed.length || changed)) {
       const list = next.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined)
       this.sendParas(anchorP.pid!, list.map((p) => paraSpec([p])), removed.map((p) => p.pid!))
+    } else if (!anchorP && (added.length || removed.length)) {
+      // no paragraph of the range stays (a table and the empty paragraph after it, taken away or brought back by a
+      // collaborator's edit or the undo of it): those going are taken out on their own, those coming are written after
+      // the paragraph before the range, else before the one after it. The tables of the range that are new to the file
+      // are written next and go right after that paragraph, in front of them. (As everywhere a table is written: one
+      // that stays between that paragraph and the range is not stepped over, the file has the new blocks before it.)
+      if (removed.length) this.sendParas(removed[0].pid!, [], removed.slice(1).map((p) => p.pid!))
+      if (added.length) {
+        const near = (from: number, step: number) => {
+          for (let i = from; i >= 0 && i < this.st.blocks.length; i += step) {
+            const b = this.st.blocks[i]
+            if (b.t === 'p' && b.pid !== undefined) return this.partsOf(this.st.blocks, b.pid, i)
+          }
+          return null
+        }
+        const specs = added.map((p) => paraSpec([p]))
+        const prev = near(bi - 1, -1)
+        const after = prev ? null : near(bi + next.length, 1)
+        if (prev) this.sendParas(prev[0].pid!, [paraSpec(prev), ...specs])
+        else if (after) this.sendParas(after[0].pid!, [...specs, paraSpec(after)])
+      }
     }
     for (const b of before) if (b.t === 'tbl' && !nextKeys.has(key(b)) && (b.tid !== undefined || b.item !== undefined)) this.send('docx.table', { tid: b.tid ?? -1, item: b.item, spec: null }, [], [])
     next.forEach((b, i) => {
@@ -1644,6 +1712,11 @@ export class DocxEditor implements RichHost<Paragraph> {
   private latest(p: Paragraph): Paragraph {
     for (let n = this.heir.get(p); n; n = this.heir.get(p)) p = n
     return p
+  }
+
+  /** whether `now` is the block `was`, as it was put in the document: nobody edited it since (converted again, at most) */
+  sameNow(was: Block, now: Block): boolean {
+    return was === now || (was.t === 'p' && this.latest(was) === now)
   }
 
   /** takes in the answer of a style call: the picker's list and, when styles look different now, what shows them */

@@ -396,6 +396,11 @@ describe('sections, headers and footers', () => {
     expect(files).toContain('word/footer1.xml')
   })
 
+  test('the default tab width of the file is the default tab stop of the document', async () => {
+    expect((await open(doc(String.raw`\deftab420 a\tab b\par`))).meta.tab).toBe(21)
+    expect((await open(doc(String.raw`a\tab b\par`))).meta.tab).toBe(36)
+  })
+
   test('left / right headers of facing pages', async () => {
     const rtf = doc(String.raw`\facingp\sectd{\headerl\pard Left\par}{\headerr\pard Right\par} body\par`)
     const xml = await part(rtf)

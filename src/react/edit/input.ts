@@ -65,6 +65,8 @@ export interface RichHost<P extends RichPara = RichPara> {
 }
 
 const NAV = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'])
+/** keys that only hold or switch a modifier */
+const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'NumLock', 'ScrollLock', 'Fn', 'FnLock', 'Hyper', 'Super', 'Symbol', 'SymbolLock', 'OS'])
 
 export function ordered(host: RichHost, s: Sel): [Pos, Pos] {
   const c = host.cmp(s.a.pa, s.f.pa)
@@ -492,8 +494,13 @@ export class RichInput {
   private attachedRoot: HTMLElement | null = null
   private commandSelection: Sel | null = null
   formatting = false
-  /** select all: the model selection covers every paragraph, the DOM one only what is rendered */
-  private override: { model: Sel; dom: Sel } | null = null
+  /** select all: the model selection covers every paragraph, the DOM one only what is rendered (`acts`: when it was made) */
+  private override: { model: Sel; dom: Sel; acts: number } | null = null
+  /** presses in the text and keys that move the caret, so far: what the reader does to the selection comes with one */
+  private acts = 0
+  private onAct = () => {
+    this.acts++
+  }
   /**
    * The caret an edit asked for, until the DOM shows it: the next key press can come before the view is rebuilt, and
    * the DOM caret is then still where the edit was made (typing without a pause across a paragraph break).
@@ -523,6 +530,7 @@ export class RichInput {
     root.addEventListener('compositionend', this.onCompEnd)
     root.addEventListener('keydown', this.onKeyDown)
     root.addEventListener('mousedown', this.onMouseDown)
+    root.addEventListener('pointerdown', this.onAct)
     root.addEventListener('focus', this.onFocus)
     root.addEventListener('copy', this.onCopy)
     root.addEventListener('cut', this.onCopy)
@@ -543,6 +551,7 @@ export class RichInput {
     r.removeEventListener('compositionend', this.onCompEnd)
     r.removeEventListener('keydown', this.onKeyDown)
     r.removeEventListener('mousedown', this.onMouseDown)
+    r.removeEventListener('pointerdown', this.onAct)
     r.removeEventListener('focus', this.onFocus)
     r.removeEventListener('copy', this.onCopy)
     r.removeEventListener('cut', this.onCopy)
@@ -608,6 +617,18 @@ export class RichInput {
    */
   repair(): boolean {
     const root = this.root
+    const ov = this.override
+    if (root && ov && !this.composing) {
+      // a select-all the rebuilt pages no longer show: the nodes of its DOM range were replaced (pages cut again while a
+      // long paste is laid out) and the browser left the selection collapsed, or shorter, somewhere in the text. It is
+      // drawn again over the pages now shown, or a format right after it would go to that caret. Not when the reader
+      // has pressed in the text or moved the caret since: that selection is theirs and takes the select-all's place
+      // (onSelChange), as does one changed with no rebuild at all.
+      const active = (root.getRootNode() as Document | ShadowRoot).activeElement
+      const now = this.readSel()
+      if (active !== root || this.acts !== ov.acts || (now && sameSel(now, ov.dom))) return false
+      return this.selectAll()
+    }
     const seen = this.seen
     if (!root || this.composing || this.override || !seen || seen.isConnected || !this.lastSel) return false
     const s = selPoints(root)
@@ -673,7 +694,7 @@ export class RichInput {
     // (the first and last elements may be parts of paragraphs split across pages: what they show)
     const dom: Sel = first && last ? { a: { pa: first.dataset.pa!, o: partOf(first)[0] }, f: { pa: last.dataset.pa!, o: Math.min(partOf(last)[1], plen(this.host.para(last.dataset.pa!)!.runs)) } } : all
     this.restore(dom)
-    this.override = { model: all, dom: this.readSel() ?? dom }
+    this.override = { model: all, dom: this.readSel() ?? dom, acts: this.acts }
     this.host.onSelection?.(all)
     return true
   }
@@ -851,6 +872,14 @@ export class RichInput {
   }
 
   private onKeyDown = (e: KeyboardEvent) => {
+    this.keyDown(e)
+    // a key left to the browser may move the caret by itself (an arrow, a key the IME takes, Ctrl+E on a Mac): that is
+    // the reader's doing. Not one that only holds a modifier, nor a command handled here (Ctrl+B leaves the selection
+    // where it is; what changes it says so through `restore`).
+    if (!MODIFIER_KEYS.has(e.key) && !e.defaultPrevented) this.acts++
+  }
+
+  private keyDown(e: KeyboardEvent) {
     if (e.isComposing || this.composing) return
     const mod = e.metaKey || e.ctrlKey
     const k = e.key.toLowerCase()
@@ -941,6 +970,7 @@ export class RichInput {
   private pressed = -1e9
 
   private onMouseDown = () => {
+    this.acts++
     this.expected = null
     this.pressed = performance.now()
   }

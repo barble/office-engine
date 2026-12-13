@@ -135,6 +135,8 @@ for (const kind of ['docx', 'pptx'] as const) {
     await v.waitEvent('load', 2)
     await settle(v)
     await selectTarget(v, kind, 1)
+    // (published once the new view has read the selection: a fixed wait read it before, on a busy machine)
+    await v.page.waitForFunction(() => window.__ctl.snapshot().format !== null, null, { timeout: 10_000 }).catch(() => {})
     const before = (await state(v)).format
     expect(before).not.toBeNull()
     // The old editor also hears this selection change; its null notification must be ignored.
@@ -145,8 +147,7 @@ for (const kind of ['docx', 'pptx'] as const) {
     await settle(v)
     expect((await state(v)).format).toEqual(before)
     await v.page.evaluate(() => window.__ctl.format({ op: 'size', pt: 23 }))
-    await settle(v)
-    expect((await state(v)).format?.size).toBe(23)
+    await sizeIs(v, 23)
     expect(v.errors).toEqual([])
   })
 

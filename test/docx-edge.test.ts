@@ -56,6 +56,23 @@ describe('documents without a section (no body sectPr)', () => {
   })
 })
 
+describe('document settings', () => {
+  test('the default tab stop and the lines under the spaces a line ends with are read from the settings part', async () => {
+    const plain = await open(await bareDocx('<w:p><w:r><w:t>a</w:t></w:r></w:p>'))
+    expect(plain.meta.tab).toBeUndefined()
+    expect(plain.meta.ulTrail).toBeUndefined()
+    // 420 twips: the 2 characters of a Chinese document; the compatibility option East Asian Word writes
+    const set = await open(await bareDocx('<w:p><w:r><w:t>a</w:t></w:r></w:p>', { settings: '<w:defaultTabStop w:val="420"/><w:compat><w:ulTrailSpace/></w:compat>' }))
+    expect(set.meta.tab).toBe(21)
+    expect(set.meta.ulTrail).toBe(true)
+    // an option turned off; a default tab stop that is none (0), or wider than a page of Word can be: Word's half inch
+    for (const bad of ['0', '-720', '40000', 'x']) {
+      const off = await open(await bareDocx('<w:p><w:r><w:t>a</w:t></w:r></w:p>', { settings: `<w:defaultTabStop w:val="${bad}"/><w:compat><w:ulTrailSpace w:val="0"/></w:compat>` }))
+      expect([bad, off.meta.tab, off.meta.ulTrail]).toEqual([bad, undefined, undefined])
+    }
+  })
+})
+
 describe('page number fields', () => {
   test('a field with switches, and SECTIONPAGES, are written as they were when their paragraph is edited', async () => {
     const fld = (instr: string) => `<w:fldSimple w:instr=" ${instr} "><w:r><w:t>1</w:t></w:r></w:fldSimple>`

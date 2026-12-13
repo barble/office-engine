@@ -7,8 +7,9 @@ import type { XOp } from '../../collab/xlsx-ops'
 import type { POp } from '../../collab/pptx-ops'
 import type { PptxCollabResult } from '../../collab/pptx-worker'
 import type { CanonStyle, DocxMeta, Block, EditOp, EditResult, HFSet, HFSetResult, PageSet, PageSetResult, ParaSpec, StyleInfo, StyleLook, StyleSetResult, TableOp } from '../docx/types'
-import type { BlockOut, BookOp, CellDetail, CellInput, FilterValues, FindMatch, FindOptions, FmtPatch, ListValues, Range, Refused, SetOptions, SheetOp, SheetProgress, WorkbookMeta, XlsxClip, XlsxEditResult } from '../xlsx/types'
+import type { BlockOut, BookOp, CellDetail, CellInput, FilterValues, FindMatch, FindOptions, FmtPatch, ListValues, Range, RangeStats, Refused, SetOptions, SheetOp, SheetProgress, WorkbookMeta, XlsxClip, XlsxEditResult } from '../xlsx/types'
 import type { SheetDrawing } from '../xlsx/drawings'
+import type { PortablePages } from '../draw/portable'
 import type { PParaSpec, PresentationMeta, ShapeOp, SlideModel, SlideOp } from '../pptx/types'
 import type { FontSource } from '../fonts'
 import type { TextMeasure, TextSpec } from '../font/book'
@@ -25,16 +26,24 @@ export interface MeasuredText extends Omit<TextMeasure, 'pieces'> {
 export type FileKind = DocKind | 'pdf'
 
 export interface PdfExport {
-  /** the slides written, by index (default all); hidden ones only with `hidden` */
+  /** presentations: the slides written, by index (default all); hidden ones only with `hidden` */
   slides?: number[]
   /** hidden slides (or sheets) are written too (default false: not even when `slides` / `sheets` names them) */
   hidden?: boolean
   /** a workbook: the sheets written, by index, or the active one, or all of them (default all); hidden ones only with `hidden` */
   sheets?: number[] | 'active' | 'all'
-  /** a workbook: the pages written, by their place among all the pages of the sheets (from 0; default all) */
+  /**
+   * a document or a workbook: the pages written, from 0 (default all); a workbook's by their place among all the
+   * pages of the sheets written
+   */
   pages?: number[]
   /** the document's title in the file's metadata */
   title?: string
+  /**
+   * notes pages (each slide smaller at the top, its notes under it): `true` after all the slides (as LibreOffice
+   * writes them), `'only'` instead of the slides
+   */
+  notes?: boolean | 'only'
 }
 
 export interface OpenParams {
@@ -132,6 +141,10 @@ export interface Methods {
   'xlsx.load'(sheet: number): void
   'xlsx.block'(sheet: number, r0: number, r1: number): BlockOut
   'xlsx.cell'(sheet: number, r: number, c: number): CellDetail | undefined
+  /** count and sum of the cells in a range, for the sheet's status bar */
+  'xlsx.stats'(sheet: number, range: Range): RangeStats
+  /** the last row a double-click on the fill handle fills down to: the neighbouring data's end, else null */
+  'xlsx.fillTarget'(sheet: number, range: Range): number | null
   /** the sheet's pictures and charts, where they are anchored */
   'xlsx.drawings'(sheet: number): SheetDrawing[]
   /** cells whose shown value (or formula) contains the text */
@@ -207,6 +220,11 @@ export interface Methods {
   'pptx.svg'(index: number): string
   /** a page of a sheet (from 0; the sheet printed alone) as an SVG picture, drawn as the PDF draws it */
   'xlsx.svg'(sheet: number, page?: number): string
+  /**
+   * The pages `pdf` would write, as drawing commands for a backend of the host's own (see `fromPortable`): font files
+   * once, text naming them by index
+   */
+  pages(opts?: PdfExport): PortablePages
   /** a PDF file's bytes from `start` to `end` (excluded), as pdf.js asks for them */
   'pdf.read'(start: number, end: number): Uint8Array
   /** collaboration (src/collab): a shared XLSX operation, outside the undo history; `rec` reverts it */

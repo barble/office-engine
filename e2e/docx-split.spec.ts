@@ -176,6 +176,33 @@ describe('a paragraph longer than the rest of a page', () => {
   })
 })
 
+describe('a paragraph whose tabs are laid out', () => {
+  test('is cut between two lines too: tabs to stops set, in an indented paragraph, with a line under them', async () => {
+    // 12 lines, each a number, a tab and words that wrap: the tabs are elements laid out to their stops
+    const lines = Array.from({ length: 12 }, (_, i) => `${i + 1}.\t${words(16 + (i % 3) * 7, i)}`)
+    const text = lines.join('\n')
+    const runs = (rPr: string) => `<w:r>${rPr}${text.split(/(\t|\n)/).map((x) => (x === '\t' ? '<w:tab/>' : x === '\n' ? '<w:br/>' : `<w:t xml:space="preserve">${x}</w:t>`)).join('')}</w:r>`
+    for (const [pPr, rPr] of [
+      ['<w:tabs><w:tab w:val="left" w:pos="1000"/></w:tabs>', ''],
+      ['<w:ind w:left="720" w:hanging="720"/>', ''],
+      ['', '<w:rPr><w:u w:val="single"/></w:rPr>'],
+    ]) {
+      const v = await open(bareDocx(filler(28) + `<w:p><w:pPr>${pPr}</w:pPr>${runs(rPr)}</w:p>`))
+      const fr = await fragments(v, 28)
+      expect([pPr + rPr, fr.map((f) => f.page)]).toEqual([pPr + rPr, [1, 2]])
+      expect(fr.map((f) => f.text).join('')).toBe(text)
+      // the first part fills its page (to a line or two from the bottom: no last line alone on the next), cut where a line ends
+      expect(fr[0].bottom).toBeGreaterThanOrEqual(-1)
+      expect(fr[0].bottom).toBeLessThan(36)
+      expect(Math.abs(fr[1].top)).toBeLessThan(1)
+      expect(/[\n ]$/.test(fr[0].text)).toBe(true)
+      // the tabs of both parts are at their stops
+      expect(await v.page.evaluate(() => document.querySelectorAll('.de-pages [data-pa="28"] .de-tabchar:not([data-on])').length)).toBe(0)
+      expect(v.errors).toEqual([])
+    }
+  })
+})
+
 /** words that occur once each: `n1q n2q …` */
 const uniq = (n: number) => Array.from({ length: n }, (_, i) => `n${i + 1}q`).join(' ')
 

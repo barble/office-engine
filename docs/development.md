@@ -117,6 +117,18 @@ The `*-built.spec.ts` files run against `dist/`: `bun run build` first (they ref
 
 `E2E_BROWSER=firefox bun run test:e2e` (or `webkit`) runs the suite in Playwright's Firefox / WebKit (`bunx playwright install firefox`): a look at another engine. The suite is kept green in Chromium; what differs elsewhere is listed in [Features](features.md#browsers).
 
+`E2E_CPU=4 bun run test:e2e` has Chromium run the page four times slower (CPU throttling), as a busy CI runner may, and gives each test four times as long: a look for tests that read the page after a fixed wait or too short a one, and for what a slow machine does differently (a click before the layout has reached its target, keys typed before the worker has answered). The whole suite takes about 2.5 times as long.
+
+Docker containers started or stopped while the suite runs make Chromium drop the requests in flight (`net::ERR_NETWORK_CHANGED`): documents then fail to load after 30 s, many tests in a row. On Linux, run the suite in a network namespace of its own (`sudo unshare -n`, then `ip link set lo up` and the suite as your user).
+
+CI runs a test that fails once more (`--retry=1`, unit and browser tests). One that passes then is listed in the run's summary and as a warning (`scripts/retried.sh`): a flaky test, to fix.
+
+The collaboration fuzz test for DOCX (`test/collab-docx.test.ts`, "concurrent typing … converge") lets two editors edit the same paragraphs with random delays, then compares them and their saved files. A seed says what is tried, not how the timers interleave it, so the same seed does not fail twice in the same way: a rare difference is found by running thousands.
+
+- `FUZZ_SEEDS=3000 bun test test/collab-docx.test.ts -t converge` runs seeds 1 to 3000 instead of the few the suite has: about a third of a second each on a quiet machine. `FUZZ_FROM=5000` starts elsewhere.
+- `FUZZ_MIX` picks what the steps do: `plain` (the usual mix), `tables` (half the steps insert a table, type in a cell, undo or redo) or `cells` (typing in cells, undo and redo). The usual mix hardly ever puts those together: it passed 2000 of 2000 seeds on a tree where `tables` failed 49 of 1000. Given without `FUZZ_SEEDS`, it runs the suite's seeds of that mix only.
+- When the copies differ, the test prints the last steps and the room's last batches. Read which operations the difference involves, then run a mix weighted to those.
+
 `bun test` only runs `test/` (`bunfig.toml`); `bun run test:e2e` runs `e2e/`.
 
 ## Site (GitHub Pages)

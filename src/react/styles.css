@@ -401,12 +401,24 @@
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: break-word;
-  tab-size: 36pt;
-  -moz-tab-size: 36pt;
+  /* where a tab goes without a tab stop set: the document's default tab stop, half an inch when it sets none */
+  tab-size: var(--docx-tab, 36pt);
+  -moz-tab-size: var(--docx-tab, 36pt);
+  /* The lines under and through text are drawn under the spaces a line starts with, and not under those it ends
+     with, as Word draws them; under those too in a document that says so (--docx-ul-trail: none, Word's "draw underline
+     on trailing spaces"). Left to itself a browser that knows the property skips both ends, the others neither. */
+  text-decoration-skip-spaces: var(--docx-ul-trail, end);
 }
 .de-p > span { white-space: inherit; }
-/* a tab laid out to a tab stop (docx/tabs.ts): no width of its own, the gap to the stop before it, filled where the stop says */
-.de-tabchar[data-on] { tab-size: 0; -moz-tab-size: 0; }
+/* (the tabs of a code block are those of an editor of code: every 8 characters from where the line starts) */
+.de-p.de-code { tab-size: 8; -moz-tab-size: 8; }
+/* A tab laid out to a tab stop (docx/tabs.ts): no width of its own. The gap to the stop stands before it: a no-break
+   space made as wide as the gap (--docx-gap: what is added to its own width), so that the lines under and through the
+   text of the run go on across the gap (a browser draws none under a tab, nor under padding), and what fills the gap
+   where the stop says. What follows the tab ends the spaces before it: they are not the spaces the line ends with. */
+.de-tabchar[data-on] { tab-size: 0; -moz-tab-size: 0; letter-spacing: 0; }
+.de-tabchar[data-on]::before { content: '\a0'; letter-spacing: var(--docx-gap, 0px); text-decoration-skip-spaces: none; }
+.de-tabchar[data-on]::after { content: '\200b'; }
 .de-tabchar[data-on][data-ld="dot"] { background: radial-gradient(circle, currentColor 0.55px, transparent 0.75px) left bottom 0.22em / 4px 2px repeat-x; }
 .de-tabchar[data-on][data-ld="middleDot"] { background: radial-gradient(circle, currentColor 0.55px, transparent 0.75px) left center / 4px 2px repeat-x; }
 .de-tabchar[data-on][data-ld="hyphen"] { background: linear-gradient(90deg, currentColor 60%, transparent 60%) left bottom 0.42em / 5px 1px repeat-x; }
@@ -578,8 +590,18 @@
   pointer-events: none;
   z-index: 3;
 }
-.de-tabs[hidden] {
+.de-tabs[hidden],
+.de-tab-bar[hidden] {
   display: none;
+}
+/* the tabs scroll on their own; the figures stay put at the right, out of their scroll box */
+.de-tab-bar {
+  display: flex;
+  align-items: stretch;
+  height: 34px;
+  flex: none;
+  background: var(--de-head);
+  border-top: 1px solid var(--de-border);
 }
 .de-tabs {
   display: flex;
@@ -592,6 +614,11 @@
   border-top: 1px solid var(--de-border);
   overflow-x: auto;
   scrollbar-width: thin;
+}
+.de-tab-bar > .de-tabs {
+  flex: 1;
+  min-width: 0;
+  border-top: 0;
 }
 .de-tab {
   flex: none;
@@ -607,6 +634,21 @@
   font-weight: 600;
   box-shadow: inset 0 2px 0 var(--de-tab-ink);
 }
+/* the selected range's sum / count / average, beside (not inside) the scrolling tabs */
+.de-tab-stats {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 10px 0 14px;
+  border-left: 1px solid var(--de-border);
+  background: var(--de-head);
+  color: var(--de-head-ink);
+  font: 12px/1 var(--de-font-mono);
+  white-space: nowrap;
+  user-select: none;
+}
+.de-tab-stats span { display: inline-flex; gap: 4px; }
 
 /* ---------------------------------------------------------------- pptx */
 .de-thumbs {
@@ -1127,6 +1169,9 @@
 /* the corner of the selection: dragged to copy it down / right */
 .de-fill-handle { position: absolute; z-index: 4; box-sizing: border-box; width: 8px; height: 8px; border: 1px solid var(--de-page); background: var(--de-accent); cursor: crosshair; }
 .de-fill-preview { position: absolute; z-index: 3; box-sizing: border-box; border: 1px dashed var(--de-sheet-ink); pointer-events: none; }
+/* Excel's fill-options tag, below the filled cells' corner */
+.de-fill-tag { position: absolute; z-index: 5; box-sizing: border-box; display: flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 1px solid var(--de-border); border-radius: var(--de-radius); background: var(--de-pop); color: var(--de-muted); cursor: pointer; }
+.de-fill-tag:hover { background: var(--de-hover-soft); color: var(--de-text); }
 .de-cell-edit-fx { background: transparent; color: transparent; caret-color: var(--de-sheet-ink); box-shadow: none; }
 .de-cell-edit-fx::selection { color: transparent; background: var(--de-accent-soft); background: color-mix(in srgb, var(--de-accent) 25%, transparent); }
 .de-fassist-at { position: absolute; z-index: 30; }

@@ -10,16 +10,18 @@ useBrowser()
 
 const TARGET = 'alpha TARGETWORD omega'
 
-async function open(): Promise<Viewer> {
+/** `cpu`: the page that many times slower, from before the document is read */
+async function open(fillers = 300, cpu = 0): Promise<Viewer> {
   const blob = await parasToDocx([
     { runs: [{ text: 'Start here' }] },
     { runs: [{ text: TARGET }] },
     { runs: [{ text: 'NEIGHBOR line' }] },
-    ...Array.from({ length: 300 }, (_, i) => ({ runs: [{ text: `Filler ${i + 1}` }] })),
+    ...Array.from({ length: fillers }, (_, i) => ({ runs: [{ text: `Filler ${i + 1}` }] })),
     { heading: 1, runs: [{ text: 'Far heading' }] },
     { runs: [{ text: 'After the heading' }] },
   ])
   const v = await viewer({ editable: true })
+  if (cpu) await (await v.ctx.newCDPSession(v.page)).send('Emulation.setCPUThrottlingRate', { rate: cpu })
   await v.page.evaluate((bytes) => window.__setProps({ src: new Uint8Array(bytes), name: 'jump.docx' }), [...new Uint8Array(await blob.arrayBuffer())])
   await v.ready('docx')
   return v
@@ -150,6 +152,19 @@ test('a field gone to while the outline is on its way keeps the keys typed', asy
   await v.page.keyboard.type('abc')
   expect(await input.inputValue()).toBe('NEIGHBORabc')
   expect(await v.pagesText()).not.toContain('abcFar heading')
+  expect(v.errors).toEqual([])
+})
+
+test('a heading not laid out yet when it is clicked in the outline (a long document, a slow machine) is gone to once it is', async () => {
+  // the pages are cut as the blocks are measured, a batch per render: slowed from the start, the far heading is not on a
+  // page yet when it is clicked, and the click was lost
+  const v = await open(600, 6)
+  await v.selectText('Start here', 'start')
+  await v.btn('Document outline').click()
+  await v.page.locator('.de-outline-item', { hasText: 'Far heading' }).click()
+  await v.page.waitForFunction(() => getSelection()?.anchorNode?.parentElement?.closest('[data-pa]')?.textContent === 'Far heading', null, { timeout: 60_000 })
+  await v.page.keyboard.type('Z')
+  await v.page.waitForFunction(() => document.querySelector('.de-pages')?.textContent?.includes('ZFar heading'))
   expect(v.errors).toEqual([])
 })
 

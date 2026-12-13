@@ -3,6 +3,10 @@ import type { Block, EditOp, EditResult, Paragraph, Table } from '../src/core/do
 import { DocumentClient } from '../src/core/worker/client'
 import { DocxEditor, type DocState, type FormatState } from '../src/react/docx/DocxEditor'
 import { runsText, type RRun, type Sel } from '../src/react/edit/rich'
+import { opEnter } from '../src/react/edit/input'
+import { BlobSource } from '../src/core/source'
+import { ZipArchive } from '../src/core/zip'
+import { bareDocx, para } from './docx-builder'
 
 const clients: DocumentClient[] = []
 afterEach(() => {
@@ -445,5 +449,45 @@ describe('DOCX lists in tables the editor regenerates (#27)', () => {
     expect(ed.para(a)?.marker?.text).toBe('•')
     expect(runsText(ed.para(b)!.runs as RRun[])).toBe('Two')
     expect(lists(st.blocks)).toEqual(lists((await editor(await client.call('save'))).st.blocks))
+  })
+})
+
+describe('distributed (scattered) paragraphs: w:jc distribute', () => {
+  const caret = (pa: string, o: number): Sel => ({ a: { pa, o }, f: { pa, o } })
+  const xml = async (blob: Blob, part = 'word/document.xml') => (await ZipArchive.open(new BlobSource(blob))).text(part)
+  const jcs = (x: string) => [...x.matchAll(/<w:jc w:val="([^"]+)"\/>/g)].map((m) => m[1])
+
+  test('distribute is read as its own alignment, apart from justified text', async () => {
+    const { ed } = await editor(await bareDocx(para('scattered', '<w:jc w:val="distribute"/>') + para('justified', '<w:jc w:val="both"/>')))
+    expect([ed.para('0')?.ps.align, ed.para('1')?.ps.align]).toEqual(['distribute', 'justify'])
+  })
+
+  test('a paragraph set to distribute is saved as w:jc distribute and read back as such', async () => {
+    const { client, ed } = await editor(await bareDocx(para('abc def')))
+    ed.setPara({ align: 'distribute' }, { align: 'distribute' }, caret('0', 0))
+    await settle(ed)
+    expect(ed.para('0')?.ps.align).toBe('distribute')
+    const saved = await client.call('save')
+    expect(jcs(await xml(saved))).toEqual(['distribute'])
+    const again = await editor(saved)
+    expect(again.ed.para('0')?.ps.align).toBe('distribute')
+  })
+
+  test('a paragraph split in two keeps its alignment (read, model, written), and justified text still writes both', async () => {
+    const { client, ed } = await editor(await bareDocx(para('abcdef', '<w:jc w:val="distribute"/>') + para('ghi', '<w:jc w:val="both"/>')))
+    opEnter(ed, caret('0', 3))
+    await settle(ed)
+    ed.setPara({ indL: 0.5 }, {}, caret('2', 0))
+    await settle(ed)
+    const saved = await client.call('save')
+    expect(jcs(await xml(saved))).toEqual(['distribute', 'distribute', 'both'])
+    const again = await editor(saved)
+    expect([0, 1, 2].map((i) => again.ed.para(String(i))?.ps.align)).toEqual(['distribute', 'distribute', 'justify'])
+  })
+
+  test('a style given the alignment keeps it in the file', async () => {
+    const { client } = await editor(await bareDocx(para('abc')))
+    await client.call('docx.styleSet', 'Normal', { align: 'distribute' })
+    expect(jcs(await xml(await client.call('save'), 'word/styles.xml'))).toEqual(['distribute'])
   })
 })
