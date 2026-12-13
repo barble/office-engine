@@ -278,6 +278,8 @@ export interface XlsxEditResult {
    * none, so this, not a count of results, says what the history holds
    */
   history?: { undo: number; redo: number }
+  /** a fill of mode `auto`: what it amounted to, `series` when at least one column (row) was continued, else `copy` */
+  filled?: 'copy' | 'series'
   /** a sort: the rows of `range` in their new order (as `order` of the sort operation); left out past 20,000 rows */
   sorted?: number[]
   /** a filter operation: the rows the filter hides after it (as `hidden` of the operation) */
@@ -309,10 +311,13 @@ export type SheetOp =
   | { op: 'rowHeight'; r0: number; r1: number; px: number }
   | { op: 'freeze'; rows: number; cols: number }
   /**
-   * Fills `range` from its first row / column. `mode: 'series'`: extrapolate the source values in `src`
-   * (a number's step, a date's step) instead of repeating them; the part of `range` inside `src` is left as it is.
+   * Fills `range` from its first row / column. `mode: 'series'`: continue the source values in `src` (the linear trend
+   * of numbers and dates, text that ends in a number counted up) instead of repeating them; the part of `range`
+   * inside `src` is left as it is. `mode: 'auto'` (also with `src`): the drag of the fill handle, which decides per
+   * column (row) as Excel does: two or more numbers or dates continue, one number is copied, one date or text with a
+   * number counts up, anything else repeats the source block (`XlsxEditResult.filled` says what it amounted to).
    */
-  | { op: 'fill'; range: Range; dir: 'down' | 'right'; mode?: 'series'; src?: Range }
+  | { op: 'fill'; range: Range; dir: 'down' | 'right'; mode?: 'series' | 'auto'; src?: Range }
   /** clears the contents of every cell of the range (the rows not shown yet included); formats stay */
   /** `hidden`: the rows the sheet's filter hides are cleared too (the cells were cut) */
   | { op: 'clear'; range: Range; hidden?: boolean }

@@ -104,8 +104,8 @@ export function drawPara(pb: PBox, from: number, to: number, x: number, y: numbe
   // the box of shading and borders: around the text between the indents, the borders' padding outside it
   const bl = ps.bLeft ? bs(ps.bLeft) + bw(ps.bLeft) / 2 : 0
   const br = ps.bRight ? bs(ps.bRight) + bw(ps.bRight) / 2 : 0
-  const boxL = x + pb.m.indL - bl
-  const boxR = x + pb.width - pb.m.indR + br
+  const boxL = x + pb.m.padL - bl
+  const boxR = x + pb.width - pb.m.padR + br
   // (a part joined to the one above / below reaches it: no gap between their shadings or side borders)
   const boxT = top - (first && pb.joinTop ? pb.before : 0)
   const boxB = y + h + (last && pb.joinBottom ? pb.after : 0)

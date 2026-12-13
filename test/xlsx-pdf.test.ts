@@ -7,7 +7,7 @@ import type { PortablePages } from '../src/core/draw/portable'
 import type { DrawItem, Page } from '../src/core/draw/types'
 import { MAX_COL, MAX_ROWS } from '../src/core/xlsx/limits'
 import { hfFor, nameAreas, pageSetup, pageSize, parseHeaderFooter, printNames } from '../src/core/xlsx/pagesetup'
-import { SheetDrawer, workbookPages } from '../src/core/xlsx/draw'
+import { MergeIndex, SheetDrawer, workbookPages } from '../src/core/xlsx/draw'
 import { FontBook } from '../src/core/font/book'
 import { Engine } from '../src/core/worker/engine'
 import { parseXml } from '../src/core/xml'
@@ -340,6 +340,142 @@ describe('cells drawn as the grid draws them', () => {
     // (the chart's labels are set in Helvetica, which the test's fonts do not have)
     expect(warnings.filter((w) => !w.includes('Helvetica'))).toEqual([])
   })
+  /** the lines of a page with a stroke, in page coordinates: [x0, y0, x1, y1, width, 'r,g,b'] */
+  function edges(page: Page): [number, number, number, number, number, string][] {
+    return flat(page.items)
+      .filter((e) => e.it.t === 'path' && e.it.stroke?.paint.t === 'color')
+      .map(({ it, m }) => {
+        const p = it as Extract<DrawItem, { t: 'path' }>
+        const pts = p.d.flatMap((s) => (s.k === 'Z' || s.k === 'C' ? [] : [[m[0] * s.x + m[2] * s.y + m[4], m[1] * s.x + m[3] * s.y + m[5]]]))
+        const paint = p.stroke!.paint
+        const c = paint.t === 'color' ? paint.color : { r: 0, g: 0, b: 0 }
+        return [pts[0][0], pts[0][1], pts[1][0], pts[1][1], p.stroke!.width, `${c.r},${c.g},${c.b}`] as [number, number, number, number, number, string]
+      })
+  }
+  const LEFT = 0.7 * 96
+  const TOP = 0.75 * 96
+  const vertical = (page: Page, x: number) => edges(page).filter(([x0, , x1]) => x0 === x1 && Math.abs(x0 - x) < 0.01)
+  const horizontal = (page: Page, y: number) => edges(page).filter(([, y0, , y1]) => y0 === y1 && Math.abs(y0 - y) < 0.01)
+
+  test('the border of an edge two cells share: the heavier one, one line when they weigh the same', async () => {
+    // (the grid does not choose: each cell has its borders inside its own box, side by side, so Excel's rule is used)
+    // side by side: the shared edge is 64 px from the sheet's left
+    const across = async (a: number, b: number) => vertical((await page0({ name: 'B', rows: row(1, [{ s: a }, { s: b }]) })).page, LEFT + 64)
+    // one above the other: 20 px from its top
+    const down = async (a: number, b: number) => horizontal((await page0({ name: 'B', rows: row(1, [{ s: a }]) + row(2, [{ s: b }]) })).page, TOP + 20)
+    for (const lines of [across, down]) {
+      // thin against thick: the thick one, whichever cell has it
+      for (const [a, b] of [[S.boxed, S.thick], [S.thick, S.boxed]]) {
+        const one = await lines(a, b)
+        expect(one.length).toBe(1)
+        expect([one[0][4], one[0][5]]).toEqual([3, '192,0,0'])
+      }
+      // equal: drawn once
+      const equal = await lines(S.boxed, S.boxed)
+      expect(equal.map((l) => [l[4], l[5]])).toEqual([[1, '0,0,0']])
+      expect((await lines(S.thick, S.thick)).length).toBe(1)
+    }
+    // the same weight and style in other colors: the right (lower) cell's
+    const tie = await page0({ name: 'B', rows: row(1, [{ s: S.boxed }, { s: S.thinRed }]) + row(2, [{ s: S.thinRed }, { s: S.boxed }]) })
+    expect(vertical(tie.page, LEFT + 64).map((l) => l[5])).toEqual(['192,0,0', '0,0,0'])
+    // (column A: the lower cell is red; column B: the lower cell is black)
+    expect(horizontal(tie.page, TOP + 20).map((l) => l[5])).toEqual(['192,0,0', '0,0,0'])
+    // double over a thick one of the same weight (a double line is two lines of 1 px)
+    const mixed = await page0({ name: 'D', rows: row(1, [{ s: S.double }]) + row(2, [{ s: S.thick }]) })
+    expect(edges(mixed.page).filter(([, y0, , y1]) => y0 === y1 && Math.abs(y0 - (TOP + 20)) < 1.5).map((l) => [l[1], l[5]])).toEqual([[TOP + 19, '0,0,0'], [TOP + 21, '0,0,0']])
+  })
+
+  test('at the edge of a page a cell draws the border it has: the cell across the break is on another page', async () => {
+    const lines = (page: Page) => edges(page).filter(([, y0, , y1]) => y0 === y1)
+    const ys = (page: Page) => [...new Set(lines(page).map((l) => Math.round(l[1])))]
+    // 80 rows of cells boxed all around: each page has a line above its first row, and one under each of its rows
+    const boxed = await open([{ name: 'P', rows: Array.from({ length: 80 }, (_, i) => row(i + 1, [{ s: S.boxed, v: i }, { s: S.boxed }])).join('') }])
+    const { pages } = await workbookPages(boxed.wb, [0], opts())
+    expect(pages.length).toBe(2)
+    const rows = pages.map((p) => texts(p).filter((t) => /^\d+$/.test(t.text)).length)
+    expect(rows[0] + rows[1]).toBe(80)
+    expect(pages.map((p) => ys(p).length)).toEqual([rows[0] + 1, rows[1] + 1])
+    // a thick border under the last row of a page and a thin one over the first row of the next: each on its page
+    const cut = await open([{ name: 'B', rows: [1, 2, 3, 4, 5].map((r) => row(r, [{ s: r === 3 ? S.thick : r === 4 ? S.boxed : 0, v: r }])).join(''), tail: '<rowBreaks count="1" manualBreakCount="1"><brk id="3" max="16383" man="1"/></rowBreaks>' }])
+    const two = (await workbookPages(cut.wb, [0], opts())).pages
+    expect(two.length).toBe(2)
+    expect(horizontal(two[0], TOP + 60).map((l) => [l[4], l[5]])).toEqual([[3, '192,0,0']])
+    expect(horizontal(two[1], TOP).map((l) => [l[4], l[5]])).toEqual([[1, '0,0,0']])
+  })
+
+  test('the border of a merged cell against its neighbour: the same rule', async () => {
+    // A1:B2 merged, boxed (thin); C1 has thick borders, C2 none: its right edge is thick beside C1 and thin beside C2
+    const rows = row(1, [{ s: S.boxed, v: 'm' }, { s: S.boxed }, { s: S.thick }]) + row(2, [{ s: S.boxed }, { s: S.boxed }])
+    const { page } = await page0({ name: 'M', rows, tail: '<mergeCells count="1"><mergeCell ref="A1:B2"/></mergeCells>' })
+    const right = vertical(page, LEFT + 128).sort((p, q) => p[1] - q[1])
+    // (a solid line sticks out by half its width at each end, to join the corners)
+    expect(right.map((l) => [Math.round((l[1] + l[3]) / 2), l[4], l[5]])).toEqual([
+      [TOP + 10, 3, '192,0,0'],
+      [TOP + 30, 1, '0,0,0'],
+    ])
+  })
+
+  /** the x ranges a text's clip covers, as the rectangles of the clip path: [from, to] */
+  function clipOf(items: DrawItem[], text: string): [number, number][] | undefined {
+    const has = (xs: DrawItem[]): boolean => xs.some((x) => (x.t === 'text' ? x.text === text : x.t === 'group' && has(x.items)))
+    let found: [number, number][] | undefined
+    const walk = (xs: DrawItem[]) => {
+      for (const x of xs) {
+        if (x.t !== 'group' || !has(x.items)) continue
+        if (x.clip) {
+          const rects: [number, number][] = []
+          let xsOf: number[] = []
+          for (const s of x.clip) {
+            if (s.k === 'M') xsOf = [s.x]
+            else if (s.k === 'L') xsOf.push(s.x)
+            else if (s.k === 'Z') rects.push([Math.min(...xsOf), Math.max(...xsOf)])
+          }
+          found = rects
+        }
+        walk(x.items)
+      }
+    }
+    walk(items)
+    return found
+  }
+
+  test('tilted text runs over the cells beside it, as the grid draws it: not past one with a fill, and not when it wraps', async () => {
+    const long = 'a tilted text much wider than its cell'
+    const alone = await page0({ name: 'T', rows: row(1, [{ s: S.tilt, v: long }]) })
+    // the whole text, its clip far wider than the cell (64 px)
+    expect(texts(alone.page).map((t) => t.text)).toContain(long)
+    expect(clipOf(alone.page.items, long)).toEqual([[0, 4064]])
+    // a cell with a fill two columns on is drawn after it in the grid: it covers the text where they meet
+    const covered = await page0({ name: 'T', rows: row(1, [{ s: S.tilt, v: long }, null, { s: S.band }]) })
+    expect(texts(covered.page).map((t) => t.text)).toContain(long)
+    expect(clipOf(covered.page.items, long)).toEqual([[0, 128], [192, 4064]])
+    // wrapped text is clipped to its cell, as is text a number's side (right) puts at the end
+    const wrapped = await page0({ name: 'T', rows: row(1, [{ s: S.tiltWrap, v: long }]) })
+    expect(clipOf(wrapped.page.items, long)).toEqual([[0, 64]])
+    // a turned quarter keeps its clip
+    const up = await page0({ name: 'T', rows: row(1, [{ s: S.up, v: 'up up up up' }]) })
+    expect(clipOf(up.page.items, 'up up up up')).toEqual([[0, 64]])
+  })
+
+  test('&D and &T are written in the time zone asked for, the process\'s own without one', async () => {
+    const hf = '<headerFooter><oddHeader>&amp;L&amp;D &amp;T</oddHeader></headerFooter>'
+    const { wb, engine } = await open([{ name: 'Z', rows: row(1, ['x']), tail: hf }])
+    // 23:30 UTC on 8 December: the next morning in Tokyo, the afternoon in Los Angeles
+    const date = new Date(Date.UTC(2026, 11, 8, 23, 30))
+    const header = async (timeZone?: string) => textOf((await workbookPages(wb, [0], { ...opts(), date, ...(timeZone ? { timeZone } : {}) })).pages[0]).replace(/\s/g, '')
+    expect(await header('Asia/Tokyo')).toContain('12/9/20268:30AM')
+    expect(await header('America/Los_Angeles')).toContain('12/8/20263:30PM')
+    expect(await header('UTC')).toContain('12/8/202611:30PM')
+    // (a name with spaces around it, in another case: the zone it names)
+    expect(await header(' asia/tokyo ')).toContain('12/9/20268:30AM')
+    // the default is the machine's own, as before
+    const own = `${date.toLocaleDateString('en-US')} ${date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`.replace(/\s/g, '')
+    expect(await header()).toContain(own)
+    // a zone nobody knows is the request's mistake, told before a page is drawn
+    await expect(workbookPages(wb, [0], { ...opts(), timeZone: 'Mars/Olympus' })).rejects.toThrow(/Unknown time zone/)
+    await expect(engine.call('pdf', [{ timeZone: 'Mars/Olympus' }])).rejects.toThrow(/Unknown time zone/)
+    expect(((await engine.call('pdf', [{ timeZone: 'Asia/Tokyo' }])) as Blob).type).toBe('application/pdf')
+  })
 })
 
 describe('PDF of a workbook', () => {
@@ -598,5 +734,106 @@ describe('limits: what a crafted file cannot make the engine hold or spend', () 
   test('a workbook of chart sheets alone says it has no worksheets, not that they are hidden', async () => {
     const { engine } = await open([{ name: 'Chart', rows: '', kind: 'chartsheet' }])
     await expect(engine.call('pdf', [{}])).rejects.toThrow(/no worksheets to print/)
+  })
+
+  test('after a cut by the item budget, &N is the number of pages written, not the number planned; without a cut no header is drawn twice', async () => {
+    const hf = '<headerFooter><oddFooter>&amp;CPage &amp;P of &amp;N</oddFooter></headerFooter>'
+    const { wb } = await open([numbers(500, { tail: hf })])
+    const proto = SheetDrawer.prototype as unknown as { headerFooter: (...a: unknown[]) => Promise<DrawItem[]> }
+    const original = proto.headerFooter
+    let calls = 0
+    proto.headerFooter = function (this: unknown, ...a: unknown[]) {
+      calls++
+      return original.apply(this, a)
+    }
+    try {
+      // 12 pages planned, 3 written (a page is 138 items: 300 is crossed by the third)
+      const cut = await workbookPages(wb, [0], { ...opts(), maxItems: 300 })
+      expect(cut.pages.length).toBe(3)
+      cut.pages.forEach((p, i) => {
+        expect(textOf(p)).toContain(`Page ${i + 1} of 3`)
+        expect(textOf(p)).not.toContain('of 12')
+        // (the footer is there once: the one drawn again took the place of the first)
+        expect(textOf(p).match(/Page/g)?.length).toBe(1)
+      })
+      // the three drawn with the number planned, and again with the number written
+      expect(calls).toBe(3 + 3)
+      // no cut: each page's header and footer is drawn once, with the number of pages
+      calls = 0
+      const all = await workbookPages(wb, [0], opts())
+      expect(all.pages.length).toBe(12)
+      expect(textOf(all.pages[11])).toContain('Page 12 of 12')
+      expect(calls).toBe(12)
+    } finally {
+      proto.headerFooter = original
+    }
+  })
+
+  test('one page holds at most its own number of items: the cells past it are left out, with one warning', async () => {
+    // 30 rows of 10 cells with a fill, borders and text: all on one page
+    const rows = Array.from({ length: 30 }, (_, i) => row(i + 1, Array.from({ length: 10 }, (_, c) => ({ s: S.header, v: `r${i}c${c}` })))).join('')
+    const { wb } = await open([{ name: 'D', rows }])
+    const ok: string[] = []
+    const whole = await workbookPages(wb, [0], opts(ok))
+    expect(whole.pages.length).toBe(1)
+    // an ordinary page is far below the limit: all 300 cells, no warning
+    expect(ok).toEqual([])
+    expect(texts(whole.pages[0]).filter((t) => /^r\d+c\d+$/.test(t.text)).length).toBe(300)
+    expect(itemCount(whole.pages[0].items)).toBeGreaterThan(1500)
+    // a room of 400 items: the cells after them are not drawn (the cell that crosses it is kept whole)
+    const warnings: string[] = []
+    const cut = await workbookPages(wb, [0], { ...opts(warnings), maxPageItems: 400 })
+    const kept = itemCount(cut.pages[0].items)
+    expect(kept).toBeGreaterThan(300)
+    expect(kept).toBeLessThan(450)
+    const words = texts(cut.pages[0]).map((t) => t.text)
+    expect(words).toContain('r0c0')
+    expect(words).not.toContain('r29c9')
+    expect(warnings).toEqual([expect.stringContaining('holds more than 400 drawing items')])
+    // the room is the page's, not each block's: repeated rows and columns take from it too
+    const names = '<definedName name="_xlnm.Print_Titles" localSheetId="0">D!$A:$A,D!$1:$1</definedName>'
+    const { wb: wb2 } = await open([{ name: 'D', rows }], names)
+    const titled = await workbookPages(wb2, [0], { ...opts(), maxPageItems: 400 })
+    expect(itemCount(titled.pages[0].items)).toBeLessThan(450)
+  })
+
+  test('the merged cells over a page\'s rows are found in an index, not by asking every merge on every page', async () => {
+    // 5,000 rows of 4 merged cells each: 112 pages, 20,000 merges. Every page asked every merge (twice, with the cells
+    // it reads): 14.2 million reads of a merge's fields before, 1.1 million now (the sort that builds the index)
+    const N = 5000
+    const rows = Array.from({ length: N }, (_, i) => row(i + 1, ['a'])).join('')
+    const merges = Array.from({ length: N }, (_, i) => ['B', 'E', 'H', 'K'].map((c) => `<mergeCell ref="${c}${i + 1}:${String.fromCharCode(c.charCodeAt(0) + 1)}${i + 1}"/>`).join('')).join('')
+    const { wb } = await open([{ name: 'M', rows, tail: `<mergeCells count="${4 * N}">${merges}</mergeCells>` }])
+    await wb.loadSheet(0, () => {})
+    await wb.settled()
+    const data = (wb as unknown as { sheetsData: Map<number, { merges: { r0: number; r1: number; c0: number; c1: number }[] }> }).sheetsData.get(0)!
+    let reads = 0
+    data.merges = data.merges.map((m) => {
+      const o = {} as typeof m
+      for (const k of ['r0', 'r1', 'c0', 'c1'] as const) Object.defineProperty(o, k, { get: () => (reads++, m[k]), enumerable: true })
+      return o
+    })
+    const d = await SheetDrawer.open(wb, 0, opts())
+    reads = 0
+    for (let i = 0; i < d.plan.pages.length; i++) await d.page(i, { number: i + 1, total: d.plan.pages.length, nth: i })
+    expect(d.plan.pages.length).toBeGreaterThan(100)
+    expect(reads).toBeLessThan(3_000_000)
+  })
+
+  test('the merge index gives the merges over some rows, as a scan of all of them would, in the order the sheet lists them', () => {
+    let seed = 7
+    const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n)
+    const merges = Array.from({ length: 300 }, () => {
+      const r0 = rand(200)
+      const c0 = rand(20)
+      return { r0, c0, r1: r0 + rand(12), c1: c0 + rand(5) }
+    })
+    const index = new MergeIndex(merges)
+    for (let k = 0; k < 200; k++) {
+      const a = rand(210)
+      const b = a + rand(30)
+      expect(index.over(a, b)).toEqual(merges.filter((m) => m.r1 >= a && m.r0 <= b))
+    }
+    expect(new MergeIndex([]).over(0, 10)).toEqual([])
   })
 })

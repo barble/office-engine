@@ -8,7 +8,7 @@ import type { PortablePages } from '../src/core/draw/portable'
 import type { DrawItem, Page } from '../src/core/draw/types'
 import { DocxDocument } from '../src/core/docx/parser'
 import { docxPages, readDocx } from '../src/core/docx/layout'
-import { breakPara, measurePara, type Line } from '../src/core/docx/layout/para'
+import { breakPara, measurePara, mixedDirections, type Line } from '../src/core/docx/layout/para'
 import { NO_FIELDS, type Env } from '../src/core/docx/layout/env'
 import { formatDate } from '../src/core/docx/layout/fields'
 import { held } from '../src/core/docx/layout/flow'
@@ -40,7 +40,7 @@ async function open(body: string, parts: DocxParts = {}) {
   return { pkg, input: await readDocx(doc), blob }
 }
 
-async function layout(body: string, parts: DocxParts = {}, now?: Date): Promise<Page[]> {
+async function layout(body: string, parts: DocxParts = {}, now?: Date, timeZone?: string): Promise<Page[]> {
   const { pkg, input } = await open(body, parts)
   const warnings: string[] = []
   return docxPages(input, {
@@ -48,6 +48,7 @@ async function layout(body: string, parts: DocxParts = {}, now?: Date): Promise<
     part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
     onWarning: (w) => warnings.push(w),
     ...(now ? { now } : {}),
+    ...(timeZone ? { timeZone } : {}),
   })
 }
 
@@ -122,6 +123,15 @@ describe('line breaking', () => {
     expect(text).toEqual(['xx abcd ', 'well-', 'known'])
   })
 
+  test('a hyphen at the start of a direction run still lets the line break after it', async () => {
+    // (in a right-to-left paragraph "abc-אבגדה" is "abc" and "-אבגדה": the letter before the hyphen is in the run before it)
+    const w = 100
+    const { text } = await broken(p0([run('abc-אבגדה')], { bidi: true }), w)
+    expect(text).toEqual(['abc-', 'אבגדה'])
+    // (the same in a paragraph that goes the other way, where the hyphen stays with "abc")
+    expect((await broken(p0([run('abc-אבגדה')]), w)).text).toEqual(['abc-', 'אבגדה'])
+  })
+
   test('a line break ends the line; ideographs break anywhere but before closing punctuation', async () => {
     expect((await broken(p0([run('ab\ncd')]), 500)).text).toEqual(['ab', 'cd'])
     // (no file serves them: Helvetica's question mark, 556 / 1000 em)
@@ -151,9 +161,81 @@ describe('lines on the page', () => {
     expect(ab.x).toBeLessThan(cd.x)
     expect(cd.x + 32).toBeCloseTo(96 + 624, 1)
     expect(heb.clusters).toEqual([2, 1, 0])
-    // an alignment of its own stays as it is
-    const [left] = await layout(`<w:p><w:pPr><w:bidi/><w:jc w:val="left"/></w:pPr><w:r><w:t>ab</w:t></w:r></w:p>`)
-    expect(texts(left.items)[0].x).toBe(96)
+  })
+
+  describe('right to left: alignment and indents are relative to the direction of the paragraph', () => {
+    // (a page 96 px wide between its margins, 96 px from the page's left edge: the line spans 96 … 192)
+    const narrow = { sectPr: sect(4320, 15840, 1440) }
+    const rtl = (text: string, pPr: string) => `<w:p><w:pPr><w:bidi/>${pPr}</w:pPr><w:r><w:t xml:space="preserve">${text}</w:t></w:r></w:p>`
+    const first = async (body: string, parts: DocxParts = narrow) => lines((await layout(body, parts))[0])
+
+    test('jc left (start) is the right edge and jc right (end) the left one; none is the right edge; center and both stay', async () => {
+      expect((await first(rtl('ab', '<w:jc w:val="left"/>')))[0].end).toBe(192)
+      expect((await first(rtl('ab', '<w:jc w:val="start"/>')))[0].end).toBe(192)
+      expect((await first(rtl('ab', '')))[0].end).toBe(192)
+      expect((await first(rtl('ab', '<w:jc w:val="right"/>')))[0].x).toBe(96)
+      expect((await first(rtl('ab', '<w:jc w:val="end"/>')))[0].x).toBe(96)
+      expect((await first(rtl('ab', '<w:jc w:val="center"/>')))[0].x).toBe(96 + (96 - 32) / 2)
+      // (a left-to-right paragraph is as it was)
+      expect((await first(para('ab', '<w:jc w:val="left"/>')))[0].x).toBe(96)
+      expect((await first(para('ab', '<w:jc w:val="right"/>')))[0].end).toBe(192)
+    })
+
+    test('w:ind left (start) is taken from the right edge and w:ind right (end) from the left one', async () => {
+      // 720 twips: 48 px
+      expect((await first(rtl('ab', '<w:ind w:left="720"/>')))[0].end).toBe(192 - 48)
+      expect((await first(rtl('ab', '<w:ind w:start="720"/>')))[0].end).toBe(192 - 48)
+      expect((await first(rtl('ab', '<w:jc w:val="right"/><w:ind w:right="720"/>')))[0].x).toBe(96 + 48)
+      expect((await first(rtl('ab', '<w:jc w:val="right"/><w:ind w:end="720"/>')))[0].x).toBe(96 + 48)
+      // the other side does not move the text
+      expect((await first(rtl('ab', '<w:ind w:right="720"/>')))[0].end).toBe(192)
+      // (and in a left-to-right paragraph they are as they were)
+      expect((await first(para('ab', '<w:ind w:left="720"/>')))[0].x).toBe(96 + 48)
+      expect((await first(para('ab', '<w:jc w:val="right"/><w:ind w:right="720"/>')))[0].end).toBe(192 - 48)
+    })
+
+    test('a first-line indent and a hanging indent move the right end of the first line', async () => {
+      // 360 twips: 24 px
+      expect((await first(rtl('ab', '<w:ind w:firstLine="360"/>')))[0].end).toBe(192 - 24)
+      // a hanging indent: the first line starts 24 px left of the others (those are 48 px from the right edge)
+      const ls = await first(rtl('ab cde', '<w:ind w:left="720" w:hanging="360"/>'))
+      expect(ls.map((l) => l.text.trimEnd())).toEqual(['ab', 'cde'])
+      expect(ls[0].end).toBe(192 - 24)
+      expect(ls[1].end).toBe(192 - 48)
+      // the indents take room from the line on both sides
+      // (144 px wide, 32 px from the right edge and 16 from the left one: 96 px)
+      const both = await first(rtl('ab cd ef', '<w:jc w:val="right"/><w:ind w:left="480" w:right="240"/>'), { sectPr: sect(5040, 15840, 1440) })
+      expect(both.map((l) => l.text.trimEnd())).toEqual(['ab cd', 'ef'])
+      expect(both[0].x).toBe(96 + 16)
+    })
+
+    test('a numbered item\'s marker stands at the right and its text hangs to the left of it', async () => {
+      const parts: DocxParts = {
+        ...narrow,
+        files: { 'word/numbering.xml': wordPart('numbering', '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/><w:pPr><w:ind w:left="720" w:hanging="720"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>') },
+        rels: `<Relationship Id="rN" Type="${R}/numbering" Target="numbering.xml"/>`,
+        types: '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>',
+      }
+      const [page] = await layout(rtl('ab', '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'), parts)
+      const ts = texts(page.items).sort((a, b) => a.x - b.x)
+      const end = (t: Text) => t.x + t.advances.reduce((a, b) => a + b, 0)
+      // "1" 16 px at the right edge, a tab to 48 px from it, the text left of that
+      expect(ts.map((t) => t.text).join('')).toBe('ab1')
+      expect(end(ts[ts.length - 1])).toBe(192)
+      expect(end(ts[0])).toBe(192 - 48)
+    })
+
+    test('a justified line fills the width between the indents', async () => {
+      const ls = await first(rtl('aa bb cc dd', '<w:jc w:val="both"/>'))
+      expect(ls[0].text.trimEnd()).toBe('aa bb')
+      expect(ls[0].x).toBeCloseTo(96, 1)
+      expect(ls[0].end).toBeCloseTo(192, 1)
+      const ind = await first(rtl('aa bb cc dd', '<w:jc w:val="both"/><w:ind w:left="240" w:right="480"/>'), { sectPr: sect(5040, 15840, 1440) })
+      // (144 px wide: 16 px from the right edge, 32 px from the left one)
+      expect(ind[0].text.trimEnd()).toBe('aa bb')
+      expect(ind[0].x).toBeCloseTo(96 + 32, 1)
+      expect(ind[0].end).toBeCloseTo(96 + 144 - 16, 1)
+    })
   })
 
   describe('mixed directions', () => {
@@ -246,6 +328,34 @@ describe('lines on the page', () => {
       expect(ts[1].clusters).toEqual([2, 1, 0])
       expect(ts[0].x + width(ts[0])).toBeCloseTo(ts[1].x, 1)
       expect(ts[1].x + width(ts[1])).toBeCloseTo(ts[2].x, 1)
+    })
+
+    test('a right-to-left script of the supplementary planes (Adlam) is reversed in place, its pairs whole', async () => {
+      // three Adlam capital letters, each a surrogate pair (U+1E900 …)
+      const adlam = String.fromCodePoint(0x1e900, 0x1e901, 0x1e902)
+      const [page] = await layout(ltrP(`abc ${adlam} def`))
+      const ts = texts(page.items).sort((a, b) => a.x - b.x)
+      expect(ts.map((t) => t.text)).toEqual(['abc ', adlam, ' def'])
+      // (a cluster for each letter, at the first unit of its pair, last letter first)
+      expect(ts[1].clusters).toEqual([4, 2, 0])
+      // lines that break inside it never cut a pair
+      const long = Array.from({ length: 12 }, (_, i) => String.fromCodePoint(0x1e900 + i)).join('')
+      const [narrowPage] = await layout(ltrP(long), { sectPr: sect(3600, 15840, 1440) })
+      const drawn = texts(narrowPage.items).map((t) => t.text)
+      expect(drawn.length).toBeGreaterThan(1)
+      expect(drawn.join('')).toHaveLength(long.length)
+      for (const t of drawn) expect([...t].every((c) => c.codePointAt(0)! > 0xffff)).toBe(true)
+    })
+
+    test('a paragraph whose only right-to-left character is a right-to-left mark is resolved as mixed', async () => {
+      expect(mixedDirections(p0([run('ab 12')]))).toBe(false)
+      for (const mark of ['\u200f', '\u061c', String.fromCodePoint(0x10800), String.fromCodePoint(0x1ee00)]) expect(mixedDirections(p0([run(`ab ${mark} 12`)]))).toBe(true)
+      // (the left-to-right mark is strong too, but one of the paragraph's own direction decides nothing)
+      expect(mixedDirections(p0([run('ab \u200e 12')]))).toBe(false)
+      // the number after the mark is a number in right-to-left text, not left to right as after "ab"
+      const m = await measurePara(fontEnv(), p0([run('ab \u200f12')]), NO_FIELDS)
+      const levels = m.segs.map((s) => (s.k === 'text' ? [s.text, s.lvl] : []))
+      expect(levels).toEqual([['ab ', 0], ['\u200f', 1], ['12', 2]])
     })
 
     test('a space between two runs of a right-to-left paragraph goes with the words around it', async () => {
@@ -646,6 +756,45 @@ describe('headers, footers and fields', () => {
     expect(body.y).toBeCloseTo(48 + 80 + 12.8)
   })
 
+  test('a header is laid out once for all the pages that show the same values, and once for a page that shows its own', async () => {
+    // (counted by how often the first paragraph of the header is laid out (`paraBox` reads its properties, outside measuring it): once each time the header is)
+    const header = (last: string) => ({
+      files: { 'word/header1.xml': HDR('header', para('h0') + Array.from({ length: 19 }, (_, i) => para(`h${i + 1}`)).join('') + `<w:p>${last}</w:p>`) },
+      rels: `<Relationship Id="rH1" Type="${R}/header" Target="header1.xml"/>`,
+      sectPr: `<w:headerReference w:type="default" r:id="rH1"/>${sect()}`,
+    })
+    const laid = async (last: string, paragraphs: number) => {
+      const { pkg, input } = await open(many(paragraphs), header(last))
+      let reads = 0
+      const hf = input.hf
+      input.hf = async (id) => {
+        const blocks = await hf(id)
+        const first = blocks?.[0]
+        if (first?.t === 'p') {
+          const ps = first.ps
+          Object.defineProperty(first, 'ps', { get: () => (/paraBox/.test(new Error().stack ?? '') && !/measurePara/.test(new Error().stack ?? '') && reads++, ps) })
+        }
+        return blocks
+      }
+      const pages = await docxPages(input, { fonts: fonts(), part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null) })
+      return { reads, pages }
+    }
+    const one = await laid('<w:r><w:t>x</w:t></w:r>', 3)
+    const plain = await laid('<w:r><w:t>x</w:t></w:r>', 150)
+    expect(one.pages.length).toBe(1)
+    expect(plain.pages.length).toBeGreaterThan(3)
+    // (a header of no fields is the same on every page: laid out once, as for a document of one page; it was twice for each page)
+    expect(plain.reads).toBe(one.reads)
+    expect(one.reads).toBeGreaterThan(0)
+    // a page number: laid out for each page, once
+    const paged = await laid(fld('PAGE'), 150)
+    expect(paged.pages.length).toBe(plain.pages.length)
+    expect(paged.reads).toBe(plain.reads * paged.pages.length)
+    // (the header is drawn as ever)
+    expect(pageText(paged.pages[2]).split('\n').slice(0, 21).pop()).toBe('3')
+    expect(pageText(plain.pages[2]).split('\n')[0]).toBe('h0')
+  })
+
   test('a field of a continuous section shows that section\'s page number format', async () => {
     const body = para('one') + `<w:p><w:pPr><w:sectPr>${sect()}</w:sectPr></w:pPr></w:p>` + `<w:p>${fld('PAGE')}</w:p>`
     const [page] = await layout(body, { sectPr: `<w:type w:val="continuous"/><w:pgNumType w:fmt="upperRoman"/>${sect()}` })
@@ -718,6 +867,48 @@ describe('headers, footers and fields', () => {
       }
     })
 
+    // (a field cut short at each place: no end; no separate and no end; a begin alone at the end of a paragraph)
+    const BEGIN = '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+    const head = '<w:r><w:t xml:space="preserve">head </w:t></w:r>'
+    const cut = (instr: string): Record<string, { runs: string; text: string[] }> => ({
+      'no end': { runs: open(instr, 'cached') + '<w:r><w:t xml:space="preserve"> tail one</w:t></w:r>', text: ['head cached tail one', 'second para'] },
+      'no separate and no end': { runs: `${head}${BEGIN}<w:r><w:instrText xml:space="preserve"> ${instr} </w:instrText></w:r><w:r><w:t>cached tail one</w:t></w:r>`, text: ['head cached tail one', 'second para'] },
+      'a begin alone': { runs: head + BEGIN, text: ['head', 'second para'] },
+    })
+    const pdfText = (page: Page) => pageText(page).split('\n').map((l) => l.trimEnd())
+
+    test('a field of every kind cut short is not worked out: nothing after it is hidden or replaced', async () => {
+      for (const instr of ['PAGE', 'NUMPAGES', 'SECTIONPAGES', 'PAGE \\* roman', 'DATE', 'PAGEREF nowhere'])
+        for (const [name, { runs, text }] of Object.entries(cut(instr))) {
+          const [page] = await layout(`<w:p>${runs}</w:p>` + para('second para'), {}, now)
+          expect([instr, name, pdfText(page)]).toEqual([instr, name, text])
+        }
+    })
+
+    test('a PAGE field cut short in a table cell and in a header: the text after it stays', async () => {
+      for (const [name, { runs }] of Object.entries(cut('PAGE'))) {
+        const cell = `<w:tbl><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid><w:tr><w:tc><w:p>${runs}</w:p></w:tc></w:tr></w:tbl>`
+        const [page] = await layout(cell + para('after'), {}, now)
+        expect([name, pdfText(page).join('|').replace(/cached tail one/, 'X')]).toEqual([name, name === 'a begin alone' ? 'head|after' : 'head X|after'])
+        const parts: DocxParts = {
+          files: { 'word/header1.xml': HDR('header', `<w:p>${runs}</w:p>` + para('second header para')) },
+          rels: `<Relationship Id="rH1" Type="${R}/header" Target="header1.xml"/>`,
+          sectPr: `<w:headerReference w:type="default" r:id="rH1"/>${sect()}`,
+        }
+        const [hp] = await layout(para('body'), parts, now)
+        expect([name, pdfText(hp).join('|').replace(/cached tail one/, 'X')]).toEqual([name, name === 'a begin alone' ? 'head|second header para|body' : 'head X|second header para|body'])
+      }
+    })
+
+    test('a PAGE field that ends is worked out, with a cut one before it and after it', async () => {
+      const closed = `<w:p><w:r><w:t xml:space="preserve">a </w:t></w:r>${fld('PAGE', '9')}<w:r><w:t xml:space="preserve"> b</w:t></w:r></w:p>`
+      const [page] = await layout(closed + `<w:p>${open('PAGE', 'cached')}</w:p>` + closed + para('after'), {}, now)
+      expect(pdfText(page)).toEqual(['a 1 b', 'head cached', 'a 1 b', 'after'])
+      // in one paragraph: a field with no separate and no end, then one that ends (nothing makes it part of the first one's instruction)
+      const [same] = await layout(`<w:p>${head}${BEGIN}<w:r><w:instrText> DATE </w:instrText></w:r><w:r><w:t xml:space="preserve">x </w:t></w:r>${fld('PAGE', '9')}<w:r><w:t xml:space="preserve"> y</w:t></w:r></w:p>`, {}, now)
+      expect(pdfText(same)).toEqual(['head x 1 y'])
+    })
+
     test('one in a table cell does not touch the text outside it', async () => {
       const cell = `<w:tbl><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid><w:tr><w:tc><w:p>${open('DATE', 'cached')}<w:r><w:t xml:space="preserve"> in cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
       const [page] = await layout(cell + para('after'), {}, now)
@@ -741,6 +932,39 @@ describe('headers, footers and fields', () => {
       expect(pageText(pages[0]).split('\n').slice(0, 3)).toEqual(['Chapter 1 1', 'Chapter 2 2', 'Chapter 3 2'])
       // (the text after the field is its own)
       expect(pageText(pages[0])).toContain('between')
+    })
+
+    test('a header read a second time for a field it never ends numbers its list as the first time', async () => {
+      const item = (t: string) => `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>${t}</w:t></w:r></w:p>`
+      const header = (stray: string) => ({
+        files: {
+          'word/numbering.xml': wordPart('numbering', '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="720" w:hanging="720"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'),
+          'word/header1.xml': HDR('header', item('one') + item('two') + item('three') + stray),
+        },
+        rels: `<Relationship Id="rN" Type="${R}/numbering" Target="numbering.xml"/><Relationship Id="rH1" Type="${R}/header" Target="header1.xml"/>`,
+        types: '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>',
+        sectPr: `<w:headerReference w:type="default" r:id="rH1"/>${sect()}`,
+      })
+      const marks = async (stray: string) => texts((await layout(para('body'), header(stray)))[0].items).map((t) => t.text).filter((t) => /^\d+\.$/.test(t))
+      expect(await marks('')).toEqual(['1.', '2.', '3.'])
+      // (a `begin` alone: the header is read again, and its items are not numbered on from the first reading)
+      expect(await marks('<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:t>open</w:t></w:r></w:p>')).toEqual(['1.', '2.', '3.'])
+    })
+
+    test('a sound file is read by the rule for sound files: a field whose instruction goes over paragraphs hides what is in it', async () => {
+      const r = (inner: string) => `<w:r>${inner}</w:r>`
+      const ch = (t: string) => r(`<w:fldChar w:fldCharType="${t}"/>`)
+      const instr = (t: string) => r(`<w:instrText xml:space="preserve">${t}</w:instrText>`)
+      const text = (t: string) => r(`<w:t xml:space="preserve">${t}</w:t>`)
+      // { IF { MERGEFIELD x } = "a" "first¶second" "no" }: the IF begins in one paragraph and ends in the next, and the
+      // cached result of the field in its instruction ("nested") is part of the instruction, not text
+      const iff = `<w:p>${text('before ')}${ch('begin')}${instr(' IF ')}${ch('begin')}${instr(' MERGEFIELD x ')}${ch('separate')}${text('nested')}${ch('end')}${instr(' = "a" "first')}</w:p>` + `<w:p>${instr('second" "no" ')}${ch('separate')}${text('shown')}${ch('end')}${text(' after')}</w:p>`
+      const [page] = await layout(iff + para('last'))
+      expect(pageText(page).split('\n')).toEqual(['before ', 'shown after', 'last'])
+      // the same with the IF never ended: nothing is hidden for it, and the field in it is a field of its own
+      const cut = iff.replace(`${ch('end')}${text(' after')}`, text(' after'))
+      const [broken] = await layout(cut + para('last'))
+      expect(pageText(broken).split('\n')).toEqual(['before nested', 'shown after', 'last'])
     })
   })
 
@@ -767,6 +991,19 @@ describe('headers, footers and fields', () => {
     expect(formatDate(now, 'DATE')).toBe('3/5/2026')
     const [page] = await layout(`<w:p>${fld('DATE \\@ "yyyy-MM-dd"', '2001-01-01')}</w:p>`, {}, now)
     expect(pageText(page)).toBe('2026-03-05')
+  })
+
+  test('DATE and TIME in the time zone asked for, the process\'s own without one', async () => {
+    // 23:30 UTC on 5 March: the next morning in Tokyo, the afternoon before in Los Angeles (not yet on summer time)
+    const now = new Date(Date.UTC(2026, 2, 5, 23, 30))
+    const body = `<w:p>${fld('DATE \\@ "yyyy-MM-dd HH:mm dddd"', 'cached')}</w:p>`
+    expect(pageText((await layout(body, {}, now, 'UTC'))[0])).toBe('2026-03-05 23:30 Thursday')
+    expect(pageText((await layout(body, {}, now, 'Asia/Tokyo'))[0])).toBe('2026-03-06 08:30 Friday')
+    expect(pageText((await layout(body, {}, now, 'America/Los_Angeles'))[0])).toBe('2026-03-05 15:30 Thursday')
+    // without one: the machine's own, as before
+    expect(pageText((await layout(body, {}, now))[0])).toBe(formatDate(now, 'DATE \\@ "yyyy-MM-dd HH:mm dddd"') ?? '')
+    // a zone nobody knows is the request's mistake
+    await expect(layout(body, {}, now, 'Mars/Olympus')).rejects.toThrow(/Unknown time zone/)
   })
 })
 

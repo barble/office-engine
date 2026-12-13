@@ -3,7 +3,8 @@
  * Node's http module, and a host can mount it in its own router.
  *
  *   POST /convert                     multipart: the files (any field name), `to`, `sheet`, `encoding`, `language`,
- *                                     `slides` (PDF: "1-3,5"), `hidden`; or the file as the body: /convert?to=docx&name=report.doc
+ *                                     `slides` (PDF: "1-3,5"), `hidden`, `timeZone` (PDF: "Europe/Berlin", the zone dates are
+ *                                     written in); or the file as the body: /convert?to=docx&name=report.doc
  *   POST /forms/libreoffice/convert   Gotenberg's route: the files to PDF, `nativePageRanges` the slides (or pages)
  *                                     written, `exportHiddenSlides`. Presentations, documents and spreadsheets;
  *                                     what it can be asked for and is not done here, 400
@@ -16,7 +17,7 @@
  * names the result, `Gotenberg-Trace` is sent back (a new id when the request has none).
  */
 import { writeZip } from '../../../src/core/zipwrite'
-import { ConvertError, pageRanges, refusedBytes, targetOf, type ConvertOptions, type Converted, type Target } from './convert'
+import { ConvertError, pageRanges, refusedBytes, targetOf, zoneOf, type ConvertOptions, type Converted, type Target } from './convert'
 import { BusyError, ThreadError, TimeoutError, type Converter } from './pool'
 
 export interface ServiceOptions {
@@ -116,6 +117,8 @@ export function createHandler(converter: Converter, opts: ServiceOptions = {}): 
         ...(slides ? { slides } : {}),
         ...((gotenberg ? flag(fields, 'exportHiddenSlides') : /^(true|1|yes)$/i.test(fields.get('hidden')?.trim() ?? '')) ? { hidden: true } : {}),
         ...notesOf(gotenberg, fields),
+        // (an unknown zone is refused here, before the pool is asked: 400 when it is busy too)
+        ...(!gotenberg && fields.get('timeZone')?.trim() ? { timeZone: zoneOf(fields.get('timeZone')!) } : {}),
       }
       // one file failing (busy, too large, damaged) fails the request: the others are given up with it
       const batch = new AbortController()

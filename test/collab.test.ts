@@ -76,11 +76,14 @@ describe('collab', () => {
 
   for (const seed of [1, 2, 3, 4, 5]) {
     test(`random concurrent edits converge (seed ${seed})`, async () => {
+      // (the edits and the latencies from a stream each: a latency drawn when a message happens to be sent does not
+      // change the edits that follow, so a seed is always the same script)
       const rand = rng(seed)
+      const delay = rng(seed + 1000)
       const hub = new CollabHub()
       const clients = [0, 1, 2].map((i) => {
         const adapter = new TextAdapter()
-        const transport = new MemoryTransport(hub, () => Math.floor(rand() * 8))
+        const transport = new MemoryTransport(hub, () => Math.floor(delay() * 8))
         const session = new CollabSession<TOp>(transport, adapter, { room: 'r', user: { name: `u${i}` } })
         return { adapter, transport, session }
       })

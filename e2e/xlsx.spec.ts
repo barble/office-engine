@@ -999,6 +999,71 @@ describe('xlsx fill handle and F4 (QA 19/11/2026, N1-019)', () => {
     expect(v.errors).toEqual([])
   })
 
+  /** drags the handle of the selection to `to`, then opens the fill options tag's menu */
+  const dragFill = async (v: Viewer, to: string) => {
+    const h = (await v.page.locator('.de-fill-handle').first().boundingBox())!
+    const end = await v.cellPoint(to)
+    await v.page.mouse.move(h.x + h.width / 2, h.y + h.height / 2)
+    await v.page.mouse.down()
+    await v.page.mouse.move(end.x, end.y, { steps: 6 })
+    await v.page.mouse.up()
+  }
+  const openTag = async (v: Viewer) => {
+    const tag = v.page.locator('.de-fill-tag')
+    await tag.waitFor()
+    await tag.focus()
+    await v.page.keyboard.press('Enter')
+    const menu = v.page.locator('.de-ctx[role="menu"]')
+    await menu.waitFor()
+    return menu
+  }
+  /** the menu items that show a check mark */
+  const checked = (menu: ReturnType<Viewer['page']['locator']>) => menu.getByRole('menuitem').filter({ has: menu.page().locator('.de-ctx-icon svg') }).allInnerTexts()
+
+  test('a drag of 1, 2 continues the series, and the tag shows Fill series as chosen', async () => {
+    const v = await open()
+    await v.typeCell('K10', '1')
+    await v.typeCell('K11', '2')
+    await v.selectRange('K10', 'K11')
+    await dragFill(v, 'K14')
+    for (const [r, x] of [[12, '3'], [13, '4'], [14, '5']] as const) await shownIs(v, `K${r}`, x)
+    const menu = await openTag(v)
+    expect(await checked(menu)).toEqual(['Fill series'])
+    expect(v.errors).toEqual([])
+  })
+
+  test('a drag of one number copies it, and the tag shows Copy cells as chosen', async () => {
+    const v = await open()
+    await v.typeCell('K10', '7')
+    await v.clickCell('K10')
+    await dragFill(v, 'K13')
+    for (const r of [11, 12, 13]) await shownIs(v, `K${r}`, '7')
+    const menu = await openTag(v)
+    expect(await checked(menu)).toEqual(['Copy cells'])
+    expect(v.errors).toEqual([])
+  })
+
+  test('the other mode picked from the tag is one undo step: one Ctrl+Z gives back the cells before the drag', async () => {
+    const v = await open()
+    await v.typeCell('M10', '1')
+    await v.typeCell('M11', '2')
+    await v.selectRange('M10', 'M11')
+    await dragFill(v, 'M13')
+    await shownIs(v, 'M13', '4')
+    const menu = await openTag(v)
+    await menu.getByText('Copy cells').click()
+    // the block 1, 2 is repeated
+    await shownIs(v, 'M12', '1')
+    await shownIs(v, 'M13', '2')
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await shownIs(v, 'M12', '')
+    await shownIs(v, 'M13', '')
+    expect(await v.shown('M10')).toBe('1')
+    expect(await v.shown('M11')).toBe('2')
+    await v.page.locator('.de-fill-tag').waitFor({ state: 'detached' })
+    expect(v.errors).toEqual([])
+  })
+
   test('F4 cycles $ on the reference at the caret of a formula', async () => {
     const v = await open()
     await v.clickCell('K10')

@@ -9,6 +9,7 @@ import { parseColor, parsePath, rectPath } from '../../draw/path'
 import { geomPath, LINE_GEOMS } from '../../pptx/geometry'
 import { svgItems } from '../../draw/svg-in'
 import { textLine } from '../../draw/text'
+import { checkTimeZone, inTimeZone } from '../../draw/zone'
 import type { DrawItem, ImageData, Page, Rgba } from '../../draw/types'
 import { renderChart } from '../../xlsx/chart-svg'
 import type { DocxDocument } from '../parser'
@@ -29,6 +30,8 @@ export interface DocxDrawOptions {
   onWarning?: (text: string) => void
   /** the date DATE and TIME fields show (default now) */
   now?: Date
+  /** the IANA time zone those fields are written in (default the process's own) */
+  timeZone?: string
   /** what the pages may hold, in units of drawing (default 25M, about 1.5 GB); a test lowers it */
   limit?: number
 }
@@ -41,6 +44,14 @@ export async function readDocx(doc: DocxDocument): Promise<FlowInput> {
   const blocks: Block[] = []
   let meta: DocxMeta | undefined
   await doc.stream({ onBlocks: (b) => b.forEach((x) => blocks.push(x)), onMeta: (m) => (meta = m), initialHoldMs: 0 })
+  // (a body that leaves a field open is one with fields the file never ends: it is read once more by the rule for
+  // those, in which a field counts only when it ends in its own paragraph, so that nothing after one is hidden. A
+  // sound file is read once, and its fields are fields wherever they end)
+  if (doc.cutFields && !doc.fieldsCut) {
+    const again = await doc.again()
+    again.fieldsCut = true
+    return readDocx(again)
+  }
   // (a field the file never ends: its text goes as written)
   doc.unfield(blocks)
   const notes = { foot: await doc.notes('foot'), end: await doc.notes('end') }
@@ -91,7 +102,10 @@ export async function docxPages(input: FlowInput, opts: DocxDrawOptions): Promis
     },
     object: (x, f) => drawObject(env, x, image, f),
   }
-  return flow(env, input, { ...(opts.now ? { now: opts.now } : {}), ...(opts.limit ? { limit: opts.limit } : {}) })
+  // (a date read in a time zone: the fields format it by its parts, which are those of the zone)
+  const zone = opts.timeZone !== undefined ? checkTimeZone(opts.timeZone) : undefined
+  const now = zone ? inTimeZone(opts.now ?? new Date(), zone) : opts.now
+  return flow(env, input, { ...(now ? { now } : {}), ...(opts.limit ? { limit: opts.limit } : {}) })
 }
 
 type Obj = { w: number; h: number; draw(x: number, y: number, out: DrawItem[]): void }

@@ -100,10 +100,13 @@ export interface MPara {
   floats: FloatObj[]
   /** the metrics of an empty paragraph's line (its mark) */
   empty: { asc: number; desc: number; gap: number }
-  /** px */
+  /** the indents, px: from the start side of the paragraph (left; right in a right-to-left one), from its end side, the first line's more */
   indL: number
   indR: number
   indFirst: number
+  /** the same from the page's left and right edges, without the first line's: the sides swapped in a right-to-left paragraph */
+  padL: number
+  padR: number
   /** tab stops (px from the text margin), set by the paragraph */
   tabs: { pos: number; a: string; ld?: TabLeader }[]
   /** the field values the paragraph was measured with (measured again when they change) */
@@ -147,10 +150,15 @@ export interface Line {
   notes: NoteRef[]
 }
 
-/** characters of the right-to-left scripts */
-const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/
-
-const isRtlCp = (cp: number) => (cp >= 0x590 && cp <= 0x8ff) || (cp >= 0xfb1d && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfeff) || cp === 0x200f
+/**
+ * Characters that are strong right to left: the blocks of the right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, N'Ko,
+ * Samaritan, Mandaic…; their presentation forms), those of the supplementary planes (Phoenician, Adlam, Mende Kikakui,
+ * Arabic mathematical symbols…), and the marks U+200F and U+061C. Every test of a direction goes by these ranges.
+ */
+const RTL_RANGES: [number, number][] = [[0x590, 0x8ff], [0x200f, 0x200f], [0xfb1d, 0xfdff], [0xfe70, 0xfeff], [0x10800, 0x10fff], [0x1e800, 0x1efff]]
+const isRtlCp = (cp: number) => cp >= 0x590 && RTL_RANGES.some(([a, b]) => cp >= a && cp <= b)
+/** text with a right-to-left character in it (a surrogate pair is one character: the `u` flag) */
+const RTL = new RegExp(`[${RTL_RANGES.map(([a, b]) => `\\u{${a.toString(16)}}-\\u{${b.toString(16)}}`).join('')}]`, 'u')
 const isDigitCp = (cp: number) => (cp >= 0x30 && cp <= 0x39) || (cp >= 0x660 && cp <= 0x669) || (cp >= 0x6f0 && cp <= 0x6f9)
 
 /**
@@ -490,7 +498,7 @@ function fieldKey(p: Paragraph, f: FieldValues): { key: string; late: Map<number
 }
 
 /** the field values of blocks (a text box's, a table's) */
-function blocksKey(blocks: Block[], f: FieldValues, depth = 0): string {
+export function blocksKey(blocks: Block[], f: FieldValues, depth = 0): string {
   if (depth > 12) return ''
   let key = ''
   for (const b of blocks) {
@@ -658,6 +666,8 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
     indL: (ps.indL ?? 0) * PX,
     indR: (ps.indR ?? 0) * PX,
     indFirst: (ps.indFirst ?? 0) * PX,
+    padL: (ps.bidi ? ps.indR ?? 0 : ps.indL ?? 0) * PX,
+    padR: (ps.bidi ? ps.indL ?? 0 : ps.indR ?? 0) * PX,
     tabs: (ps.tabs ?? []).filter((t) => t.a !== 'clear').map((t) => ({ pos: t.pos * PX, a: t.a, ...(t.ld ? { ld: t.ld } : {}) })),
     key,
   }
@@ -775,11 +785,15 @@ export function breakPara(m: MPara, width: number, room?: (top: number, h: numbe
     const indent = m.indL + (first ? m.indFirst : 0)
     const r0 = room ? room(top, lineH0, first) : { x: 0, w: width, top }
     top = r0.top
-    // the line's room inside the text margins and the indents
-    const left = Math.max(r0.x, 0) + (r0.x <= 0 ? indent : Math.max(0, indent - r0.x))
-    const right = Math.min(r0.x + r0.w, width - m.indR)
+    // the line's room inside the text margins and the indents (in a right-to-left paragraph the first line's indent is at the right)
+    const rtl = !!m.p.ps.bidi
+    const lead = rtl ? m.padL : indent
+    const left = Math.max(r0.x, 0) + (r0.x <= 0 ? lead : Math.max(0, lead - r0.x))
+    const right = Math.min(r0.x + r0.w, width - (rtl ? indent : m.padR))
     const avail = Math.max(0, right - left)
-    const ln = fill(m, start, left, avail, first)
+    // (tab stops are worked out from the start of the text as the indents give it, as they always were)
+    const pen = rtl ? Math.max(r0.x, 0) + (r0.x <= 0 ? indent : Math.max(0, indent - r0.x)) : left
+    const ln = fill(m, start, pen, avail, first)
     const { h, base } = lineHeight(m, start, ln.to, false)
     const notes: NoteRef[] = []
     forEachSeg(m, start, ln.to, (s) => {
@@ -903,7 +917,7 @@ function fill(m: MPara, start: Pos, left: number, avail: number, first: boolean)
       inked = x
       any = true
       // after hyphens and dashes, and after ideographs, a line can end
-      if ((c === '-' || c === '\u2010' || c === '\u2013' || c === '\u2014' || c === '/') && /\w/.test(t[i - 1] ?? '')) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
+      if ((c === '-' || c === '\u2010' || c === '\u2013' || c === '\u2014' || c === '/') && /\w/.test(prevChar(segs, k, i))) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
       else if (isCjk(cp) && !NO_END.has(c)) {
         const nx = t[i + 1] ?? nextChar(segs, k + 1)
         if (!NO_START.has(nx)) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
@@ -956,8 +970,9 @@ const cmp = (a: Pos, b: Pos) => a.s - b.s || a.i - b.i
 export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawItem[]) {
   const rtl = !!m.p.ps.bidi
   const a0 = m.p.ps.align ?? 'left'
-  // (a right-to-left paragraph of no alignment of its own starts at the right)
-  const align = m.p.ps.align ?? (rtl ? 'right' : a0)
+  // (left and right are the start and the end of the paragraph, as Word reads them: in a right-to-left paragraph the
+  // start is at the right, which is where one of no alignment of its own begins)
+  const align = rtl ? (a0 === 'left' ? 'right' : a0 === 'right' ? 'left' : a0) : a0
   const extra = Math.max(0, ln.w - ln.inked)
   let x = x0 + ln.x + (align === 'center' ? extra / 2 : align === 'right' ? extra : 0)
   const baseline = y0 + ln.top + ln.base
