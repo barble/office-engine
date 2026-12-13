@@ -194,7 +194,7 @@ class PdfWriter {
       this.set(ref, `<</Type/Page/Parent ${tree} 0 R/MediaBox[0 0 ${n(W)} ${n(H)}]/Resources ${this.resources(ctx.res)}/Contents ${content} 0 R${annots.length ? `/Annots[${annots.map((a) => `${a} 0 R`).join(' ')}]` : ''}>>`)
       if (page.outline) {
         for (const o of page.outline) {
-          if (o.title) outline.push({ title: o.title, level: Math.max(0, Math.floor(o.level) || 0), page: ref, top: (page.h - Math.max(0, Math.min(page.h, o.y ?? 0))) * PT })
+          if (o.title) outline.push({ title: o.title, level: Math.min(9, Math.max(0, Math.floor(o.level) || 0)), page: ref, top: (page.h - Math.max(0, Math.min(page.h, o.y ?? 0))) * PT })
         }
       } else if (page.title) outline.push({ title: page.title, level: 0, page: ref, top: H })
     }
@@ -203,7 +203,8 @@ class PdfWriter {
     let outlines = ''
     if (this.opts.outline !== false && outline.length) {
       const root = this.alloc()
-      // a tree by level: an entry is under the last one before it of a lower level (a level skipped is no level)
+      // a tree by level: an entry is under the last one before it of a lower level (a level skipped is no level; the
+      // levels are at most 9, a document's headings, so the tree is no deeper than that)
       interface Node {
         ref: number
         kids: Node[]

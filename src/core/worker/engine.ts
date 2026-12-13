@@ -31,6 +31,7 @@ import type { Shaper } from '../font/text'
 import { checkedComment, type CommentStore } from '../comments'
 import { notesPage, slidePage, slideShare, type SlideShare } from '../pptx/draw'
 import { writePdf, type PdfOptions } from '../pdf/writer'
+import { docxPages, pickPages, readDocx } from '../docx/layout'
 import { pageToSvg } from '../draw/svg'
 import { toPortable } from '../draw/portable'
 import type { DrawItem } from '../draw/types'
@@ -380,8 +381,12 @@ export class Engine {
     this.emit('warning', { text })
   }
 
-  /** the pages of `pdf`: the slides asked for, their notes pages, links between slides as links between pages */
+  /**
+   * the pages of `pdf`: a document's pages (`documentPages`), or the slides asked for, their notes pages, links
+   * between slides as links between pages
+   */
   private async pages(opts: PdfExport): Promise<Page[]> {
+    if (this.docx) return this.documentPages(opts)
     const pres = this.pptx
     if (!pres) throw new Error('PDF output is written for presentations only so far (p10node/office-engine#44)')
     const all = pres.meta.slides
@@ -413,6 +418,26 @@ export class Engine {
     const info: PdfOptions = { ...(opts.title ? { title: opts.title } : {}), onWarning: (text) => this.warn(text) }
     const bytes = this.pdfBackend ? await this.pdfBackend(pages, info) : await writePdf(pages, info)
     return bytes instanceof Blob ? (bytes.type ? bytes : new Blob([bytes], { type: 'application/pdf' })) : new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/pdf' })
+  }
+
+  /**
+   * A document's pages for its PDF (#48): laid out by the library, its text in the font files of `fonts.set`. Read
+   * again from the file as it would be saved, so the view's own state is not touched.
+   */
+  private async documentPages(opts: PdfExport): Promise<Page[]> {
+    const doc = this.need(this.docx)
+    const pkg = doc.dirty ? new OpcPackage(await ZipArchive.open(new BlobSource(await saveDocx(doc)))) : this.need(this.pkg)
+    const copy = await DocxDocument.open(pkg, doc.mainPath)
+    const all = await docxPages(await readDocx(copy), {
+      fonts: this.fonts,
+      part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
+      onWarning: (text) => this.warn(text),
+    })
+    // (pages the document does not have are the request's mistake: a RangeError)
+    for (const i of opts.pages ?? []) if (!all[i]) throw new RangeError(`No page ${i + 1}: the document has ${all.length}`)
+    const pages = opts.pages ? pickPages(all, opts.pages) : all
+    if (!pages.length) throw new RangeError('No pages were asked for')
+    return pages
   }
 
   /** the comments of the open document */
