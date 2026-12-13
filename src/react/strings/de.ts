@@ -390,11 +390,12 @@ export const de: Strings = {
     cell: 'Zelle',
     status: (rows: number, cols: number, locale: string | undefined = undefined) => `${rows.toLocaleString(locale)} ${rows === 1 ? 'Zeile' : 'Zeilen'} × ${cols.toLocaleString(locale)} ${cols === 1 ? 'Spalte' : 'Spalten'}`,
     statusLoading: ' · wird geladen…',
-    /** die Summe und Anzahl der Auswahl rechts von den Blattreitern */
+    /** the selection's figures at the right of the sheet tabs; `selectionPartial`: only the first rows were counted */
     selectionSum: 'Summe',
     selectionCount: 'Anzahl',
     selectionAverage: 'Mittelwert',
-    /** die Marke nach dem Ausfüllen und ihre beiden Arten */
+    selectionPartial: 'nur die ersten Zeilen',
+    /** the tag after a fill, and its two modes */
     fillOptions: 'Fülloptionen',
     fillCopyCells: 'Zellen kopieren',
     fillSeries: 'Reihe füllen',

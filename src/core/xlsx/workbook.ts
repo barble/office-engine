@@ -18,6 +18,9 @@ import type { Shift } from './follow'
 import { MAX_COL, MAX_ROWS, MAX_COL_WIDTH, MAX_ROW_HEIGHT_PT, ooxmlCapped, ooxmlInt, ooxmlNumber } from './limits'
 import type { BlockOut, CellDetail, CellOut, ColInfo, FindMatch, FindOptions, Merge, Range, RangeStats, RowAttrs, RowOut, SheetFilter, SheetInfo, SheetProgress, TextRun, WorkbookMeta } from './types'
 
+/** the most rows of a sheet read by pages that the status bar's figures read at once (the rest is said to be left out) */
+export const STATS_PAGED_ROWS = 4_000_000
+
 export const T_NUM = 0
 export const T_SST = 1
 export const T_STR = 2
@@ -1104,20 +1107,30 @@ export class XlsxWorkbook {
 
   /**
    * Count and sum of the cells in `range` (the values the file / the last edit holds, not their shown text), for the
-   * status bar. Cells holding text count but do not add to the sum; dates add by their serial, as SUM does.
+   * status bar. Cells holding text count but do not add to the sum; dates add by their serial, as SUM does. The rows
+   * the sheet's filter hides are left out, as Excel's status bar does (rows hidden by hand still count). A sheet read
+   * by pages is read up to `pagedLimit` rows from the first of the range: past that the figures say `partial`.
    */
-  async stats(sheet: number, range: Range): Promise<RangeStats> {
+  async stats(sheet: number, range: Range, pagedLimit = STATS_PAGED_ROWS): Promise<RangeStats> {
     const out: RangeStats = { count: 0, numericCount: 0, sum: 0 }
     const d = this.sheetsData.get(sheet)
     if (!d) return out
     await this.settled()
     const r0 = Math.max(0, range.r0)
-    const r1 = Math.min(MAX_ROWS - 1, range.r1)
+    // (a sheet read by pages can hold more rows than a workbook: its range is not cut at MAX_ROWS)
+    let r1 = Math.min(d.pages ? d.maxRow : MAX_ROWS - 1, range.r1)
     const c0 = Math.max(0, range.c0)
     const c1 = Math.min(MAX_COL - 1, range.c1)
     if (r1 < r0 || c1 < c0) return out
+    if (d.pages && r1 - r0 + 1 > pagedLimit) {
+      r1 = r0 + pagedLimit - 1
+      out.partial = true
+    }
+    const filter = d.filter
+    const hiddenRows = d.rowAttrs.size ? d.rowAttrs : undefined
     const xfs = this.styles.xfs
     const scan = (r: number, row: unknown[]) => {
+      if (filter && hiddenRows && r > filter.r0 && r <= filter.r1 && hiddenRows.get(r)?.hidden) return
       for (let k = 0; k < row.length; k += 4) {
         const c = row[k] as number
         if (c < c0 || c > c1) continue

@@ -400,10 +400,11 @@ export const zhCn: Strings = {
     cell: '单元格',
     status: (rows: number, cols: number, locale: string | undefined = undefined) => `${rows.toLocaleString(locale)} 行 × ${cols.toLocaleString(locale)} 列`,
     statusLoading: ' · 正在加载…',
-    /** 工作表标签右侧的选区统计 */
+    /** the selection's figures at the right of the sheet tabs; `selectionPartial`: only the first rows were counted */
     selectionSum: '求和',
     selectionCount: '计数',
     selectionAverage: '平均值',
+    selectionPartial: '仅统计前几行',
     /** the tag after a fill, and its two modes */
     fillOptions: '填充选项',
     fillCopyCells: '复制单元格',

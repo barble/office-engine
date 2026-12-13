@@ -854,6 +854,45 @@ describe('xlsx fill handle and F4 (QA 19/11/2026, N1-019)', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('the fill options tag goes with Undo, and its menu opens under it also from the keyboard', async () => {
+    const v = await open()
+    const tag = v.page.locator('.de-fill-tag')
+    const drag = async (from: string, to: string) => {
+      await v.clickCell(from)
+      const h = (await v.page.locator('.de-fill-handle').first().boundingBox())!
+      const end = await v.cellPoint(to)
+      await v.page.mouse.move(h.x + h.width / 2, h.y + h.height / 2)
+      await v.page.mouse.down()
+      await v.page.mouse.move(end.x, end.y, { steps: 6 })
+      await v.page.mouse.up()
+    }
+    await v.typeCell('K10', '5')
+    await drag('K10', 'K13')
+    await shownIs(v, 'K13', '5')
+    await tag.waitFor()
+    // Undo takes the fill back and the tag with it: it could only write the fill over the cells again
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await shownIs(v, 'K13', '')
+    await tag.waitFor({ state: 'detached' })
+    // the tag's menu from the keyboard: under the tag, not at the corner of the page
+    await drag('K10', 'K13')
+    await tag.waitFor()
+    await tag.focus()
+    await v.page.keyboard.press('Enter')
+    const menu = v.page.locator('.de-ctx[role="menu"]')
+    await menu.waitFor()
+    const t = (await tag.boundingBox())!
+    const m = (await menu.boundingBox())!
+    expect(Math.abs(m.x - t.x)).toBeLessThan(40)
+    expect(m.y).toBeGreaterThanOrEqual(t.y)
+    expect(m.y).toBeLessThan(t.y + t.height + 40)
+    // its own refill keeps the tag
+    await menu.getByText('Fill series').click()
+    await shownIs(v, 'K13', '8')
+    await tag.waitFor()
+    expect(v.errors).toEqual([])
+  })
+
   test('F4 cycles $ on the reference at the caret of a formula', async () => {
     const v = await open()
     await v.clickCell('K10')

@@ -256,6 +256,8 @@ export interface RangeStats {
   numericCount: number
   /** the sum of the numbers in the range */
   sum: number
+  /** the range is too long to be read whole (a sheet read by pages): the figures are those of its first rows */
+  partial?: true
 }
 
 export interface XlsxEditResult {

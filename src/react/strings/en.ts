@@ -404,10 +404,11 @@ export const en = {
     cell: 'Cell',
     status: (rows: number, cols: number, locale: string | undefined = undefined) => `${rows.toLocaleString(locale)} ${rows === 1 ? 'row' : 'rows'} × ${cols.toLocaleString(locale)} ${cols === 1 ? 'col' : 'cols'}`,
     statusLoading: ' · loading…',
-    /** the selection's figures at the right of the sheet tabs */
+    /** the selection's figures at the right of the sheet tabs; `selectionPartial`: only the first rows were counted */
     selectionSum: 'Sum',
     selectionCount: 'Count',
     selectionAverage: 'Average',
+    selectionPartial: 'first rows only',
     /** the tag after a fill, and its two modes */
     fillOptions: 'Fill options',
     fillCopyCells: 'Copy cells',

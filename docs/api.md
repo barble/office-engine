@@ -585,6 +585,10 @@ await doc.call('xlsx.set', 0, [{ r: 4, c: 1, input: '=SUM(A1:A4)' }])
 await doc.call('xlsx.set', 0, [{ r: 5, c: 1, input: '1.234,5' }], { locale: 'de-DE' }) // numbers typed in a locale: 1234.5
 const clip = await doc.call('xlsx.copy', 0, { r0: 0, c0: 0, r1: 9, c1: 2 })   // cells as they are (values, formats, formulas) + `text` for the clipboard
 await doc.call('xlsx.sheetOp', 0, { op: 'paste', range: { r0: 20, c0: 0, r1: 29, c1: 2 }, cells: clip.cells, from: { sheet: clip.sheet, r0: 0, c0: 0 } })
+await doc.call('xlsx.sheetOp', 0, { op: 'fill', range: { r0: 0, c0: 0, r1: 9, c1: 0 }, dir: 'down' }) // A2:A10 take what A1 holds (formulas keep their relative references); `dir: 'right'` fills across
+await doc.call('xlsx.sheetOp', 0, { op: 'fill', range: { r0: 0, c0: 0, r1: 9, c1: 0 }, dir: 'down', mode: 'series', src: { r0: 0, c0: 0, r1: 1, c1: 0 } }) // Excel's Fill Series: A3:A10 continue the step of A1:A2 (numbers, dates; text repeats). `src` must be the first rows (columns) of `range`, else it fails before changing anything
+const sum = await doc.call('xlsx.stats', 0, { r0: 0, c0: 0, r1: 1048575, c1: 0 }) // { count, numericCount, sum, partial? } of a range, as the status bar shows it: rows hidden by the sheet's filter are left out; `partial: true` when a CSV of millions of rows is cut short (only its first rows are counted)
+await doc.call('xlsx.fillTarget', 0, { r0: 0, c0: 1, r1: 0, c1: 1 }) // the last row a double click on the fill handle fills to: the end of the data beside the selection (left column first, then right); null when there is none
 await doc.call('xlsx.sheetOp', 0, { op: 'clear', range: { r0: 0, c0: 3, r1: 1048575, c1: 3 } })   // a whole column, every row of it
 await doc.call('xlsx.sheetOp', 0, { op: 'validate', range: { r0: 1, c0: 1, r1: 99, c1: 1 }, rule: { values: ['Red', 'Green'] } }) // B2:B100 take a value of a list (`rule: { source: 'Lists!$A$1:$A$9' }`: held by cells; `strict: false`: others too; `rule: null` takes the validation off)
 await doc.call('xlsx.listValues', 0, 1, 1) // { values, inputs, capped? }: the list of B2 as shown, and what `xlsx.set` takes for each

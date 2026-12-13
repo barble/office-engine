@@ -510,6 +510,8 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
   const onSelection = useCallback((r: Range) => setSelRect(r), [])
   const [stats, setStats] = useState<RangeStats | null>(null)
   useEffect(() => {
+    // (nothing shows the figures: no work for them)
+    if (viewer.headless) return
     let live = true
     setStats(null)
     // a drag changes the selection many times a second: only the settled one is counted
@@ -520,7 +522,7 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
       live = false
       clearTimeout(timer)
     }
-  }, [client, cur, selRect.r0, selRect.c0, selRect.r1, selRect.c1, state.done, store.edits])
+  }, [client, cur, selRect.r0, selRect.c0, selRect.r1, selRect.c1, state.done, store.edits, viewer.headless])
 
   // ---- comments: a thread points at a cell ----
   const cm = useCommentsCtl()
@@ -661,6 +663,7 @@ export function XlsxView({ client, onStatus, initialSheet }: XlsxViewProps) {
         )}
         </div>
         <div className="de-tab-stats" aria-live="polite">
+          {stats?.partial && <span>{str.xlsx.selectionPartial}</span>}
           <span>{str.xlsx.selectionSum}: {stats ? formatNumber(str, stats.sum, { useGrouping: true, maximumFractionDigits: 6 }) : '…'}</span>
           <span>{str.xlsx.selectionCount}: {stats ? formatCount(str, stats.count) : '…'}</span>
           <span>{str.xlsx.selectionAverage}: {stats ? (stats.numericCount ? formatNumber(str, stats.sum / stats.numericCount, { useGrouping: true, maximumFractionDigits: 6 }) : '—') : '…'}</span>
@@ -972,6 +975,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   /** the tag a finished fill leaves at the corner of the filled cells, with what it filled and the mode it used */
   const [fillTag, setFillTag] = useState<{ src: Range; ext: Range; mode: 'copy' | 'series' } | null>(null)
   const [fillMenu, setFillMenu] = useState<{ x: number; y: number } | null>(null)
+  /** set while the tag's own menu re-applies the fill: that edit keeps the tag */
+  const refilling = useRef(false)
   useEffect(() => {
     if (edit) {
       setFillTag(null)
@@ -1337,7 +1342,12 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
           }}
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
-          onClick={(e) => { e.stopPropagation(); setFillMenu({ x: e.clientX, y: e.clientY }) }}
+          onClick={(e) => {
+            e.stopPropagation()
+            // (from the keyboard the click has no pointer position: the menu opens under the tag)
+            const b = e.currentTarget.getBoundingClientRect()
+            setFillMenu({ x: b.left, y: b.bottom })
+          }}
         >
           <Icon name="chevron" size={12} />
         </button>,
@@ -1597,6 +1607,11 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     try {
       const res = await p
       store.applied(res, meta)
+      // the tag offers to redo the fill it came from: after an undo, a redo or any other edit it would write over them
+      if (res && !refilling.current) {
+        setFillTag(null)
+        setFillMenu(null)
+      }
       const h = store.history
       // the worker's own count where it gives one: an edit that changed nothing records no step
       if (res?.history) store.history = res.history
@@ -2372,7 +2387,10 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     const tag = fillTag
     setFillMenu(null)
     if (!tag) return
-    void doFill(tag.src, { r: tag.ext.r1, c: tag.ext.c1 }, mode, false)
+    refilling.current = true
+    void doFill(tag.src, { r: tag.ext.r1, c: tag.ext.c1 }, mode, false).finally(() => {
+      refilling.current = false
+    })
   }
 
   /** double click on the handle: fill down to the end of the data beside the selection (as Excel does) */

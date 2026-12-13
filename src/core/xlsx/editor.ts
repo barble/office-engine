@@ -656,7 +656,7 @@ export class XlsxEditor {
       case 'clear':
         return this.denyLocked(d, op.range)
       case 'fill':
-        return this.denyLocked(d, op.dir === 'down' ? { ...op.range, r0: op.range.r0 + 1 } : { ...op.range, c0: op.range.c0 + 1 })
+        return this.denyLocked(d, fillWritten(op.range, op.dir, op.mode, op.src))
       case 'paste': {
         const w = op.cells.reduce((m, row) => Math.max(m, row.length), 0)
         if (!op.cells.length || !w) return
@@ -1767,7 +1767,9 @@ export class XlsxEditor {
    * repeating them. A number (or a date, serial or `t="d"`) advances by the difference of its last two source
    * values (1 when there is only one); anything else repeats the source block. Formulas keep relative references.
    */
-  private seriesFill(sheet: number, d: SheetData, range: Range, dir: 'down' | 'right', src: Range): XlsxEditResult {
+  private seriesFill(sheet: number, d: SheetData, range: Range, dir: 'down' | 'right', given: Range): XlsxEditResult {
+    // (the source comes from a peer or a host: it is checked before anything is read or changed)
+    const src = seriesSource(range, dir, given)
     expandShared(d)
     const changes: CellChange[] = []
     const xfs = this.wb.styles.xfs
@@ -1830,7 +1832,9 @@ export class XlsxEditor {
           dynamicFrom = sr * MAX_COL + sc
           if (pick.e) next = [...pick.e] as Entry
         } else if (isNum && last.e && step !== 0) {
-          const n = last.n! + step * k
+          // (as Excel stores it: 15 significant digits, so 0.2 + 0.1 is 0.3 and not 0.30000000000000004; a date-time
+          // has no more than 11 of them, which this leaves as they are)
+          const n = Number((last.n! + step * k).toPrecision(15))
           if (Number.isFinite(n)) next = last.date && last.e[0] === T_DATE ? [T_DATE, iso(n), last.e[2]] : [last.e[0], n, last.e[2]]
         } else if (pick.e) {
           // text, booleans and an unchanged number: repeat the source block
@@ -2610,6 +2614,29 @@ function layoutState(d: SheetData): LayoutState {
     gridLines: d.gridLines,
     filter: filterState(d),
   }
+}
+
+/**
+ * The source of a series fill, as it must be: the first rows (columns) of the range along `dir`, across all its
+ * columns (rows). Anything else is refused: the figures come from peers and hosts, and the fill reads them.
+ */
+function seriesSource(range: Range, dir: 'down' | 'right', src: Range): Range {
+  const down = dir === 'down'
+  const [a0, a1, b0, b1] = down ? [src.r0, src.r1, range.r0, range.r1] : [src.c0, src.c1, range.c0, range.c1]
+  if (!Number.isInteger(a0) || !Number.isInteger(a1) || a0 !== b0 || a1 < a0 || a1 > b1) {
+    throw new Error(`The cells a series is filled from must be the first ${down ? 'rows' : 'columns'} of the cells it fills.`)
+  }
+  return down ? { r0: src.r0, r1: src.r1, c0: range.c0, c1: range.c1 } : { c0: src.c0, c1: src.c1, r0: range.r0, r1: range.r1 }
+}
+
+/**
+ * the cells a fill writes: all but those it copies from (the first row / column), or reads the series from (`src`);
+ * none when the range is no more than them
+ */
+function fillWritten(range: Range, dir: 'down' | 'right', mode?: 'series', src?: Range): Range | undefined {
+  const from = mode === 'series' && src ? seriesSource(range, dir, src) : dir === 'down' ? { ...range, r1: range.r0 } : { ...range, c1: range.c0 }
+  const written = dir === 'down' ? { ...range, r0: from.r1 + 1 } : { ...range, c0: from.c1 + 1 }
+  return written.r0 <= written.r1 && written.c0 <= written.c1 ? written : undefined
 }
 
 /** whether the sheet's filter has row `r` hidden */
