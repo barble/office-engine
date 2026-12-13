@@ -973,7 +973,8 @@ export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawIt
   })
   const stretchy = (si: number, i: number) => cmp({ s: si, i }, lastTab) > 0 && cmp({ s: si, i }, inkEnd) < 0
   let spaces = 0
-  if (align === 'justify' && !(ln.last && isParaEnd(m, ln))) {
+  // (a distributed paragraph stretches its last line too, as the viewer's `text-align-last: justify`)
+  if (align === 'distribute' || (align === 'justify' && !(ln.last && isParaEnd(m, ln)))) {
     forEachSeg(m, ln.from, ln.to, (s, a, b, si) => {
       if (s.k === 'text') for (let i = a; i < b; i++) if (s.text[i] === ' ' && stretchy(si, i)) spaces++
     })

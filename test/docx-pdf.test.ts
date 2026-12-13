@@ -300,6 +300,12 @@ describe('lines on the page', () => {
     expect(ls[ls.length - 1].end).toBeLessThan(96 + 144)
     const centered = lines((await layout(para('ab', '<w:jc w:val="center"/>'), { sectPr: sect(5040, 15840, 1440) }))[0])
     expect(centered[0].x).toBe(96 + (144 - 32) / 2)
+    // distributed (Word's scattered text): every line fills its width, the last one too
+    const spread = lines((await layout(para('aaa bbb ccc ddd eee fff', '<w:jc w:val="distribute"/>'), { sectPr: sect(5040, 15840, 1440) }))[0])
+    expect(spread[0].end).toBeCloseTo(96 + 144 + 8, 1)
+    expect(spread[spread.length - 1].text).toBe('eee fff')
+    expect(spread[spread.length - 1].x).toBe(96)
+    expect(spread[spread.length - 1].end).toBeCloseTo(96 + 144, 1)
   })
 
   test('tab stops: a right stop with a dot leader, a centered one, a decimal one, the default stops', async () => {
