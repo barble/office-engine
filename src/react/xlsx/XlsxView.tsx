@@ -1342,6 +1342,10 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
           }}
           onMouseDown={(e) => e.stopPropagation()}
           onDoubleClick={(e) => e.stopPropagation()}
+          // (Enter and Space on the tag are its own: the grid would take them for the cells and move the selection)
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+          }}
           onClick={(e) => {
             e.stopPropagation()
             // (from the keyboard the click has no pointer position: the menu opens under the tag)
