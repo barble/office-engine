@@ -75,10 +75,17 @@ function shiftSheetOp(op: SheetOp, axis: 'row' | 'col', at: number, n: number): 
     case 'merge':
     case 'unmerge':
     case 'clear':
-    case 'fill':
     case 'validate': {
       const range = shiftRange(op.range, axis, at, n)
       return range ? { ...op, range } : null
+    }
+    case 'fill': {
+      const range = shiftRange(op.range, axis, at, n)
+      if (!range) return null
+      if (!op.src) return { ...op, range }
+      // a series is extrapolated from its source: with every source row gone there is nothing left to continue
+      const src = shiftRange(op.src, axis, at, n)
+      return src ? { ...op, range, src } : null
     }
     case 'paste': {
       // the cells go where their top left cell went (they keep their shape)

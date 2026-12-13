@@ -194,6 +194,7 @@ export const de: Strings = {
     center: 'Zentriert',
     alignRight: 'Rechtsbündig',
     justify: 'Blocksatz',
+    alignDistribute: 'Verteilt',
     bullets: 'Aufzählungszeichen',
     numbers: 'Nummerierung',
     indentLess: 'Einzug verkleinern',
@@ -389,6 +390,15 @@ export const de: Strings = {
     cell: 'Zelle',
     status: (rows: number, cols: number, locale: string | undefined = undefined) => `${rows.toLocaleString(locale)} ${rows === 1 ? 'Zeile' : 'Zeilen'} × ${cols.toLocaleString(locale)} ${cols === 1 ? 'Spalte' : 'Spalten'}`,
     statusLoading: ' · wird geladen…',
+    /** the selection's figures at the right of the sheet tabs; `selectionPartial`: only the first rows were counted */
+    selectionSum: 'Summe',
+    selectionCount: 'Anzahl',
+    selectionAverage: 'Mittelwert',
+    selectionPartial: 'nur die ersten Zeilen',
+    /** the tag after a fill, and its two modes */
+    fillOptions: 'Fülloptionen',
+    fillCopyCells: 'Zellen kopieren',
+    fillSeries: 'Reihe füllen',
     overLimit: (max: number, locale: string | undefined = undefined) => ` · mehr als die ${max.toLocaleString(locale)} Zeilen von Excel: als CSV speichern`,
     sheets: 'Blätter',
     hiddenSheets: (n: number, locale: string | undefined = undefined) => ` (${n.toLocaleString(locale)} ausgeblendet)`,

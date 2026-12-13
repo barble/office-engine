@@ -4,6 +4,8 @@ import { DocumentClient } from '../src/core/worker/client'
 import { CollabHub } from '../src/collab/hub'
 import { startCollab, type Collab } from '../src/collab'
 import { MemoryTransport } from '../src/collab/transport'
+import { transformX, type XOp } from '../src/collab/xlsx-ops'
+import type { Range, SheetOp } from '../src/core/xlsx/types'
 import { ZipArchive } from '../src/core/zip'
 import { openSource } from '../src/core/source'
 import { book, rows, type CellSpec } from './xlsx-builder'
@@ -568,6 +570,71 @@ describe('collab xlsx', () => {
     expect((await state(b)).top).toEqual(top)
     close()
   }, 120_000)
+})
+
+describe('collab xlsx: a fill and rows added or taken above it', () => {
+  const COL = 20
+  const col = async (c: DocumentClient, from: number, to: number) => {
+    const out: string[] = []
+    for (let r = from; r <= to; r++) out.push(String((await c.call('xlsx.cell', 0, r, COL))?.value ?? ''))
+    return out.join(',')
+  }
+
+  for (const mode of ['series', 'copy'] as const) {
+    for (const other of ['deleteRows', 'insertRows'] as const) {
+      test(`a ${mode} fill while the other editor ${other} above it fills the same cells for all`, async () => {
+        const hub = new CollabHub()
+        // Ann's messages arrive late: Bob's rows are ordered first, and her fill is moved by them
+        const a = await open(hub, 'Ann', () => 40)
+        const b = await open(hub, 'Bob', () => 0)
+        await settle([a.collab, b.collab])
+        await a.client.call('xlsx.set', 0, [{ r: 30, c: COL, input: '10' }, { r: 31, c: COL, input: '20' }])
+        await settle([a.collab, b.collab])
+        expect(await col(b.client, 30, 31)).toBe('10,20')
+
+        const src = { r0: 30, c0: COL, r1: 31, c1: COL }
+        const range = { r0: 30, c0: COL, r1: 36, c1: COL }
+        const fill = a.client.call('xlsx.sheetOp', 0, mode === 'series' ? { op: 'fill', range, dir: 'down', mode: 'series', src } : { op: 'fill', range: { ...range, r0: 31 }, dir: 'down' })
+        const rows = b.client.call('xlsx.sheetOp', 0, { op: other, at: 2, n: 5 })
+        // (a failed replay is logged by the session, not thrown: the cells say whether the fill arrived)
+        await Promise.all([fill, rows])
+        await settle([a.collab, b.collab])
+        const d = other === 'deleteRows' ? -5 : 5
+        const ann = await col(a.client, 30 + d - 6, 36 + d + 2)
+        expect(await col(b.client, 30 + d - 6, 36 + d + 2)).toBe(ann)
+        // the cells that held 10 and 20 moved with the rows; the fill goes on below them
+        expect(ann).toBe(mode === 'series' ? ',,,,,,10,20,30,40,50,60,70,,' : ',,,,,,10,20,20,20,20,20,20,,')
+        for (const x of [a, b]) {
+          x.collab.close()
+          x.client.destroy()
+        }
+      }, 30_000)
+    }
+  }
+
+  const sheetOp = (op: SheetOp): XOp => ({ t: 'sheet', id: 'x', sheet: 's', op })
+  const rowsOp = (op: 'insertRows' | 'deleteRows', at: number, n: number): XOp => ({ t: 'sheet', id: 'p', sheet: 's', op: { op, at, n } })
+  const series = (range: Range, src: Range): SheetOp => ({ op: 'fill', range, dir: 'down', mode: 'series', src })
+  const R = (r0: number, r1: number): Range => ({ r0, c0: 0, r1, c1: 0 })
+  const after = (op: SheetOp, prior: XOp) => (transformX(sheetOp(op), prior) as { op: SheetOp } | null)?.op ?? null
+
+  test('the source of a series fill moves with the rows, as its range does', () => {
+    expect(after(series(R(10, 16), R(10, 11)), rowsOp('insertRows', 2, 5))).toEqual(series(R(15, 21), R(15, 16)))
+    expect(after(series(R(10, 16), R(10, 11)), rowsOp('deleteRows', 2, 5))).toEqual(series(R(5, 11), R(5, 6)))
+    // rows inserted between the source and the end: the range grows, the source stays where it is
+    expect(after(series(R(10, 16), R(10, 11)), rowsOp('insertRows', 13, 3))).toEqual(series(R(10, 19), R(10, 11)))
+    // a fill without a source (a copy) and one without the mode are moved as before
+    expect(after({ op: 'fill', range: R(10, 16), dir: 'down' }, rowsOp('insertRows', 2, 5))).toEqual({ op: 'fill', range: R(15, 21), dir: 'down' })
+  })
+
+  test('a series fill loses its source: the rows taken, or its range: dropped', () => {
+    // every source row deleted, the rest of the range is not: nothing is left to continue
+    expect(after(series(R(10, 16), R(10, 11)), rowsOp('deleteRows', 8, 5))).toBeNull()
+    // the range gone with it
+    expect(after(series(R(10, 16), R(10, 11)), rowsOp('deleteRows', 5, 20))).toBeNull()
+    // a source cut short keeps what is left of it
+    expect(after(series(R(10, 16), R(10, 12)), rowsOp('deleteRows', 11, 2))).toEqual(series(R(10, 14), R(10, 10)))
+  })
 })
 
 describe('collab xlsx: a new session on the same workbook', () => {
