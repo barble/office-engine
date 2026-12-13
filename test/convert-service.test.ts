@@ -61,13 +61,10 @@ describe('convert', () => {
     expect(text(tsv.data)).toContain('North\t2026-01-16')
   })
 
-  test('formats a kind cannot be written as, and PDF of workbooks, are refused', async () => {
+  test('formats a kind cannot be written as are refused', async () => {
     const e = await convert(S('sample.pptx'), { to: 'csv' }).catch((e) => e)
     expect(e).toBeInstanceOf(ConvertError)
     expect(e.code).toBe('unsupported')
-    const pdf = await convert(S('sample.xlsx'), { to: 'pdf' }).catch((e) => e)
-    expect(pdf.code).toBe('not-implemented')
-    expect(pdf.message).toContain('#47')
     expect(await convert(S('sample.xlsx'), { to: 'csv', sheet: 'No such sheet' }).catch((e) => e.code)).toBe('unsupported')
     expect(await convert(S('sample.xlsx'), { to: 'csv', sheet: 0.5 }).catch((e) => e.code)).toBe('unsupported')
   })
@@ -205,7 +202,7 @@ describe('HTTP service', () => {
     expect(both.list().map((e) => e.name).sort()).toEqual(['Report.txt', 'report (2).txt'])
   })
 
-  test('a file of a batch refused: the others are given up; PDF of a document is refused before the pool is asked', async () => {
+  test('a file of a batch refused: the others are given up; a PDF file is refused before the pool is asked', async () => {
     const one = new Converter({ workers: 1, queue: 0, timeout: 0 })
     try {
       const h = createHandler(one)
@@ -214,7 +211,8 @@ describe('HTTP service', () => {
       expect(one.load.running).toBe(0)
       const ac = new AbortController()
       const running = one.convert(bigCsv(), { signal: ac.signal }).catch(() => {})
-      expect((await h(new Request('http://x/forms/libreoffice/convert', { method: 'POST', body: form([['a.xlsx', S('sample.xlsx')]]) }))).status).toBe(501)
+      // (not 503: what the bytes say is answered while every thread is busy)
+      expect((await h(new Request('http://x/forms/libreoffice/convert', { method: 'POST', body: form([['a.pdf', new TextEncoder().encode('%PDF-1.4\n%%EOF\n')]]) }))).status).toBe(400)
       ac.abort()
       await running
     } finally {
@@ -230,7 +228,6 @@ describe('HTTP service', () => {
 
   test('errors', async () => {
     const status = async (res: Promise<Response>) => (await res).status
-    expect(await status(post('/forms/libreoffice/convert', form([['a.xlsx', S('sample.xlsx')]])))).toBe(501)
     expect(await status(post('/convert', form([['a.docx', S('sample.docx')]], { to: 'nope' })))).toBe(400)
     expect(await status(post('/convert', form([['a.pptx', S('sample.pptx')]], { to: 'csv' })))).toBe(400)
     expect(await status(post('/convert', form([['a.docx', new TextEncoder().encode('PK\x03\x04 not a zip')]])))).toBe(422)
@@ -317,6 +314,22 @@ describe('PDF', () => {
     expect(pageRanges('1-1000000000')).toBeNull()
   })
 
+  test('a workbook (also a .xls, .ods or .csv file) as a PDF: the sheets shown, or the one named; the pages asked for', async () => {
+    const pages = (pdf: Uint8Array) => latin1(pdf).match(/\/Type\/Page\b/g)?.length ?? 0
+    const r = await convert(S('sample.xlsx'), { to: 'pdf', name: 'sales.xlsx', fonts })
+    expect(r).toMatchObject({ name: 'sales.pdf', type: 'application/pdf', ext: 'pdf', kind: 'xlsx' })
+    expect(latin1(r.data)).toMatch(/\/BaseFont\/[A-Z]{6}\+Calibri/)
+    const all = pages(r.data)
+    // the Sales sheet, its notes, 5,000 rows of data
+    expect(all).toBeGreaterThan(100)
+    const notes = await convert(S('sample.xlsx'), { to: 'pdf', fonts, sheet: 'Notes' })
+    expect(pages(notes.data)).toBe(1)
+    expect(pages((await convert(S('sample.xlsx'), { to: 'pdf', fonts, slides: [0, 2] })).data)).toBe(2)
+    expect(await convert(S('sample.xlsx'), { to: 'pdf', fonts, slides: [all] }).catch((e) => e.code)).toBe('unsupported')
+    expect(await convert(S('sample.xlsx'), { to: 'pdf', fonts, sheet: 'Nope' }).catch((e) => e.code)).toBe('unsupported')
+    for (const f of ['sample.xls', 'sample.ods', 'sample.csv']) expect(pages((await convert(S(f), { to: 'pdf', name: f, fonts })).data)).toBeGreaterThan(0)
+  })
+
   test('text no font file serves is set in Helvetica, and said so', async () => {
     const r = await convert(S('sample.pptx'), { to: 'pdf', fonts: [] })
     expect(latin1(r.data)).toContain('/BaseFont/Helvetica')
@@ -344,7 +357,7 @@ describe('PDF', () => {
     }
   })
 
-  test("Gotenberg's route: presentations and documents as PDF, nativePageRanges; workbooks 501; what is not done here, 400", async () => {
+  test("Gotenberg's route: presentations, documents and workbooks as PDF, nativePageRanges; what is not done here, 400", async () => {
     const handle = createHandler(new Converter({ workers: 0, fonts }))
     const form = (files: [string, Uint8Array][], fields: Record<string, string> = {}) => {
       const fd = new FormData()
@@ -364,7 +377,11 @@ describe('PDF', () => {
     expect(doc.headers.get('content-type')).toBe('application/pdf')
     expect(count(new Uint8Array(await doc.arrayBuffer()))).toBe(2)
     expect((await post(form([['a.docx', S('sample.docx')]], { nativePageRanges: '40' }))).status).toBe(400)
-    expect((await post(form([['a.xlsx', S('sample.xlsx')]]))).status).toBe(501)
+    // a workbook: its sheets' pages
+    const book = await post(form([['sales.xlsx', S('sample.xlsx')]], { nativePageRanges: '1-2' }))
+    expect(book.status).toBe(200)
+    expect(book.headers.get('content-type')).toBe('application/pdf')
+    expect(latin1(new Uint8Array(await book.arrayBuffer())).match(/\/Type\/Page\b/g)?.length).toBe(2)
     expect((await post(form([['a.pptx', S('sample.pptx')]], { nativePageRanges: 'x' }))).status).toBe(400)
     expect((await post(form([['a.pptx', S('sample.pptx')], ['b.odp', S('sample.odp')]], { merge: 'true' }))).status).toBe(400)
     expect((await post(form([['a.pptx', S('sample.pptx')]], { pdfa: 'PDF/A-2b' }))).status).toBe(400)
@@ -457,7 +474,6 @@ describe('PDF: review', () => {
     const res = await post(form([['deck.docx', S('sample.pptx')]]))
     expect(res.status).toBe(200)
     expect(count(new Uint8Array(await res.arrayBuffer()))).toBe(5)
-    expect((await post(form([['a.xlsx', S('sample.xlsx')]]))).status).toBe(501)
     const broken = new TextEncoder().encode('PK\x03\x04 not a zip')
     expect((await post(form([['a.pptx', broken]]))).status).toBe(400)
     expect((await post(form([['a.pptx', broken]], { to: 'pdf' }), '/convert')).status).toBe(422)
@@ -528,7 +544,7 @@ describe('PDF: re-check', () => {
     expect(one.headers.get('content-disposition')).toContain('filename="deck.pdf"')
     expect((await post(form([['renamed.docx', S('sample.key')]]))).status).toBe(200)
     expect((await post(form([['broken.docx', new TextEncoder().encode('PK\x03\x04 not a zip')]]))).status).toBe(400)
-    expect((await post(form([['notes.pptx', S('sample.xlsx')]]))).status).toBe(501)
+    expect((await post(form([['notes.pptx', S('sample.xlsx')]]))).status).toBe(200)
     expect(pageRanges('0000001')).toEqual([0])
   })
 
@@ -617,15 +633,8 @@ describe('PDF: with PDF files opened (main merged)', () => {
     expect(await kindOfBytes(deckWithDoc)).toBe('pptx')
     expect(await kindOfBytes(docWithPpt)).toBe('docx')
     expect((await post(form([['deck.pptx', deckWithDoc]]))).status).toBe(200)
-    // (refused before the fonts are waited for, which here never come)
-    const stalled = new Converter({ workers: 1, timeout: 5000, fonts: () => new Promise(() => {}) })
-    try {
-      const bookWithPpt = await withPart(S('sample.xlsx'), 'custom/ppt/notes.xml', '<notes/>')
-      expect(await kindOfBytes(bookWithPpt)).toBe('xlsx')
-      expect((await stalled.convert(bookWithPpt, { to: 'pdf' }).catch((e) => e)).code).toBe('not-implemented')
-    } finally {
-      await stalled.close()
-    }
+    const bookWithPpt = await withPart(S('sample.xlsx'), 'custom/ppt/notes.xml', '<notes/>')
+    expect(await kindOfBytes(bookWithPpt)).toBe('xlsx')
     for (const [path, fields] of [['/forms/libreoffice/convert', []], ['/convert', [['to', 'pdf']]], ['/convert', []]] as [string, [string, string][]][]) {
       const r = await post(form([['report.pdf', pdf]], [...fields]), path)
       expect(r.status).toBe(400)
@@ -682,7 +691,6 @@ describe('PDF: with PDF files opened (main merged)', () => {
       expect(stalled.load).toEqual({ running: 0, queued: 0 })
       const e = await stalled.convert(pdf, { to: 'pdf', name: 'x.pdf' }).catch((e) => e)
       expect([e instanceof ConvertError, e.code]).toEqual([true, 'unsupported'])
-      expect((await stalled.convert(S('sample.xlsx'), { to: 'pdf' }).catch((e) => e)).code).toBe('not-implemented')
     } finally {
       await stalled.close()
     }
@@ -813,10 +821,10 @@ describe('PDF: re-check after main', () => {
     try {
       const a = pool.convert(deck, { to: 'pdf' }).catch((e) => e)
       await tick(20)
-      const b = pool.convert(S('sample.xlsx'), { to: 'pdf' }).catch((e) => e)
+      const b = pool.convert(pdf, { to: 'pdf', name: 'x.pdf' }).catch((e) => e)
       fail(new Error('no font index'))
       expect((await a).message).toBe('no font index')
-      expect((await b).code).toBe('not-implemented')
+      expect((await b).code).toBe('unsupported')
     } finally {
       await pool.close()
     }

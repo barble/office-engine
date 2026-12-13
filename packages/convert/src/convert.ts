@@ -30,12 +30,12 @@ export type Kind = 'docx' | 'xlsx' | 'pptx'
 /** what each kind of document can be written as; the first is what it opens as (`docx` for a .doc, an .odt, a .md…) */
 export const WRITES: Record<Kind, readonly Target[]> = {
   docx: ['docx', 'pdf', 'txt', 'md', 'html'],
-  xlsx: ['xlsx', 'csv', 'tsv'],
+  xlsx: ['xlsx', 'pdf', 'csv', 'tsv'],
   pptx: ['pptx', 'pdf', 'txt'],
 }
 
-/** the issue PDF output of a kind of document waits for */
-const PDF_LATER: Partial<Record<Kind, string>> = { xlsx: 'p10node/office-engine#47' }
+/** the issue PDF output of a kind of document waits for: none now, every kind is written (kept for a kind added before its PDF) */
+const PDF_LATER: Partial<Record<Kind, string>> = {}
 
 const MIME: Record<string, string> = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -54,7 +54,10 @@ export interface ConvertOptions {
   to?: Target
   /** the file's name: its extension helps tell the format of text files (.md, .csv, .puml…) and names the result */
   name?: string
-  /** CSV / TSV output: the sheet written (its index or its name; default the sheet the file was saved on) */
+  /**
+   * CSV / TSV output: the sheet written (its index or its name; default the sheet the file was saved on). PDF output:
+   * the one sheet written (default every sheet but the hidden ones)
+   */
   sheet?: number | string
   /** text files: the encoding the bytes are read in (a `TextDecoder` label), instead of a guess */
   encoding?: string
@@ -71,12 +74,15 @@ export interface ConvertOptions {
   fonts?: FontFile[]
   /**
    * PDF output of a presentation: the slides written, by index from 0 (default all); hidden ones only with `hidden`.
-   * Of a document: its pages (as `pages`)
+   * Of a document or a workbook: its pages (as `pages`)
    */
   slides?: number[]
-  /** PDF output of a document: the pages written, by index from 0 (default all) */
+  /**
+   * PDF output of a document or a workbook: the pages written, by index from 0 (default all); a workbook's among all
+   * the pages of its sheets
+   */
   pages?: number[]
-  /** PDF output of a presentation: hidden slides are written too (default false: not even when `slides` names them) */
+  /** PDF output: hidden slides or sheets are written too (default false: not even when `slides` / `sheet` names them) */
   hidden?: boolean
   /** PDF output of a presentation: notes pages after the slides (`true`), or instead of them (`'only'`) */
   notes?: boolean | 'only'
@@ -172,10 +178,11 @@ const pdfInput = () => new ConvertError('A PDF file cannot be converted: it is o
 
 /**
  * What the input's own bytes already refuse, before a thread or the font list is waited for: a PDF file (nothing reads
- * its pages here), and PDF output of a document or a workbook (none yet). Undefined when the engine has to decide.
+ * its pages here), and PDF output of a kind of document that has none yet (`PDF_LATER`: the file's kind is looked for
+ * only when one waits). Undefined when the engine has to decide.
  */
 export async function refusedBytes(data: Uint8Array, name: string | undefined, to: Target | undefined): Promise<ConvertError | undefined> {
-  return pdfRefused(data, name) ?? (to === 'pdf' ? pdfLater(await kindOfBytes(data)) : undefined)
+  return pdfRefused(data, name) ?? (to === 'pdf' && Object.keys(PDF_LATER).length ? pdfLater(await kindOfBytes(data)) : undefined)
 }
 
 /** a PDF file as input, which is never converted: told at once, by its first bytes */
@@ -277,7 +284,19 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
       }
     } else if (info.kind === 'xlsx') {
       if (to === 'xlsx') out = (await call('save')) as Blob
-      else {
+      else if (to === 'pdf') {
+        await pdfFonts()
+        // one sheet when one is named, else every sheet shown; `slides` (Gotenberg's page ranges) are the PDF's pages
+        const pages = opts.pages ?? opts.slides
+        const sheets = opts.sheet !== undefined && opts.sheet !== '' ? [sheetIndex(info, opts.sheet)] : 'all'
+        if (Array.isArray(sheets) && info.xlsx!.sheets[sheets[0]].hidden && !opts.hidden) throw new ConvertError('The sheet asked for is hidden: ask for it with `hidden: true`', 'unsupported')
+        if (sheets === 'all' && !info.xlsx!.sheets.length) throw new ConvertError('The workbook has no worksheets to print: its chart sheets are not printed', 'unsupported')
+        if (sheets === 'all' && !opts.hidden && info.xlsx!.sheets.every((s) => s.hidden)) throw new ConvertError('Every sheet is hidden: ask for them with `hidden: true`', 'unsupported')
+        out = (await call('pdf', { sheets, ...(pages ? { pages } : {}), ...(opts.hidden ? { hidden: true } : {}), title: baseName(name) }).catch((e: Error) => {
+          // pages asked for that the sheets do not have: the request's mistake
+          throw /^No page \d+/.test(e.message) ? new ConvertError(e.message, 'unsupported') : e
+        })) as Blob
+      } else {
         const sheet = sheetIndex(info, opts.sheet)
         await loaded(engine, listeners, sheet, opts.signal)
         // (refused while it is written, or before when the cells in use cannot fit: one at XFD1048576)

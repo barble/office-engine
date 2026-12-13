@@ -5,8 +5,10 @@
  *   POST /convert                     multipart: the files (any field name), `to`, `sheet`, `encoding`, `language`,
  *                                     `slides` (PDF: "1-3,5"), `hidden`; or the file as the body: /convert?to=docx&name=report.doc
  *   POST /forms/libreoffice/convert   Gotenberg's route: the files to PDF, `nativePageRanges` the slides (or pages)
- *                                     written, `exportHiddenSlides`. Presentations and documents; spreadsheets answer 501
- *                                     until their PDF is in; what it can be asked for and is not done here, 400
+ *                                     written, `exportHiddenSlides`. Presentations, documents and spreadsheets;
+ *                                     what it can be asked for and is not done here, 400
+ *                                     (a spreadsheet is printed as its own page setup says: `singlePageSheets`,
+ *                                     `landscape` and the paper size fields are not read)
  *   GET  /health                      { status: 'up', details: … } as Gotenberg answers
  *   GET  /version                     the package version, as text
  *
@@ -96,7 +98,7 @@ export function createHandler(converter: Converter, opts: ServiceOptions = {}): 
       const field = gotenberg ? 'pdf' : fields.get('to')
       const to = field ? targetOf(field) : undefined
       if (to === null) throw new HttpError(400, `Unknown format “${field}”`)
-      // what a file's bytes already refuse (a PDF, a document or a workbook to PDF) is answered so before the pool is
+      // what a file's bytes already refuse (a PDF: it is not converted) is answered so before the pool is
       // asked (not 503 when it is busy); the engine decides for the others, whatever their names
       for (const f of files) {
         const refused = await refusedBytes(f.data, f.name, to ?? undefined)

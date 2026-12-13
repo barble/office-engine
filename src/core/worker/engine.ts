@@ -37,6 +37,7 @@ import { toPortable } from '../draw/portable'
 import type { DrawItem } from '../draw/types'
 import type { Page } from '../draw/types'
 import type { SlideModel } from '../pptx/types'
+import { workbookPages, type SheetDrawOptions } from '../xlsx/draw'
 
 const WRITES = new Set<string>([
   'comments.set',
@@ -132,6 +133,7 @@ export class Engine {
     // Microsoft Visio drawings: converted to a PowerPoint presentation (a slide per page), shown read-only
     else if (isVisioZip(zip)) ({ zip, from } = await openVisio(zip))
     const pkg = (this.pkg = new OpcPackage(zip))
+    this.fileName = name
     const main = await pkg.mainPart()
     await pkg.assertXml(main.path)
     this.kind = main.kind
@@ -290,6 +292,12 @@ export class Engine {
         return toPortable(await this.pages((args[0] ?? {}) as PdfExport))
       case 'pptx.svg':
         return pageToSvg(await this.slidePage(await this.need(this.pptx).slide(args[0] as number)))
+      case 'xlsx.svg': {
+        const page = (args[1] as number | undefined) ?? 0
+        const { pages, count } = await workbookPages(this.need(this.xlsx), [args[0] as number], this.sheetDrawOptions(), (i) => i === page)
+        if (!pages.length) throw new Error(`No page #${page}: the sheet is printed on ${count}`)
+        return pageToSvg(pages[0])
+      }
       case 'collab.xlsx.revert':
         return this.xc().revert(args[0] as number)
       case 'collab.pptx.apply':
@@ -373,6 +381,8 @@ export class Engine {
   }
 
   private warned = new Set<string>()
+  /** the name the open file was given (`&F` of a sheet's header or footer) */
+  private fileName?: string
 
   /** a warning told once per document */
   private warn(text: string) {
@@ -381,14 +391,53 @@ export class Engine {
     this.emit('warning', { text })
   }
 
+  /** how the pages of a sheet are drawn: in the font files of `fonts.set`, their pictures read from the package */
+  private sheetDrawOptions(): SheetDrawOptions {
+    const pkg = this.need(this.pkg)
+    return {
+      fonts: this.fonts,
+      part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
+      onWarning: (text) => this.warn(text),
+      ...(this.fileName ? { file: this.fileName.replace(/^.*[\\/]/, '') } : {}),
+    }
+  }
+
+  /** a workbook's sheets as pages (#47): the sheets and pages asked for, numbered through */
+  private async sheetPages(wb: XlsxWorkbook, opts: PdfExport): Promise<Page[]> {
+    const all = wb.sheets
+    const asked = opts.sheets ?? 'all'
+    if (asked !== 'all' && asked !== 'active' && !Array.isArray(asked)) throw new Error('`sheets` is a list of sheet indices, \'active\' or \'all\'')
+    // (chart sheets are not worksheets: a workbook of them alone has none to print)
+    if (!all.length) throw new Error('The workbook has no worksheets to print: its chart sheets are not printed')
+    if (opts.pages !== undefined && !Array.isArray(opts.pages)) throw new Error('`pages` is a list of page numbers counted from 0')
+    if (Array.isArray(asked)) for (const i of asked) if (!all[i]) throw new Error(`No sheet #${i}`)
+    // hidden sheets only when asked for, even when named, as hidden slides
+    const which = asked === 'active' ? [wb.active ?? all.findIndex((s) => !s.hidden)] : (asked === 'all' ? all.map((s) => s.index) : asked).filter((i) => i >= 0 && (opts.hidden || !all[i].hidden))
+    if (!which.length || which[0] < 0) throw new Error(Array.isArray(asked) && asked.length ? 'Every sheet asked for is hidden: ask for them with `hidden: true`' : Array.isArray(asked) ? 'No sheets were asked for' : 'Every sheet is hidden: ask for them with `hidden: true`')
+    if (opts.pages) {
+      if (!opts.pages.length) throw new Error('No pages were asked for')
+      for (const p of opts.pages) if (!Number.isInteger(p) || p < 0) throw new Error(`No page ${p}: pages are counted from 0`)
+    }
+    const wanted = opts.pages ? new Set(opts.pages) : undefined
+    const { pages, count } = await workbookPages(wb, [...new Set(which)], this.sheetDrawOptions(), wanted ? (i) => wanted.has(i) : undefined)
+    if (wanted) for (const p of wanted) if (p >= count) throw new Error(`No page ${p + 1}: the sheets are printed on ${count}`)
+    // nothing to print (empty sheets): one empty page, as a printer gives
+    if (!count) {
+      this.warn('The sheets have nothing to print: the PDF has one empty page')
+      pages.push({ w: 816, h: 1056, items: [] })
+    }
+    return pages
+  }
+
   /**
-   * the pages of `pdf`: a document's pages (`documentPages`), or the slides asked for, their notes pages, links
-   * between slides as links between pages
+   * the pages of `pdf`: a document's pages (`documentPages`), a workbook's (`sheetPages`), or the slides asked for,
+   * their notes pages, links between slides as links between pages
    */
   private async pages(opts: PdfExport): Promise<Page[]> {
     if (this.docx) return this.documentPages(opts)
+    if (this.xlsx) return this.sheetPages(this.xlsx, opts)
     const pres = this.pptx
-    if (!pres) throw new Error('PDF output is written for presentations only so far (p10node/office-engine#44)')
+    if (!pres) throw new Error('PDF output is written for documents, workbooks and presentations')
     const all = pres.meta.slides
     for (const i of opts.slides ?? []) if (!all[i]) throw new Error(`No slide #${i}`)
     // hidden slides only when asked for, even when named: a list of pages does not show what was hidden
@@ -482,6 +531,7 @@ export class Engine {
   private forget() {
     this.pkg = this.kind = this.docx = this.xlsx = this.xlsxEd = this.pptx = this.pdfFile = this.xcollab = this.pcollab = undefined
     this.plainText = this.original = this.mail = null
+    this.fileName = undefined
     this.warned.clear()
   }
 
