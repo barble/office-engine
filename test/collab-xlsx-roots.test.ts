@@ -15,6 +15,7 @@ import { openSource } from '../src/core/source'
 import type { XfSpec, XlsxEditor } from '../src/core/xlsx/editor'
 import { joinCols } from '../src/core/xlsx/layout'
 import { ZipArchive } from '../src/core/zip'
+import { normalizeCommon } from './collab-fuzz-lib'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
 const file = (n: string) => Bun.file(S(n)) as unknown as Blob
@@ -668,5 +669,106 @@ describe('what an edit reads outside its cells is resolved where it is made', ()
     await settle([a.collab, b.collab])
     expect(await part(a.client, SHEET)).toBe(await part(b.client, SHEET))
     expect(await digest(a.client)).toBe(await digest(b.client))
+  })
+})
+
+describe('what a save writes is the document, not the order of its edits nor chance', () => {
+  /** every part of the saved file (docProps: only what the wall clock stamps is left out) */
+  async function saved(client: DocumentClient): Promise<Map<string, string>> {
+    const zip = await ZipArchive.open(await openSource(await client.call('save')))
+    const out = new Map<string, string>()
+    for (const e of zip.list()) if (!e.name.endsWith('/')) out.set(e.name, normalizeCommon(e.name, new TextDecoder().decode(await zip.bytes(e.name))))
+    return out
+  }
+  const alone = async () => {
+    const client = await DocumentClient.open(file('sample.xlsx'), { worker: false })
+    await client.call('xlsx.load', 0)
+    await sleep(50)
+    return client
+  }
+  const G = (n: number) => `{0000000${n}-0000-4000-8000-00000000000${n}}`
+  const note = (id: string, name: string, text: string, at: { sheet: string; r: number; c: number } | undefined, parent?: string) => ({
+    id,
+    author: { name },
+    time: '2026-12-01T10:00:00Z',
+    text,
+    ...(at ? { at } : {}),
+    ...(parent ? { parent } : {}),
+  })
+
+  test('two threads started on one cell at once: every replica writes the same thread and the same reply', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'A', 60)
+    const b = await open(hub, 'B', 60)
+    await sleep(300)
+    const at = { sheet: SHEET, r: 40, c: 3 }
+    // each one's own first here, the other's first there, were they listed in the order they came
+    await Promise.all([a.client.call('comments.set', G(1), note(G(1), 'Ann', 'from A', at)), b.client.call('comments.set', G(2), note(G(2), 'Bob', 'from B', at))])
+    await settle([a.collab, b.collab])
+    const [fa, fb] = [await saved(a.client), await saved(b.client)]
+    const tc = [...fa.keys()].find((k) => k.startsWith('xl/threadedComments/'))!
+    expect(fa.get(tc)).toContain('from A')
+    expect(fa.get(tc)).toContain('from B')
+    expect(fa).toEqual(fb)
+  })
+
+  test('replies of one second are listed alike whichever came first', async () => {
+    const at = { sheet: SHEET, r: 41, c: 3 }
+    const [x, y] = [await alone(), await alone()]
+    for (const [c, order] of [[x, [2, 3]], [y, [3, 2]]] as const) {
+      await c.call('comments.set', G(1), note(G(1), 'Ann', 'root', at))
+      for (const n of order) await c.call('comments.set', G(n), note(G(n), n === 2 ? 'Bob' : 'Cy', `reply ${n}`, undefined, G(1)))
+    }
+    expect(await saved(x)).toEqual(await saved(y))
+  })
+
+  test('two copies that took the same comments write the same persons and mentions, and so does a second save', async () => {
+    const at = { sheet: SHEET, r: 42, c: 3 }
+    const [x, y] = [await alone(), await alone()]
+    for (const c of [x, y]) await c.call('comments.set', G(1), { ...note(G(1), 'Dee', 'ask @Eve', at), mentions: [{ name: 'Eve' }] })
+    const fx = await saved(x)
+    expect([...fx.keys()].some((k) => k.startsWith('xl/persons/'))).toBe(true)
+    expect(fx).toEqual(await saved(y))
+    expect(await saved(x)).toEqual(fx)
+  })
+
+  test('a thread whose ids are not GUIDs: its replies and its legacy copy name the GUID it is written with', async () => {
+    const c = await alone()
+    await c.call('comments.set', 'root-1', note('root-1', 'Ann', 'root', { sheet: SHEET, r: 43, c: 3 }))
+    await c.call('comments.set', 'reply-1', note('reply-1', 'Bob', 'reply', undefined, 'root-1'))
+    const f = await saved(c)
+    const tc = f.get([...f.keys()].find((k) => k.startsWith('xl/threadedComments/'))!)!
+    const root = /<threadedComment ref="D44"[^>]*\sid="(\{[^"]+\})"(?![^>]*parentId)/.exec(tc)?.[1]
+    expect(root).toBeDefined()
+    expect(tc).toContain(`parentId="${root}"`)
+    const legacy = f.get([...f.keys()].find((k) => /^xl\/comments\d*\.xml$/.test(k))!)!
+    expect(legacy).toContain(`<author>tc=${root}</author>`)
+  })
+
+  test('merges are written in the order of the sheet, not in the order they were made', async () => {
+    const [x, y] = [await alone(), await alone()]
+    const m1 = { op: 'merge', range: { r0: 50, c0: 0, r1: 50, c1: 1 } }
+    const m2 = { op: 'merge', range: { r0: 52, c0: 0, r1: 52, c1: 1 } }
+    for (const op of [m1, m2]) await x.call('xlsx.sheetOp', 0, op as never)
+    for (const op of [m2, m1]) await y.call('xlsx.sheetOp', 0, op as never)
+    const [sx, sy] = [(await saved(x)).get(SHEET)!, (await saved(y)).get(SHEET)!]
+    expect(tag(sx, 'mergeCells').indexOf('A51:B51')).toBeLessThan(tag(sx, 'mergeCells').indexOf('A53:B53'))
+    expect(sx).toBe(sy)
+  })
+
+  test('a number format derived and taken back leaves the style sheet as it stood, its <numFmts> too', async () => {
+    for (const was of ['', '<numFmts count="0"/>']) {
+      const c = await alone()
+      const ed = editor(c)
+      const src = await ed.workbook.pkg.text('xl/styles.xml')
+      ed.workbook.pkg.setPart('xl/styles.xml', src.replace(/<numFmts\b[\s\S]*?<\/numFmts>/, was))
+      const styles = () => (ed as unknown as { styles(): Promise<{ xml(): string }> }).styles()
+      const before = (await styles()).xml()
+      const m = await ed.styleMark()
+      await ed.format(0, { r0: 60, c0: 0, r1: 60, c1: 0 }, { numFmt: '0.0000' })
+      expect((await styles()).xml()).toContain('formatCode="0.0000"')
+      await ed.styleTruncate(m)
+      expect((await styles()).xml()).toBe(before)
+    }
   })
 })

@@ -8,7 +8,7 @@
  * `cm:<id>`); `fixCommentMarks` then turns the marks of the whole body into one range per thread when the document is
  * saved, with the replies' ranges at the same place, as Word writes them.
  */
-import { CommentStore, initialsOf, mentionsIn, type CommentUser, type DocComment } from '../comments'
+import { CommentStore, initialsOf, mentionsIn, paraIdFrom, type CommentUser, type DocComment } from '../comments'
 import { relOfType, type OpcPackage, type Rels } from '../opc'
 import { escAttr, escText } from '../raw'
 import { kid, kids, parseXml, type XEl } from '../xml'
@@ -250,11 +250,8 @@ export const markEnd = (W: string, id: string) => `<${W}commentRangeEnd ${W}id="
 
 // ---------------------------------------------------------------- writing
 
-const randHex = () => {
-  const a = new Uint32Array(1)
-  crypto.getRandomValues(a)
-  return ((a[0] % 0x7ffffffe) + 1).toString(16).toUpperCase().padStart(8, '0')
-}
+/** the paraId of line `k` of comment `id` that has none: made from them, the same at every save (see `paraIdFrom`) */
+const paraIdOf = (id: string, k: number | 'last') => paraIdFrom(`docx comment\n${id}\n${k}`)
 
 /**
  * w:id of every comment in the saved file: those read keep theirs, new ones come after (and keep the one they got
@@ -324,11 +321,11 @@ export async function writeDocxComments(pkg: OpcPackage, mainPath: string, store
     const o = store.orig.get(c.id)
     const n = num(c.id)
     if (o && o.xml && o.text === c.text && o.xml.includes('<w:')) {
-      const pid = o.paraId ?? randHex()
+      const pid = o.paraId ?? paraIdOf(c.id, 'last')
       paraOf.set(c.id, pid)
       comments += keepXml(o.xml, n, pid, !!o.paraId)
     } else {
-      const ids = c.text.split('\n').map(() => randHex())
+      const ids = c.text.split('\n').map((_, k) => paraIdOf(c.id, k))
       paraOf.set(c.id, ids[ids.length - 1])
       comments += commentXml(c, n, ids)
     }

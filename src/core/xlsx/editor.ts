@@ -133,6 +133,9 @@ const WB_ORDER = [
   'definedNames', 'calcPr', 'oleSize', 'customWorkbookViews', 'pivotCaches', 'smartTagPr', 'smartTagTypes', 'webPublishing',
   'fileRecoveryPr', 'webPublishObjects', 'extLst',
 ]
+/** a style section's mark (`StyleEditor.mark`) when it was not there / was there empty, written `<x/>` */
+const ABSENT = -1
+const EMPTY = -2
 const SS_ORDER = ['numFmts', 'fonts', 'fills', 'borders', 'cellStyleXfs', 'cellXfs', 'cellStyles', 'dxfs', 'tableStyles', 'colors', 'extLst']
 
 // ---------------------------------------------------------------- cell storage helpers
@@ -524,26 +527,38 @@ class StyleEditor {
     return serialize(this.nodes)
   }
 
-  /** collaboration: sizes of the growing sections (to drop what a rolled-back operation derived) */
+  /**
+   * Collaboration: sizes of the growing sections (to drop what a rolled-back operation derived), and how an empty one
+   * stood: `ABSENT` (the operation made it), `EMPTY` (`<numFmts count="0"/>`); taken back to that, not to an empty
+   * section of another shape (a replica that rolled back writes the styles one that never had the operation writes).
+   */
   mark(): Record<string, number> {
     const out: Record<string, number> = {}
-    for (const name of ['numFmts', 'fonts', 'fills', 'borders', 'cellXfs']) out[name] = kidsOf(kidOf(this.root, name)).length
+    for (const name of ['numFmts', 'fonts', 'fills', 'borders', 'cellXfs']) {
+      const sec = kidOf(this.root, name)
+      const n = kidsOf(sec).length
+      out[name] = !sec ? ABSENT : !n && sec.self ? EMPTY : n
+    }
     return out
   }
 
   truncate(m: Record<string, number>) {
-    for (const [name, len] of Object.entries(m)) {
+    for (const [name, was] of Object.entries(m)) {
       const sec = kidOf(this.root, name)
+      const len = Math.max(0, was)
       const kids = kidsOf(sec)
-      if (!sec || kids.length <= len) continue
+      if (!sec || kids.length < len || (kids.length === len && was >= 0)) continue
       const drop = new Set<RChild>(kids.slice(len))
       sec.c = sec.c.filter((c) => !drop.has(c))
       setAttr(sec, 'count', String(len))
+      if (was === ABSENT) this.root.c = this.root.c.filter((c) => c !== sec)
+      else if (was === EMPTY) sec.self = true
       const idx = this.found.get(name)
       if (idx) for (const [k, v] of idx) if (v >= len) idx.delete(k)
     }
     // a dropped index is given to another style later: forget what was derived from it too, not only what derived to it
-    for (const [k, v] of this.cache) if (v >= m.cellXfs || parseInt(k) >= m.cellXfs) this.cache.delete(k)
+    const xfs = Math.max(0, m.cellXfs)
+    for (const [k, v] of this.cache) if (v >= xfs || parseInt(k) >= xfs) this.cache.delete(k)
   }
 }
 
@@ -3185,7 +3200,9 @@ class RowPatcher {
     if (d.dirtyValidations) tail = this.validationsFix(tail, source)
     if (!d.dirtyMerges && !d.structural) return tail
     const P = this.P
-    const ms = d.merges
+    // in the sheet's order, not in the order they were made: two replicas that merged in another order (or rolled a
+    // merge back and made it again) write the same list (merges do not overlap: the order is total)
+    const ms = [...d.merges].sort((a, b) => a.r0 - b.r0 || a.c0 - b.c0)
     const xml = ms.length ? `<${P}mergeCells count="${ms.length}">${ms.map((m) => `<${P}mergeCell ref="${colName(m.c0)}${m.r0 + 1}:${colName(m.c1)}${m.r1 + 1}"/>`).join('')}</${P}mergeCells>` : ''
     const re = new RegExp(`<${P}mergeCells\\b[\\s\\S]*?<\\/${P}mergeCells>|<${P}mergeCells\\b[^>]*\\/>`)
     if (re.test(tail)) return tail.replace(re, xml)

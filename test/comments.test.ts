@@ -416,3 +416,47 @@ describe('the comments panel controller', () => {
     expect(ctl.list.has(c.id)).toBe(false)
   })
 })
+
+describe('xlsx comments: a save is the document, not the saves before it', () => {
+  test('a note moved by inserted rows keeps its own shape at the second save too, and two saves write one drawing', async () => {
+    const { engine } = await openXlsx(await withNote())
+    await engine.call('xlsx.sheetOp', [0, { op: 'insertRows', at: 0, n: 2 }])
+    const shape = '<v:shape id="_x0000_s1025" type="#_x0000_t202"><x:ClientData ObjectType="Note"><x:Row>3</x:Row><x:Column>1</x:Column></x:ClientData></v:shape>'
+    const first = (await partText((await engine.call('save', [])) as Blob, 'xl/drawings/vmlDrawing1.vml'))!
+    expect(first).toContain(shape)
+    const second = (await partText((await engine.call('save', [])) as Blob, 'xl/drawings/vmlDrawing1.vml'))!
+    expect(second).toBe(first)
+  })
+
+  test('a new thread is drawn with the same shape at every save', async () => {
+    const { engine, info } = await openXlsx(await withNote())
+    const id = '{55555555-5555-4555-8555-555555555555}'
+    await engine.call('comments.set', [id, { id, author: { name: 'Ann' }, time: '2026-11-07T09:00:00Z', text: 'New', at: { sheet: info.xlsx.sheets[0].path, r: 0, c: 0 } }])
+    const first = (await partText((await engine.call('save', [])) as Blob, 'xl/drawings/vmlDrawing1.vml'))!
+    expect(first).toContain('_x0000_s1026')
+    expect((await partText((await engine.call('save', [])) as Blob, 'xl/drawings/vmlDrawing1.vml'))!).toBe(first)
+  })
+})
+
+describe('pptx comments: a save is the document, not the order of its edits nor chance', () => {
+  test('two copies that took the same comments, in another order, write the same comment parts and authors', async () => {
+    const blank = await blankPptx()
+    const [x, y] = [await openPptx(blank), await openPptx(blank)]
+    const slide = x.info.pptx.slides[0].path
+    const c = (n: number, name: string, extra: object) => ({ id: `{7777777${n}-7777-4777-8777-77777777777${n}}`, author: { name }, time: '2026-11-07T09:00:00Z', text: `note ${n}`, ...extra })
+    const root = c(1, 'Ann', { at: { slide, x: 10, y: 10 } })
+    const replies = [c(2, 'Bob', { parent: root.id }), c(3, 'Cy', { parent: root.id })]
+    for (const [e, order] of [[x.engine, [0, 1]], [y.engine, [1, 0]]] as const) {
+      await e.call('comments.set', [root.id, root])
+      for (const i of order) await e.call('comments.set', [replies[i].id, replies[i]])
+    }
+    const [ox, oy] = [(await x.engine.call('save', [])) as Blob, (await y.engine.call('save', [])) as Blob]
+    const zx = await ZipArchive.open(new BlobSource(ox))
+    const parts = zx.list().map((e) => e.name).filter((n) => n.startsWith('ppt/comments/') || n === 'ppt/authors.xml')
+    expect(parts.length).toBe(2)
+    for (const p of parts) expect(await partText(oy, p)).toBe(await partText(ox, p))
+    // and the next save of one of them writes them again as they were
+    const again = (await x.engine.call('save', [])) as Blob
+    for (const p of parts) expect(await partText(again, p)).toBe(await partText(ox, p))
+  })
+})
