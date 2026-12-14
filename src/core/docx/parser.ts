@@ -18,6 +18,7 @@ import type {
 } from './types'
 import { DEFAULT_PAGE, RUN_OBJECTS, RUN_TEXT } from './types'
 import { PAGE_FIELD, TRACK_SLOT } from './spec'
+import { sameRecord } from '../same'
 
 interface FieldState {
   instr: string
@@ -172,15 +173,6 @@ function vmlColor(v: string | undefined): string | undefined {
   if (/^#[0-9a-f]{6}$/.test(c)) return c
   if (/^#[0-9a-f]{3}$/.test(c)) return '#' + [...c.slice(1)].map((x) => x + x).join('')
   return VML_COLORS[c]
-}
-
-function sameRecord(a: object | undefined, b: object | undefined): boolean {
-  if (a === b) return true
-  if (!a || !b) return !a && !b
-  const ka = Object.keys(a)
-  if (ka.length !== Object.keys(b).length) return false
-  for (const k of ka) if ((a as Record<string, unknown>)[k] !== (b as Record<string, unknown>)[k]) return false
-  return true
 }
 
 function cssLen(style: string | undefined, prop: string): number | undefined {

@@ -2,6 +2,8 @@
  * Pure run-level text operations shared by the DOCX and PPTX editors.
  * A run is either text ({ t: 'text', text }) or an atomic object counting as one character.
  */
+import { sameRecord } from '../../core/same'
+
 export interface RRun {
   t: string
   text?: string
@@ -38,19 +40,10 @@ export function runsText(runs: RRun[]): string {
   return runs.map((r) => (r.t === 'text' ? r.text : '\uFFFC')).join('')
 }
 
-function shallowEq(a: object | undefined, b: object | undefined): boolean {
-  if (a === b) return true
-  if (!a || !b) return !a && !b
-  const ka = Object.keys(a)
-  if (ka.length !== Object.keys(b).length) return false
-  for (const k of ka) if ((a as Record<string, unknown>)[k] !== (b as Record<string, unknown>)[k]) return false
-  return true
-}
-
 export const sameMarks = (a: string[] | undefined, b: string[] | undefined) => (a?.length ?? 0) === (b?.length ?? 0) && (!a || a.every((x, i) => b![i] === x))
 
 const sameText = (a: RRun, b: RRun) =>
-  a.t === 'text' && b.t === 'text' && a.href === b.href && a.lk === b.lk && shallowEq(a.s, b.s) && shallowEq(a.d, b.d) && sameMarks(a.cm, b.cm) && shallowEq(a.tc, b.tc) && a.rp === b.rp
+  a.t === 'text' && b.t === 'text' && a.href === b.href && a.lk === b.lk && sameRecord(a.s, b.s) && sameRecord(a.d, b.d) && sameMarks(a.cm, b.cm) && sameRecord(a.tc, b.tc) && a.rp === b.rp
 
 /**
  * Comment threads text inserted at `o` joins: those covering both the character before and the one after (typing at

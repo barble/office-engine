@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { DocumentClient } from '../src/core/worker/client'
-import type { Block, Paragraph } from '../src/core/docx/types'
+import type { Block, Inline, Paragraph } from '../src/core/docx/types'
 import { CollabHub } from '../src/collab/hub'
 import { registerHost } from '../src/collab/hosts'
 import { startCollab, type Collab } from '../src/collab'
@@ -107,6 +107,14 @@ async function outOfStep(x: { client: DocumentClient; st: DocState; editor: Docx
   return out
 }
 
+/** a run as debugging output says it: its text, and its link, comments and tracked change when it has them */
+const said = (r: Inline): string => {
+  if (r.t !== 'text') return r.t
+  const tc = r.tc ? `${r.tc.k}:${r.tc.author}${r.tc.ins ? `/ins:${r.tc.ins.author}` : ''}` : ''
+  const marks = [r.lk && r.lk.slice(2, 8), r.cm?.length && 'cm:' + r.cm.join(','), tc].filter(Boolean).join(' ')
+  return JSON.stringify(r.text) + (marks ? `[${marks}]` : '')
+}
+
 /** the paragraphs, those of tables' cells included, in order */
 const flat = (blocks: Block[]): Paragraph[] => blocks.flatMap((b) => (b.t === 'p' ? [b] : b.t === 'tbl' ? b.rows.flatMap((r) => r.cells.flatMap((c) => flat(c.blocks))) : []))
 
@@ -146,8 +154,9 @@ const SUITE: [Mix, number[]][] = [
   ['tables', [25, 42, 134, 141, 145, 211]],
   ['cells', [99, 334, 961, 1122]],
   // each failed while runs covered by different comment threads were written as one (a thread lost on the copy that
-  // converted the paragraph: its worker and its model out of step)
-  ['rich', [8, 14, 25, 39, 42, 43]],
+  // converted the paragraph: its worker and its model out of step); 3064 one run in five while runs were alike when the
+  // first's keys were (a deletion of a collaborator's insertion joined a plain deletion, and lost that insertion)
+  ['rich', [8, 14, 25, 39, 42, 43, 3064]],
 ]
 const RUNS = ((): [Mix, number[]][] => {
   const { FUZZ_MIX: only, FUZZ_SEEDS: seeds, FUZZ_FROM: first } = process.env
@@ -255,7 +264,7 @@ describe('collab docx', () => {
       if (differ) {
         console.log(`seed ${start} (${mix}): the saved files differ. ${differ}`)
         // the paragraphs whose runs differ in what is written of them (text, link, direct formatting, comments)
-        const runsOf = (st: DocState) => flat(st.blocks).map((p) => `${p.pid}: ${JSON.stringify(p.runs.map((r) => (r.t === 'text' ? [r.text, r.lk, r.d, r.cm] : [r.t])))}`)
+        const runsOf = (st: DocState) => flat(st.blocks).map((p) => `${p.pid}: ${p.runs.map((r) => said(r) + (r.t === 'text' && r.d ? JSON.stringify(r.d) : '')).join('|')}`)
         const [ma, mb] = [runsOf(a.st), runsOf(b.st)]
         for (let k = 0; k < Math.max(ma.length, mb.length); k++) if (ma[k] !== mb[k]) console.log(`  Ann ${ma[k]}\n  Bob ${mb[k]}`)
         console.log(steps.slice(-40).join('\n'))
@@ -265,11 +274,11 @@ describe('collab docx', () => {
         // (see docs/development.md)
         const c = await open(hub, 'Cid', () => 0)
         await settle([a.collab, b.collab, c.collab])
-        const runsOf = (st: DocState) => flat(st.blocks).map((p) => `${p.pid}: ${JSON.stringify(p.runs.map((r) => (r.t === 'text' ? [r.text, r.lk] : [r.t])))}`)
+        const runsOf = (st: DocState) => flat(st.blocks).map((p) => `${p.pid}: ${p.runs.map(said).join('|')}`)
         const [ma, mb, mc] = [runsOf(a.st), runsOf(b.st), runsOf(c.st)]
         for (let k = 0; k < ma.length; k++) if (ma[k] !== mb[k]) console.log(`  replay ${mc[k] === ma[k] ? '= Ann' : mc[k] === mb[k] ? '= Bob' : 'neither'}: ${mc[k]}`)
         const brief = (op: any): string => {
-          const txt = (runs: any[]) => runs.map((r: any) => (r.t === 'text' ? r.text + (r.lk ? `[${r.lk.slice(3, 7)}]` : '') : r.t)).join('|')
+          const txt = (runs: any[]) => runs.map(said).join('|')
           if (op.t === 'text') return `text p${op.pid} @${op.at} -${op.del} +"${txt(op.ins)}"`
           if (op.t === 'paras') return `paras ${op.before.join(',')} -> ${op.next.map((p: any) => `p${p.pid}"${txt(p.runs)}"`).join(' ')}`
           if (op.t === 'blocks') return `blocks ${JSON.stringify(op.before)} prev ${JSON.stringify(op.prev)} -> ${op.next.map((b: any) => (b.t === 'p' ? `p${b.pid}"${txt(b.runs)}"` : `tbl${b.tid ?? b.item}`)).join(' ')}`
