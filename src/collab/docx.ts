@@ -691,7 +691,12 @@ export class DocxCollab implements Adapter<DocxOp> {
     return String(next >= 0 ? next : Math.min(h.index, this.st.blocks.length))
   }
 
-  /** applies a model op through the editor; returns how to revert it */
+  /**
+   * Applies a model op through the editor; returns how to revert it. What an op brings is shown as this copy has it:
+   * the paragraphs are converted again here (their look, list marker, indents), never taken as the sender showed them.
+   * The sender's was worked out from its own copy at the time (a style or list changed since, or an answer still on
+   * its way): taken as it was, one copy showed a paragraph as a list item that the other, and both files, did not.
+   */
   private run(op: DocxOp): Undo {
     const ed = this.ed
     if (op.t === 'text') {
@@ -699,7 +704,8 @@ export class DocxCollab implements Adapter<DocxOp> {
       if (locs.length !== 1 || !ed.para(locs[0].pa)) return null
       const p = locs[0].p
       const next: Paragraph = { ...p, runs: spliceRuns(p.runs, op.at, op.del, op.ins.map((r) => this.remap(r))), edited: true }
-      ed.replace([locs[0].pa], [next], this.sel(), { history: false, label: 'collab' })
+      // (converted again: the look of what the op brings is this copy's, see `run`)
+      ed.replace([locs[0].pa], [next], this.sel(), { history: false, label: 'collab', want: true })
       return [{ t: 'paras', before: [p], next: [next] }]
     }
     if (op.t === 'paras') {
@@ -727,7 +733,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       if (!region?.length) return steps
       const before = region.map((pa) => ed.para(pa)!).filter(Boolean)
       if (before.length !== region.length) return steps
-      ed.replace(region, next, this.sel(), { history: false, label: 'collab' })
+      ed.replace(region, next, this.sel(), { history: false, label: 'collab', want: true })
       steps.push({ t: 'paras', before, next })
       return steps
     }
@@ -759,7 +765,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       // nor is a block put in twice: one this op brings back may still be there, elsewhere (its removal found another
       // table between its blocks, the collaborator's undo of it then did nothing, their redo does the same)
       next = notElsewhere(this.st.blocks, bi, count, next)
-      ed.replaceBlocks(bi, count, next, null, false)
+      ed.replaceBlocks(bi, count, next, null, false, true)
       return [{ t: 'blocks', before, next, prev: bi > 0 ? bkey(this.st.blocks[bi - 1]) : null, at: bi }]
     }
     return null

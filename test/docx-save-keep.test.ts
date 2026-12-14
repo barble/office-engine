@@ -255,3 +255,40 @@ describe('pictures the editor puts in are numbered by where they stand, not by h
     expect(once).toContain('<pic:cNvPr id="9001" name="Picture"/>')
   })
 })
+
+describe('runs that look alike under their style keep what is their own', () => {
+  test('bold of a run of its own, in a paragraph whose style is bold, stays the run’s when the paragraph is edited', async () => {
+    const styles = '<w:style w:type="paragraph" w:styleId="Strong"><w:name w:val="Strong"/><w:rPr><w:b/></w:rPr></w:style>'
+    const body = '<w:p><w:pPr><w:pStyle w:val="Strong"/></w:pPr><w:r><w:t xml:space="preserve">Plain </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r><w:r><w:t xml:space="preserve"> tail</w:t></w:r></w:p>'
+    const events: { event: string; data: any }[] = []
+    const engine = new Engine((event, data) => events.push({ event, data }))
+    await engine.open(await bareDocx(body, { styles }), {})
+    await engine.call('docx.start', [])
+    const [p] = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).filter((b): b is Paragraph => b.t === 'p')
+    // all three look bold (the style's, the run's own): the model keeps them apart all the same
+    expect(p.runs.map((r) => (r.t === 'text' ? r.text : r.t))).toEqual(['Plain ', 'bold', ' tail'])
+    const runs = p.runs.map((r, i) => (i === 2 && r.t === 'text' ? { ...r, text: r.text + '!' } : r))
+    await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([{ ...p, runs, edited: true }])] }])
+    const xml = await (await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))).text('word/document.xml')
+    // (with another style, or none, "bold" is still bold)
+    expect(xml).toContain('<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">bold</w:t></w:r>')
+  })
+})
+
+describe('a list marker looks as its paragraph mark does, however it came to be numbered', () => {
+  test('the item a split makes has the marker look of the one it was split from', async () => {
+    const S = `${import.meta.dir}/../playground/public/samples/sample.docx`
+    const events: { event: string; data: any }[] = []
+    const engine = new Engine((event, data) => events.push({ event, data }))
+    await engine.open(Bun.file(S) as unknown as Blob, {})
+    await engine.call('docx.start', [])
+    const ps = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).filter((b): b is Paragraph => b.t === 'p')
+    const item = ps.find((p) => p.lst === 'bullet' && p.runs.some((r) => r.t === 'text' && r.text.startsWith('Revenue grew')))!
+    expect(item.marker?.s.sz).toBeDefined()
+    const [left, right] = [item.runs.map((r) => (r.t === 'text' ? { ...r, text: r.text.slice(0, 7) } : r)), item.runs.map((r) => (r.t === 'text' ? { ...r, text: r.text.slice(7) } : r))]
+    const next: Paragraph = { ...item, pid: 990001, from: item.pid, runs: right, edited: true }
+    const res = (await engine.call('docx.edit', [{ anchor: item.pid, list: [paraSpec([{ ...item, runs: left, edited: true }]), paraSpec([next])] }])) as EditResult
+    // the new item's marker, numbered here for the first time: its look is its paragraph mark's (the size included)
+    expect(res.markers[990001]?.s).toEqual(item.marker!.s)
+  })
+})

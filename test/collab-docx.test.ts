@@ -3,7 +3,7 @@ import { DocumentClient } from '../src/core/worker/client'
 import type { Block, Inline, Paragraph } from '../src/core/docx/types'
 import { CollabHub } from '../src/collab/hub'
 import { registerHost } from '../src/collab/hosts'
-import { startCollab, type Collab } from '../src/collab'
+import { compact, startCollab, type Collab } from '../src/collab'
 import { MemoryTransport } from '../src/collab/transport'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
 import { opBackspace, opDelete, opEnter, opInsert } from '../src/react/edit/input'
@@ -102,7 +102,11 @@ async function outOfStep(x: { client: DocumentClient; st: DocState; editor: Docx
     const held = pid === undefined ? undefined : doc.genXml.get(pid)
     if (held === undefined) continue
     const now = (await genParagraph(doc, { ...paraSpec(all.filter((p) => p.pid === pid)), pristine: false })).xml
-    if (now !== held) out.push(`${pid}: ${runsText(all.find((p) => p.pid === pid)!.runs as RRun[]).slice(0, 60)}`)
+    if (now === held) continue
+    let k = 0
+    while (now[k] === held[k]) k++
+    out.push(`${pid}: ${runsText(all.find((p) => p.pid === pid)!.runs as RRun[]).slice(0, 60)}`)
+    if (process.env.DEBUG_COLLAB) console.log(`  out of step ${pid}\n    worker: ${held.slice(Math.max(0, k - 160), k + 200)}\n    model:  ${now.slice(Math.max(0, k - 160), k + 200)}`)
   }
   return out
 }
@@ -114,6 +118,19 @@ const said = (r: Inline): string => {
   const marks = [r.lk && r.lk.slice(2, 8), r.cm?.length && 'cm:' + r.cm.join(','), tc].filter(Boolean).join(' ')
   return JSON.stringify(r.text) + (marks ? `[${marks}]` : '')
 }
+
+/** `v` as JSON with its keys in order and undefined ones left out: two copies' records compared by what they hold */
+const canon = (v: unknown): string =>
+  JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, (x as Record<string, unknown>)[k]])) : x))
+
+/**
+ * How a copy shows its paragraphs (what is not written but worked out from what is): each one's look, style, list marker,
+ * and the look of each character. Two copies holding the same document show it the same.
+ */
+const shown = (st: DocState): string[] =>
+  flat(st.blocks).map((p) =>
+    canon({ pid: p.pid, ps: p.ps, sid: p.sid, marker: p.marker, lst: p.lst, ilvl: p.ilvl, chars: p.runs.flatMap((r) => (r.t === 'text' ? [...r.text].map(() => canon(r.s)) : [r.t])) }),
+  )
 
 /** the paragraphs, those of tables' cells included, in order */
 const flat = (blocks: Block[]): Paragraph[] => blocks.flatMap((b) => (b.t === 'p' ? [b] : b.t === 'tbl' ? b.rows.flatMap((r) => r.cells.flatMap((c) => flat(c.blocks))) : []))
@@ -140,6 +157,10 @@ const MIXES = {
   // a third of the steps put a comment on text, a picture in, make a list, or start / stop tracking changes; the
   // others are those of the usual mix (what a save numbers: comments, pictures, lists, suggestions)
   rich: { steps: 120, map: (x: number) => x },
+  // a third of the steps change the document as a whole or bring blocks in: the page's margins, a header or footer, a
+  // paragraph's style (and a style updated from one), a paste of paragraphs (a table now and then); the others are
+  // those of the usual mix
+  doc: { steps: 120, map: (x: number) => x },
 }
 type Mix = keyof typeof MIXES
 
@@ -157,6 +178,9 @@ const SUITE: [Mix, number[]][] = [
   // converted the paragraph: its worker and its model out of step); 3064 one run in five while runs were alike when the
   // first's keys were (a deletion of a collaborator's insertion joined a plain deletion, and lost that insertion)
   ['rich', [8, 14, 25, 39, 42, 43, 3064]],
+  // each failed while runs that looked alike under their paragraph's style joined, though their own properties differed
+  // (bold of the run's own under a bold style taken for the style's: lost, and the copies' files told apart)
+  ['doc', [1, 2, 5, 6, 11, 15]],
 ]
 const RUNS = ((): [Mix, number[]][] => {
   const { FUZZ_MIX: only, FUZZ_SEEDS: seeds, FUZZ_FROM: first } = process.env
@@ -194,6 +218,28 @@ describe('collab docx', () => {
         const n = plen(p.runs as RRun[])
         const o = Math.floor(rand() * (n + 1))
         const at = (o: number) => ({ a: { pa, o }, f: { pa, o } })
+        if (mix === 'doc' && rand() < 0.35) {
+          const y = rand()
+          const name = who === a ? 'Ann' : 'Bob'
+          steps.push(`${i} ${name} doc y=${y.toFixed(3)} ${p.pid}@${o}/${n} block ${bi}`)
+          if (y < 0.15) void who.editor.setPage({ ml: 50 + (i % 4) * 10, mr: 50 + (i % 3) * 10 })
+          else if (y < 0.3) void who.editor.setHeaderFooter({ parts: { [y < 0.22 ? 'header' : 'footer']: [{ text: y < 0.22 ? `${name} ${i}` : '{PAGE}', align: 'center' }] } })
+          else if (y < 0.5) {
+            who.editor.input.lastSel = at(o)
+            void who.editor.applyCanon((['h1', 'h2', 'title', 'normal'] as const)[i % 4])
+          } else if (y < 0.6 && n > 1) {
+            who.editor.input.lastSel = { a: { pa, o: 0 }, f: { pa, o: Math.min(n, 3) } }
+            who.editor.toggle('i')
+            if (p.sid) void who.editor.updateStyle(p.sid)
+          } else {
+            const table = y > 0.9 ? `<table><tr><td>t${i}</td><td>u</td></tr></table>` : ''
+            const html = `<p><b>${name[0]}p${i}</b> pasted</p>${table}<p>after ${i}</p>`
+            const data = { files: [], getData: (t: string) => (t === 'text/html' ? html : '') } as unknown as DataTransfer
+            who.editor.pasteRich(at(o), data)
+          }
+          if (rand() < 0.5) await sleep(Math.floor(rand() * 4))
+          continue
+        }
         if (mix === 'rich' && rand() < 0.35) {
           const y = rand()
           const name = who === a ? 'Ann' : 'Bob'
@@ -297,6 +343,16 @@ describe('collab docx', () => {
       expect(await fingerprint(b)).toBe(await fingerprint(a))
       // and each copy's worker holds what its editor's model writes
       for (const x of [a, b]) expect(await outOfStep(x)).toEqual([])
+      // and they show it the same (looks, styles, list markers are each copy's own conversion of what is written)
+      const [va, vb] = [shown(a.st), shown(b.st)]
+      const k = va.findIndex((x, i) => x !== vb[i])
+      if (k >= 0) console.log(`seed ${start} (${mix}): shown differently\n  Ann ${va[k].slice(0, 600)}\n  Bob ${vb[k]?.slice(0, 600)}`)
+      expect(vb).toEqual(va)
+      // the room's history applied to the uploaded file with no view (a server's `compact`, the arbiter) is that document
+      const server = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
+      await compact(server, { batches: hub.rooms.get('d')!.log })
+      expect(await server.call('collab.digest')).toBe(await fingerprint(a))
+      server.destroy()
       const ra = await load(sa)
       const rb = await load(sb)
       const strip = (xs: string[]) => xs.map((x) => x.split('|').slice(2).join('|'))
@@ -1113,6 +1169,34 @@ describe('collab docx tracked changes', () => {
     expect(runsText((a.st.blocks[pi] as Paragraph).runs as RRun[])).toBe('Hir the platform team soon')
     expect(a.editor.changeCount()).toBe(0)
     for (const x of [a, b]) x.client.destroy()
+  })
+})
+
+describe('collab docx: what each copy shows', () => {
+  test('a paragraph joined to the title shows the title’s look, on the copy that joined it and on the other', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    const title = a.st.blocks[0] as Paragraph
+    expect(title.sid).toBe('Title')
+    const look = (st: DocState) => canon((st.blocks[0] as Paragraph).runs.filter((r) => r.t === 'text').map((r) => r.s))
+    // Bob joins the paragraph after the title to it: its text came with the look of its own style
+    opBackspace(b.editor, { a: { pa: '1', o: 0 }, f: { pa: '1', o: 0 } })
+    await settle([a.collab, b.collab])
+    for (const x of [a, b]) while (x.editor.busy) await sleep(5)
+    for (const x of [a, b]) {
+      // the plain text joined looks as the title's own plain text does
+      const p = x.st.blocks[0] as Paragraph
+      const chars = p.runs.flatMap((r) => (r.t === 'text' ? [...r.text].map(() => canon(r.s)) : ['']))
+      const text = runsText(p.runs as RRun[])
+      expect(text.startsWith('Quarterly ReportThis document')).toBe(true)
+      expect(chars[text.indexOf('This document')]).toBe(chars[0])
+    }
+    expect(look(b.st)).toBe(look(a.st))
+    expect(shown(b.st)).toEqual(shown(a.st))
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
   })
 })
 

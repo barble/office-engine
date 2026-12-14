@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { CollabHub } from '../src/collab/hub'
-import { startCollab, type Collab } from '../src/collab'
+import { compact, startCollab, type Collab } from '../src/collab'
 import { MemoryTransport } from '../src/collab/transport'
 import { DocumentClient } from '../src/core/worker/client'
 import { registerHost } from '../src/collab/hosts'
@@ -55,6 +55,28 @@ const close = (cs: Copy[]) => {
     c.collab.close()
     c.client.destroy()
   }
+}
+
+/** a DOCX copy with its editor (no view), in room `docx`; it reports fingerprints soon after a change */
+async function openDocx(hub: CollabHub, name: string, latency: number) {
+  const client = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
+  const st: DocState = { blocks: [], heights: new WeakMap(), dirty: new Set(), frontier: 0 }
+  client.on('docx:blocks', (b) => st.blocks.push(...b))
+  const done = new Promise<void>((r) => client.on('docx:done', () => r()))
+  void client.call('docx.start')
+  await done
+  const editor = new DocxEditor(client, st, () => {})
+  registerHost(client, 'docx', { editor, st })
+  const collab = startCollab(client, { transport: new MemoryTransport(hub, () => latency), room: 'docx', user: { name }, digestDelay: 20 })
+  const copy = { name, client, collab, diverged: [] as number[], editor, st }
+  collab.on('diverged', (seq) => copy.diverged.push(seq))
+  return copy
+}
+
+/** the caret at the start of the paragraph of `x` that starts with `text` */
+const at = (x: { st: DocState }, text: string) => {
+  const bi = x.st.blocks.findIndex((p) => p.t === 'p' && !p.ro && p.pid !== undefined && (p as Paragraph).runs.some((r) => r.t === 'text' && r.text.startsWith(text)))
+  return { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } }
 }
 
 describe('collab: divergence check through the engine', () => {
@@ -113,27 +135,9 @@ describe('collab: divergence check through the engine', () => {
 
   test('docx: equal copies carry on, whatever order their edits came in; a copy changed behind the room is stopped', async () => {
     const hub = new CollabHub()
-    const open = async (name: string, latency: number) => {
-      const client = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
-      const st: DocState = { blocks: [], heights: new WeakMap(), dirty: new Set(), frontier: 0 }
-      client.on('docx:blocks', (b) => st.blocks.push(...b))
-      const done = new Promise<void>((r) => client.on('docx:done', () => r()))
-      void client.call('docx.start')
-      await done
-      const editor = new DocxEditor(client, st, () => {})
-      registerHost(client, 'docx', { editor, st })
-      const collab = startCollab(client, { transport: new MemoryTransport(hub, () => latency), room: 'docx', user: { name }, digestDelay: 20 })
-      const copy = { name, client, collab, diverged: [] as number[], editor, st }
-      collab.on('diverged', (seq) => copy.diverged.push(seq))
-      return copy
-    }
-    const cs = [await open('A', 2), await open('B', 7), await open('C', 4)]
+    const cs = [await openDocx(hub, 'A', 2), await openDocx(hub, 'B', 7), await openDocx(hub, 'C', 4)]
     await settle(cs)
     const [a, b, c] = cs
-    const at = (x: (typeof cs)[0], text: string) => {
-      const bi = x.st.blocks.findIndex((p) => p.t === 'p' && !p.ro && p.pid !== undefined && (p as Paragraph).runs.some((r) => r.t === 'text' && r.text.startsWith(text)))
-      return { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } }
-    }
     // the three type at once, two in the same paragraph, and one makes a word bold
     opInsert(a.editor, at(a, 'This document'), 'A says: ')
     opInsert(b.editor, at(b, 'This document'), 'B says: ')
@@ -157,6 +161,41 @@ describe('collab: divergence check through the engine', () => {
     expect(c.collab.status).toBe('error')
     expect([a.diverged, b.diverged]).toEqual([[], []])
     expect([a.collab.status, b.collab.status]).toEqual(['live', 'live'])
+    close(cs)
+  }, 30000)
+
+  test('docx: two copies that differ, no majority: the arbiter builds the room’s document from the upload and its history, and only the copy unlike it is told', async () => {
+    const asked: number[] = []
+    const hub: CollabHub = new CollabHub({
+      // as the server does: the uploaded file + the room's batches up to `seq`, applied with no view
+      arbiter: async (_room, seq) => {
+        asked.push(seq)
+        const server = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
+        try {
+          await compact(server, { batches: hub.rooms.get('docx')!.log.filter((b) => b.seq <= seq) })
+          return (await server.call('collab.digest')) ?? undefined
+        } finally {
+          server.destroy()
+        }
+      },
+    })
+    const cs = [await openDocx(hub, 'A', 3), await openDocx(hub, 'C', 5)]
+    await settle(cs)
+    const [a, c] = cs
+    opInsert(a.editor, at(a, 'This document'), 'A says: ')
+    await settle(cs)
+    await compared(cs)
+    expect(cs.map((x) => x.diverged)).toEqual([[], []])
+    // C's copy changed without the room knowing; one copy each way: no majority, the arbiter settles it
+    const p = c.st.blocks.find((x) => x.t === 'p' && x.runs.some((r) => r.t === 'text' && r.text.startsWith('Customer churn'))) as Paragraph
+    await c.client.direct('docx.edit', { anchor: p.pid!, list: [paraSpec([{ ...p, runs: [{ t: 'text', text: 'stray', s: {} }], edited: true }])] })
+    opInsert(a.editor, at(a, 'Expand to'), 'next ')
+    await compared(cs)
+    expect(asked.length).toBeGreaterThan(0)
+    expect(c.diverged.length).toBe(1)
+    expect(c.collab.status).toBe('error')
+    expect(a.diverged).toEqual([])
+    expect(a.collab.status).toBe('live')
     close(cs)
   }, 30000)
 })

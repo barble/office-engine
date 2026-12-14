@@ -16,7 +16,7 @@ import { DOCX_UNDERSTOOD, kid, parseXml, type XEl } from '../xml'
 import { Numbering } from './numbering'
 import { docxCommentFiles, fixCommentMarks, markEnd, markStart, numbering as commentNumbering, writeDocxComments, type DocxCommentFile } from './comments'
 import { PAGE_FIELD, paraSpec, TRACK_SLOT } from './spec'
-import type { DocxDocument, GenRun } from './parser'
+import { markerLook, type DocxDocument, type GenRun } from './parser'
 import { fontName, HIGHLIGHT, readPPr, readRPr } from './styles'
 import type {
   Block, CanonStyle, CellSpec, EditOp, EditResult, ParaDirty, ParaSpec, ParaStyle, Paragraph, RunSet, RunStyle, SpecRun, SrcRef, StyleInfo, StyleLook, StyleSetResult,
@@ -1128,20 +1128,19 @@ export async function convertParas(doc: DocxDocument, specs: ParaSpec[], bare = 
   const out: Block[][] = []
   for (const spec of specs) {
     const { xml, map, file } = await paraXml(doc, spec)
-    const blocks = doc.reconvert(spec.pid, xml, map, bare ? undefined : doc.info.get(spec.from)?.layer, undefined, file).blocks
+    const { blocks, rec } = doc.reconvert(spec.pid, xml, map, bare ? undefined : doc.info.get(spec.from)?.layer, undefined, file)
     const paras = blocks.filter((b): b is Paragraph => b.t === 'p')
-    // numbering is the document's: the marker keeps its text, and takes the look the paragraph gives it now
-    const look = paras[0]?.marker?.s
     for (const p of paras) {
       delete p.marker
       delete p.lst
     }
     const inf = doc.info.get(spec.pid)
     if (inf?.marker && paras[0]) {
+      // numbering is the document's: the marker keeps its text, and takes the look the paragraph's mark gives it now
       // (a paragraph tried with another style, or outside its table, is not the document's)
-      if (look && !bare && paras[0].sid === inf.sid) {
-        const { u: _u, hl: _hl, ...s } = look
-        inf.marker = { ...inf.marker, s }
+      if (!bare && paras[0].sid === inf.sid && rec.markRs) {
+        inf.markRs = rec.markRs
+        inf.marker = { ...inf.marker, s: markerLook(rec.markRs, doc.numbering.level(inf.num!.numId, inf.num!.ilvl)?.rs) }
       }
       paras[0].marker = inf.marker
       paras[0].lst = inf.lst

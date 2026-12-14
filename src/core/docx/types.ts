@@ -137,7 +137,7 @@ export type Inline =
       d?: RunSet
       cm?: string[]
       tc?: TrackMark
-      /** what the source run's properties hold that `s` does not (language, character style…): runs differing in it are not merged */
+      /** the source run's own properties (all of them, a signature) and wrappers: runs differing in it are not merged, however alike they look */
       rp?: string
       /** the text is the result of a field the PDF layout works out again (PAGEREF, DATE…): the field's instruction */
       fld?: string
