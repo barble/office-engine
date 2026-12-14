@@ -253,10 +253,14 @@ const jcEl = (W: string, align: NonNullable<ParaStyle['align']>) => el(W + 'jc',
 
 function textContentXml(text: string, W: string): string {
   let out = ''
-  for (const piece of text.split(/(\t|\n)/)) {
+  // (the non-breaking and the optional hyphen are elements of their own in a run, as Word writes them: the parser reads
+  // them as U+2011 and U+00AD, which as characters of a w:t are not the same to Word: a font may lack them)
+  for (const piece of text.split(/(\t|\n|\u2011|\u00AD)/)) {
     if (!piece) continue
     if (piece === '\t') out += `<${W}tab/>`
     else if (piece === '\n') out += `<${W}br/>`
+    else if (piece === '\u2011') out += `<${W}noBreakHyphen/>`
+    else if (piece === '\u00AD') out += `<${W}softHyphen/>`
     else out += `<${W}t xml:space="preserve">${escText(piece)}</${W}t>`
   }
   return out
@@ -609,13 +613,121 @@ function delTextXml(text: string, W: string): string {
     .replace(new RegExp(`</${W}t>`, 'g'), `</${W}delText>`)
 }
 
-/** a run wrapped in its tracked change (fresh ids: a change split by editing must not repeat one) */
-function trackXml(doc: DocxDocument, W: string, tc: TrackMark, run: string): string {
+/**
+ * A run wrapped in its tracked change. The change keeps the w:id the file gave it (a review tool, a macro or a diff tells
+ * changes apart by it); a fresh one is made when it cannot: the id was used already (a change split by editing is two
+ * elements, and one id must not stand for both), came from another paragraph (a copy), or is not a number.
+ */
+function trackXml(doc: DocxDocument, W: string, tc: TrackMark, run: string, ids: TrackIds): string {
   const tag = tc.k === 'ins' ? (tc.mv ? 'moveTo' : 'ins') : tc.mv ? 'moveFrom' : 'del'
-  const attrs = ` ${W}id="${doc.nextTrackId++}"` + (tc.author ? ` ${W}author="${escText(tc.author).replace(/"/g, '&quot;')}"` : '') + (tc.date ? ` ${W}date="${escText(tc.date)}"` : '')
+  const own = ids.keep && tc.id !== undefined && /^\d{1,9}$/.test(tc.id) && !ids.used.has(tc.id) ? tc.id : undefined
+  const id = own ?? String(doc.nextTrackId++)
+  ids.used.add(id)
+  const attrs = ` ${W}id="${id}"` + (tc.author ? ` ${W}author="${escText(tc.author).replace(/"/g, '&quot;')}"` : '') + (tc.date ? ` ${W}date="${escText(tc.date)}"` : '')
   const out = `<${W}${tag}${attrs}>${run}</${W}${tag}>`
   // text deleted after someone inserted it: the deletion inside the insertion, as Word writes it
-  return tc.k === 'del' && tc.ins ? trackXml(doc, W, tc.ins, out) : out
+  return tc.k === 'del' && tc.ins ? trackXml(doc, W, tc.ins, out, ids) : out
+}
+
+/** the tracked-change ids written in one paragraph; `keep`: the paragraph is the file's own (a copy gets fresh ids) */
+interface TrackIds {
+  keep: boolean
+  used: Set<string>
+}
+
+/** a point of a source paragraph between its runs: a bookmark, a permission range or a move range boundary */
+interface PointMark {
+  /** the number of runs (as the converter counts them) before it: it stands before run `at` */
+  at: number
+  xml: string
+  start: boolean
+}
+
+/**
+ * The points between the runs of the source paragraphs of `spec` (bookmarks, permission ranges, move ranges: comment
+ * ranges come from the runs' own marks), to write back where they stood. A point stays between the source runs it was
+ * between: `before(src)` gives those that stood before the run `src` is a part of, once, as the runs are written; text
+ * edited around a bookmark moves with it, and `Pre <bookmarkStart/>marked<bookmarkEnd/> post` does not become a
+ * bookmark of the whole paragraph (a REF field to it would then show all of it).
+ */
+function pointMarks(doc: DocxDocument, spec: ParaSpec) {
+  const queues: { pid: number; list: PointMark[]; i: number; runs: number }[] = []
+  for (const pid of spec.orig ?? (spec.pid === spec.from ? [spec.from] : [])) {
+    const op = origPara(doc, pid)
+    if (!op) continue
+    const list: PointMark[] = []
+    let runs = 0
+    // also those inside a link, a content control or a tracked insertion
+    walkOoxml(op, (c) => {
+      const l = local(c.q)
+      if (l === 'commentRangeStart' || l === 'commentRangeEnd') return true
+      if (RUN_LIKE.has(l)) runs++
+      else if (START_MARKS.has(l)) list.push({ at: runs, xml: serialize(c), start: true })
+      else if (END_MARKS.has(l)) list.push({ at: runs, xml: serialize(c), start: false })
+      return RUN_STOP.has(l)
+    }, DOCX_UNDERSTOOD)
+    if (list.length) queues.push({ pid, list, i: 0, runs })
+  }
+  return {
+    /** the points before the run `src`: those of its paragraph up to it, and everything of the paragraphs that come before it */
+    before(src: SrcRef | undefined): string {
+      const at = src ? queues.findIndex((q) => q.pid === src[0]) : -1
+      if (!src || at < 0) return ''
+      let out = ''
+      for (let k = 0; k <= at; k++) {
+        const q = queues[k]
+        while (q.i < q.list.length && (k < at || q.list[q.i].at <= src[1])) out += q.list[q.i++].xml
+      }
+      return out
+    },
+    rest(): { starts: string; ends: string } {
+      let starts = ''
+      let ends = ''
+      for (const q of queues)
+        for (; q.i < q.list.length; q.i++) {
+          const m = q.list[q.i]
+          if (m.start && m.at < q.runs) starts += m.xml
+          else ends += m.xml
+        }
+      return { starts, ends }
+    },
+  }
+}
+
+/**
+ * The w:hyperlink of the file that the run `src` lies in, when it still points where the model's link `lk` does (a link
+ * the user retargeted is a new one: its other attributes belonged to the old target).
+ */
+const linkCache = new WeakMap<RNode, Map<RNode, RNode>>()
+function linkOf(doc: DocxDocument, src: SrcRef | undefined, lk: string): RNode | undefined {
+  const p = src && origPara(doc, src[0])
+  if (!src || !p) return undefined
+  let runs = runCache.get(p)
+  if (!runs) runCache.set(p, (runs = collectRunsRaw(p)))
+  const run = runs[src[1]]
+  if (!run) return undefined
+  let m = linkCache.get(p)
+  if (!m) {
+    m = new Map()
+    const parent = new Map<RNode, RNode>()
+    walkOoxml(p, (c, par) => {
+      parent.set(c, par)
+      const l = local(c.q)
+      if (RUN_LIKE.has(l))
+        for (let n: RNode | undefined = par; n && n !== p; n = parent.get(n))
+          if (local(n.q) === 'hyperlink') {
+            m!.set(c, n)
+            break
+          }
+      return RUN_STOP.has(l)
+    }, DOCX_UNDERSTOOD)
+    linkCache.set(p, m)
+  }
+  const hl = m.get(run)
+  if (!hl) return undefined
+  const rid = attrOf(hl, 'r:id')
+  const anchor = attrOf(hl, prefixOf(hl.q) + 'anchor')
+  return (rid ? 'r:' + rid : anchor ? 'a:' + anchor : undefined) === lk ? hl : undefined
 }
 
 export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[] }> {
@@ -627,13 +739,19 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   const keepSect = spec.keepSect ?? spec.pid === spec.from
   if (!keepSect) removeKids(pPr, 'sectPr')
   const markRPr = kidOf(pPr, 'rPr')
+  // a copy of a paragraph (or the second half of a split one) is not the file's: its tracked changes get ids of their own
+  const ids: TrackIds = { keep: spec.pid === spec.from, used: new Set() }
+  const points = pointMarks(doc, spec)
 
   const map: GenRun[] = []
   let body = ''
   let openLink: string | undefined
+  // the w:hyperlink of the file the open link was written from (its attributes were carried along)
+  let openLinkNode: RNode | undefined
   const closeLink = () => {
     if (openLink !== undefined) body += `</${W}hyperlink>`
     openLink = undefined
+    openLinkNode = undefined
   }
   // content controls, smart tags… around the runs, as the source had them
   const openWraps: RNode[] = []
@@ -652,7 +770,11 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   const baseRPr = (src: SrcRef | undefined) => {
     const sr = origRun(doc, src)
     const own = kidOf(sr, 'rPr')
-    const r = own ?? markRPr
+    // A run of the file with no properties of its own has none: the paragraph mark's (w:pPr/w:rPr) is how the mark itself
+    // looks (and the default of text typed into an empty paragraph), not a property of the runs, which Word never takes from
+    // it ("Marks" in a paragraph whose mark is bold stays plain). Only text with no source run (just typed, a field made
+    // here) starts from the mark's.
+    const r = own ?? (src ? undefined : markRPr)
     if (!r) return undefined
     const c = clone(r)
     c.q = W + 'rPr'
@@ -673,6 +795,8 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
       }
     }
   const openMarks = (run: SpecRun) => {
+    // (the points of the file that stood before the run this one is written from: bookmarks, permission ranges)
+    body += points.before('src' in run ? run.src : undefined)
     for (const id of run.cm ?? []) if (firstAt.get(id) === run) body += markStart(W, id)
   }
   const closeMarks = (run: SpecRun) => {
@@ -703,6 +827,14 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
           const instr = typeof run.instr === 'string' && PAGE_FIELD.test(run.instr) ? run.instr : run.kind
           body += `<${W}fldSimple ${W}instr=" ${escAttr(instr)} ">${runXml(rPr, `<${W}t>1</${W}t>`)}</${W}fldSimple>`
           map.push({ d: run.set })
+        } else if (run.obj === 'sym') {
+          // (from the clipboard or a peer: checked)
+          const y = run.sym
+          if (y && typeof y.char === 'string' && /^[0-9A-Fa-f]{1,4}$/.test(y.char) && (y.font === undefined || typeof y.font === 'string')) {
+            const xml = runXml(baseRPr(undefined), `<${W}sym${y.font ? ` ${W}font="${escAttr(y.font)}"` : ''} ${W}char="${y.char.toUpperCase()}"/>`)
+            body += run.tc ? trackXml(doc, W, run.tc, xml, ids) : xml
+            map.push({ cm: run.cm })
+          }
         } else if (run.obj === 'image') {
           body += imageRunXml(W, run.rid, run.w, run.h, run.name, run.alt)
           map.push({ cm: run.cm })
@@ -711,7 +843,7 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
           const m = run.math
           if (m && typeof m.tex === 'string' && (m.delim === '$' || m.delim === '$$')) {
             const xml = mathOmml({ tex: m.tex, delim: m.delim }, W, true)
-            body += run.tc ? trackXml(doc, W, run.tc, xml) : xml
+            body += run.tc ? trackXml(doc, W, run.tc, xml, ids) : xml
             map.push({ cm: run.cm })
           }
         } else {
@@ -733,8 +865,8 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
                   setAttr(n, m ? `${m[1]}:embed` : 'r:embed', run.rid)
                 }
               })
-              body += run.tc ? trackXml(doc, W, run.tc, serialize(r)) : serialize(r)
-            } else body += run.tc ? trackXml(doc, W, run.tc, serialize(src)) : serialize(src)
+              body += run.tc ? trackXml(doc, W, run.tc, serialize(r), ids) : serialize(r)
+            } else body += run.tc ? trackXml(doc, W, run.tc, serialize(src), ids) : serialize(src)
             map.push({ src: run.src, cm: run.cm })
           }
         }
@@ -742,19 +874,28 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
         continue
       }
       if (run.text) syncWrap(wrapsOf(doc, run.src))
-      if (run.lk !== openLink) {
+      // the link's source element, when the run comes from one that is still the link it was (not retargeted)
+      const hl = run.lk ? linkOf(doc, run.src, run.lk) : undefined
+      // (a run with no source element, typed at the end of a link's text, goes on in the link that is open)
+      if (run.lk !== openLink || (hl && openLinkNode && hl !== openLinkNode)) {
         closeLink()
         if (run.lk) {
-          const attr = run.lk.startsWith('r:') ? `r:id="${run.lk.slice(2)}"` : `${W}anchor="${escText(run.lk.slice(2))}"`
-          body += `<${W}hyperlink ${attr}>`
+          // the attributes of the file's own w:hyperlink come along (w:tooltip, w:history, w:tgtFrame, w:docLocation…)
+          if (hl) body += `<${hl.q}${hl.a}>`
+          else {
+            const attr = run.lk.startsWith('r:') ? `r:id="${escAttr(run.lk.slice(2))}"` : `${W}anchor="${escAttr(run.lk.slice(2))}"`
+            body += `<${W}hyperlink ${attr}>`
+          }
           openLink = run.lk
+          openLinkNode = hl
         }
       }
+      else if (hl && !openLinkNode) openLinkNode = hl
       let rPr = baseRPr(run.src)
       if (run.set && Object.keys(run.set).length) applyRunSet((rPr ??= el(W + 'rPr')), run.set, W)
       if (!run.text) continue
       openMarks(run)
-      body += run.tc ? trackXml(doc, W, run.tc, runXml(rPr, run.tc.k === 'del' ? delTextXml(run.text, W) : textContentXml(run.text, W))) : runXml(rPr, textContentXml(run.text, W))
+      body += run.tc ? trackXml(doc, W, run.tc, runXml(rPr, run.tc.k === 'del' ? delTextXml(run.text, W) : textContentXml(run.text, W)), ids) : runXml(rPr, textContentXml(run.text, W))
       map.push({ src: run.src, d: run.set, cm: run.cm })
       closeMarks(run)
     }
@@ -762,23 +903,10 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   closeLink()
   syncWrap([])
 
-  // bookmarks (and other ranges) of the source paragraphs; comment ranges come from the runs' marks
-  let starts = ''
-  let ends = ''
-  const orig = spec.orig ?? (spec.pid === spec.from ? [spec.from] : [])
-  for (const pid of orig) {
-    const op = origPara(doc, pid)
-    if (!op) continue
-    // also those inside a link, a content control or a tracked insertion: what a cross-reference or a table of
-    // contents elsewhere points to must not go with the first key typed in the paragraph
-    walkOoxml(op, (c) => {
-      const l = local(c.q)
-      if (l === 'commentRangeStart' || l === 'commentRangeEnd') return true
-      if (START_MARKS.has(l)) starts += serialize(c)
-      else if (END_MARKS.has(l)) ends += serialize(c)
-      return RUN_STOP.has(l)
-    }, DOCX_UNDERSTOOD)
-  }
+  // the points whose place was not met (the runs around them are gone, or none comes after them): a start goes to the
+  // start of the paragraph and an end to its end, so that what a cross-reference or a table of contents elsewhere points
+  // to is not lost with the text; those that stood after the last run stay at the end
+  const { starts, ends } = points.rest()
 
   let attrs = tpl?.a ?? ''
   if (spec.pid !== spec.from) attrs = attrs.replace(/\s+w14:(paraId|textId)="[^"]*"/g, '')
