@@ -1200,6 +1200,64 @@ describe('collab docx: what each copy shows', () => {
   })
 })
 
+describe('collab docx: a paragraph a page break cuts', () => {
+  test('text typed after the page break: the other editor and both files keep the break', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    // the paragraph holding only a page break is two parts of one paragraph: the second one starts with the break
+    const bi = a.st.blocks.findIndex((x) => x.t === 'p' && x.pb && x.pid !== undefined)
+    expect(bi).toBeGreaterThan(0)
+    const pid = (a.st.blocks[bi] as Paragraph).pid
+    opInsert(a.editor, { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } }, 'after the break')
+    await settle([a.collab, b.collab])
+    for (const x of [a, b]) {
+      const parts = x.st.blocks.filter((y): y is Paragraph => y.t === 'p' && y.pid === pid)
+      expect(parts.map((y) => [!!y.pb, runsText(y.runs as RRun[])])).toEqual([[false, ''], [true, 'after the break']])
+    }
+    const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
+    expect(await savedDiff(sa, sb)).toBeUndefined()
+    expect((await partsOf(sb)).get('word/document.xml')).toContain('<w:br w:type="page"/></w:r><w:r><w:t xml:space="preserve">after the break')
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+})
+
+describe('collab docx: a paragraph split while another editor joins it away', () => {
+  test('a line typed after Enter at the end of a paragraph, while the other editor joins that paragraph to the one before: the line stays for both', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    // (two paragraphs of text: Backspace at the start of a list item would take its bullet away, not join it)
+    const bi = a.st.blocks.findIndex((x) => x.t === 'p' && runsText(x.runs as RRun[]).startsWith('Dolor ut aliquip'))
+    expect(runsText((a.st.blocks[bi - 1] as Paragraph).runs as RRun[])).toStartWith('Enim do nostrud')
+    const n = plen((a.st.blocks[bi] as Paragraph).runs as RRun[])
+    // Ann, offline: Enter at the end of the paragraph, then a line in the new one
+    a.transport.drop()
+    opEnter(a.editor, { a: { pa: String(bi), o: n }, f: { pa: String(bi), o: n } })
+    opInsert(a.editor, { a: { pa: String(bi + 1), o: 0 }, f: { pa: String(bi + 1), o: 0 } }, 'A new line')
+    // Bob joins that paragraph to the one before: his change is sequenced first
+    opBackspace(b.editor, { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } })
+    await settle([b.collab])
+    a.transport.connect()
+    await settle([a.collab, b.collab])
+    for (const x of [a, b]) {
+      const texts = x.st.blocks.flatMap((y) => (y.t === 'p' ? [runsText(y.runs as RRun[])] : []))
+      expect(texts).toContain('A new line')
+      // Bob's join holds, the line comes after the paragraph it made
+      const k = texts.findIndex((t) => t.startsWith('Enim do nostrud') && t.includes('Dolor ut aliquip'))
+      expect(k).toBeGreaterThanOrEqual(0)
+      expect(texts[k + 1]).toBe('A new line')
+    }
+    const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
+    expect(await savedDiff(sa, sb)).toBeUndefined()
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+})
+
 describe('collab docx links', () => {
   test('a link one editor made, given another address by the other: both have the new one, in the files too', async () => {
     const hub = new CollabHub()

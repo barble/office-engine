@@ -164,3 +164,30 @@ describe('table cell formatting survives save + reopen', () => {
     expect(r.rows.length).toBe(orig.rows.length)
   })
 })
+
+describe('a row added to a table made in a heading', () => {
+  test('its cells are what the other cells are (the heading’s style taken off), on screen and in the file', async () => {
+    const { DocumentClient } = await import('../src/core/worker/client')
+    const { docxHost } = await import('../src/collab/docx-host')
+    const client = await DocumentClient.open(Bun.file(`${import.meta.dir}/../playground/public/samples/sample.docx`) as unknown as Blob, { worker: false })
+    const { editor, st } = await docxHost(client)
+    const hi = st.blocks.findIndex((b) => b.t === 'p' && b.sid === 'Heading1')
+    editor.input.lastSel = { a: { pa: String(hi), o: 0 }, f: { pa: String(hi), o: 0 } }
+    editor.insertTable(2, 2)
+    while (editor.busy) await new Promise((r) => setTimeout(r, 5))
+    const ti = hi + 1
+    editor.input.lastSel = { a: { pa: `${ti}.1.0.0`, o: 0 }, f: { pa: `${ti}.1.0.0`, o: 0 } }
+    editor.tableOp('rowBelow')
+    while (editor.busy) await new Promise((r) => setTimeout(r, 5))
+    const t = st.blocks[ti]
+    expect(t.t).toBe('tbl')
+    const sids = t.t === 'tbl' ? t.rows.map((r) => r.cells.map((c) => (c.blocks[0] as { sid?: string }).sid)) : []
+    expect(sids).toEqual([['Normal', 'Normal'], ['Normal', 'Normal'], ['Normal', 'Normal']])
+    const { ZipArchive } = await import('../src/core/zip')
+    const { BlobSource } = await import('../src/core/source')
+    const xml = await (await ZipArchive.open(new BlobSource((await client.call('save')) as Blob))).text('word/document.xml')
+    const table = xml.slice(xml.indexOf('<w:tbl>', xml.indexOf('1. Highlights')), xml.indexOf('</w:tbl>', xml.indexOf('1. Highlights')))
+    expect(table).not.toContain('Heading1')
+    client.destroy()
+  })
+})

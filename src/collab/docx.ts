@@ -277,6 +277,23 @@ function parasOverText(op: Extract<DocxOp, { t: 'paras' }>, prior: Extract<DocxO
 }
 
 /**
+ * A change of paragraphs (an Enter, a paste of lines) all of whose paragraphs a change sequenced first (`prior`: a join,
+ * another change of them) took away. Nothing of them is left to change, but the paragraphs it makes are new, and what
+ * is typed in them comes in later ops: they go after the paragraph that took in the text of the ones taken away (the
+ * last of `prior.next`), as a change of top-level blocks that replaces nothing. Found nowhere, the op was dropped where
+ * it was applied, the new paragraphs with it, and the typing in them after: one editor pressed Enter at the end of a
+ * paragraph and typed a line while another joined that paragraph to the one before, and the line was gone for both.
+ */
+function parasOverParas(op: Extract<DocxOp, { t: 'paras' }>, prior: Extract<DocxOp, { t: 'paras' }>): DocxOp {
+  const gone = new Set(prior.before.filter((pid) => !prior.next.some((p) => p.pid === pid)))
+  if (!op.before.length || !op.before.every((pid) => gone.has(pid))) return op
+  const made = op.next.filter((p) => p.pid !== undefined && !op.before.includes(p.pid))
+  const into = prior.next[prior.next.length - 1]?.pid
+  if (!made.length || into === undefined) return op
+  return { t: 'blocks', before: [], prev: { p: into }, next: made }
+}
+
+/**
  * Text typed in a paragraph that a change of paragraphs sequenced first (`prior`) split, joined or wrote again: the
  * typing goes to the paragraph of `prior.next` its place is in now (after an Enter before it: the new paragraph).
  */
@@ -430,6 +447,49 @@ export class DocxCollab implements Adapter<DocxOp> {
   }
 
   /** every block of paragraph `pid` (page-break parts) with its address */
+  /**
+   * An edit's paragraphs, whole: a paragraph a page break cuts is parts of one pid, and the editor gives only the parts
+   * it changed. A copy that receives the op replaces every part of its pids (`region`): one part sent made the others
+   * go, the page break with them. The parts of those pids around the edited ones are added, before and after.
+   */
+  private whole(before: Paragraph[], next: Paragraph[]): { before: Paragraph[]; next: Paragraph[] } {
+    if (!next.length || next[0].pid === undefined) return { before, next }
+    const at = this.locate(next[0].pid).find((l) => l.list[l.index] === next[0])
+    if (!at) return { before, next }
+    const list = at.list
+    const end = at.index + next.length - 1
+    if (next.some((p, i) => list[at.index + i] !== p)) return { before, next }
+    const pids = new Set([...before, ...next].flatMap((p) => (p.pid !== undefined ? [p.pid] : [])))
+    const ours = (b: Block | undefined) => b?.t === 'p' && b.pid !== undefined && pids.has(b.pid)
+    let s = at.index
+    let e = end
+    while (s > 0 && ours(list[s - 1])) s--
+    while (e < list.length - 1 && ours(list[e + 1])) e++
+    if (s === at.index && e === end) return { before, next }
+    return {
+      before: [...(list.slice(s, at.index) as Paragraph[]), ...before, ...(list.slice(end + 1, e + 1) as Paragraph[])],
+      next: list.slice(s, e + 1) as Paragraph[],
+    }
+  }
+
+  /**
+   * A change of top-level blocks, its paragraphs whole (see `whole`): a copy that receives it finds them by pid, every
+   * part of one, and a table put after the last part of a paragraph a page break cuts took the first part away there.
+   * The parts of the paragraphs at its two ends that it left out are added, before and after.
+   */
+  private wholeBlocks(bi: number, before: Block[], next: Block[]): { bi: number; before: Block[]; next: Block[] } {
+    const blocks = this.st.blocks
+    const pidOf = (b: Block | undefined) => (b?.t === 'p' ? b.pid : undefined)
+    const first = pidOf(next[0] ?? before[0])
+    const last = pidOf(next[next.length - 1] ?? before[before.length - 1])
+    let s = bi
+    let e = bi + next.length
+    while (first !== undefined && s > 0 && pidOf(blocks[s - 1]) === first) s--
+    while (last !== undefined && e < blocks.length && pidOf(blocks[e]) === last) e++
+    if (s === bi && e === bi + next.length) return { bi, before, next }
+    return { bi: s, before: [...blocks.slice(s, bi), ...before, ...blocks.slice(bi + next.length, e)], next: blocks.slice(s, e) }
+  }
+
   private locate(pid: number): { list: Block[]; index: number; pa: string; p: Paragraph }[] {
     const out: { list: Block[]; index: number; pa: string; p: Paragraph }[] = []
     this.st.blocks.forEach((b, bi) => {
@@ -525,8 +585,7 @@ export class DocxCollab implements Adapter<DocxOp> {
   private onCommit(c: DocxCommit) {
     if (this.suppress || !this.push) return
     if (c.kind === 'paras') {
-      const b = c.before
-      const n = c.next
+      const { before: b, next: n } = this.whole(c.before, c.next)
       if (b.length === 1 && n.length === 1 && b[0].pid !== undefined && sameProps(b[0], n[0]) && this.locate(b[0].pid).length === 1) {
         const d = diffRuns(b[0].runs, n[0].runs)
         if (!d) return
@@ -536,15 +595,16 @@ export class DocxCollab implements Adapter<DocxOp> {
       this.push({ t: 'paras', before: b.map((p) => p.pid!), next: n.map((p) => this.tag(p)), base: b.map((p) => runsText(p.runs as RRun[])) }, [{ t: 'paras', before: b, next: n }])
       return
     }
-    const prev = c.bi > 0 ? bkey(this.st.blocks[c.bi - 1]) : null
+    const w = this.wholeBlocks(c.bi, c.before, c.next)
+    const prev = w.bi > 0 ? bkey(this.st.blocks[w.bi - 1]) : null
     // (a paragraph that is in both and is another object: the edit wrote it, the others it only kept in place)
-    const set = c.next.flatMap((b) => (b.t === 'p' && b.pid !== undefined && c.before.some((x) => x.t === 'p' && x.pid === b.pid && x !== b) ? [b.pid] : []))
+    const set = w.next.flatMap((b) => (b.t === 'p' && b.pid !== undefined && w.before.some((x) => x.t === 'p' && x.pid === b.pid && x !== b) ? [b.pid] : []))
     // (what the cells of the tables taken away, or of the rows and columns taken out of one, held)
-    const kept = new Set(pidsOf(c.next))
-    const gone = pidsOf(c.before.filter((b) => b.t === 'tbl')).filter((pid) => !kept.has(pid))
+    const kept = new Set(pidsOf(w.next))
+    const gone = pidsOf(w.before.filter((b) => b.t === 'tbl')).filter((pid) => !kept.has(pid))
     this.push(
-      { t: 'blocks', before: c.before.map(bkey).filter((k): k is BKey => !!k), prev, next: c.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}), ...(gone.length ? { gone } : {}) },
-      [{ t: 'blocks', before: c.before, next: c.next, prev, at: c.bi }],
+      { t: 'blocks', before: w.before.map(bkey).filter((k): k is BKey => !!k), prev, next: w.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}), ...(gone.length ? { gone } : {}) },
+      [{ t: 'blocks', before: w.before, next: w.next, prev, at: w.bi }],
     )
   }
 
@@ -552,6 +612,7 @@ export class DocxCollab implements Adapter<DocxOp> {
 
   transform(op: DocxOp, prior: DocxOp): DocxOp | null {
     if (op.t === 'paras' && prior.t === 'text') return parasOverText(op, prior)
+    if (op.t === 'paras' && prior.t === 'paras') return parasOverParas(op, prior)
     if (op.t !== 'text') return op
     if (prior.t === 'text' && prior.pid === op.pid) {
       const pins = plen(prior.ins as RRun[])
