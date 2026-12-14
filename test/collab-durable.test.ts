@@ -430,6 +430,21 @@ describe('RoomStore', () => {
     expect(errors.length).toBe(1)
   })
 
+  test('a caller that does not wait for append is not left with an unhandled rejection', async () => {
+    const unhandled: unknown[] = []
+    const on = (e: unknown) => unhandled.push(e)
+    process.on('unhandledRejection', on)
+    try {
+      const store = new RoomStore(new MemoryBlobStore(), { flushMs: 0, onError: () => {} })
+      store.append('nowhere', { seq: 1, site: 1, base: 0, id: 'a', ops: [] })
+      await store.flush('nowhere')
+      await sleep(20)
+    } finally {
+      process.off('unhandledRejection', on)
+    }
+    expect(unhandled).toEqual([])
+  })
+
   test('a snapshot past the head (a save that stopped before the head moved) is not a version', async () => {
     const blobs = new MemoryBlobStore()
     const store = new RoomStore(blobs)

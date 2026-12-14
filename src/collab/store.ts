@@ -222,6 +222,9 @@ export class RoomStore {
     const b = buf
     const stored = new Promise<void>((resolve, reject) => b.batches.push({ batch, stored: resolve, failed: reject }))
     if (!buf.timer) buf.timer = setTimeout(() => void this.flushRoom(room), this.opts.flushMs ?? 250)
+    // (a caller that does not wait for it, as before it said anything, is not left with an unhandled rejection: on
+    // Node that ends the process. One that waits still gets the error.)
+    stored.catch(() => {})
     return stored
   }
 
