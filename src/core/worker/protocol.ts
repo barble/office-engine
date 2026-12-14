@@ -6,6 +6,8 @@ import type { MailInfo, MailTexts } from '../mail'
 import type { XOp } from '../../collab/xlsx-ops'
 import type { POp } from '../../collab/pptx-ops'
 import type { PptxCollabResult } from '../../collab/pptx-worker'
+import type { Carried } from '../../collab/xlsx-worker'
+import type { ApplyKind } from '../../collab/session'
 import type { CanonStyle, DocxMeta, Block, EditOp, EditResult, HFSet, HFSetResult, PageSet, PageSetResult, ParaSpec, StyleInfo, StyleLook, StyleSetResult, TableOp } from '../docx/types'
 import type { BlockOut, BookOp, CellDetail, CellInput, FilterValues, FindMatch, FindOptions, FmtPatch, ListValues, Range, RangeStats, Refused, SetOptions, SheetOp, SheetProgress, WorkbookMeta, XlsxClip, XlsxEditResult } from '../xlsx/types'
 import type { SheetDrawing } from '../xlsx/drawings'
@@ -234,8 +236,10 @@ export interface Methods {
   /** a PDF file's bytes from `start` to `end` (excluded), as pdf.js asks for them */
   'pdf.read'(start: number, end: number): Uint8Array
   /** collaboration (src/collab): a shared XLSX operation, outside the undo history; `rec` reverts it */
-  'collab.xlsx.apply'(op: XOp): { res: XlsxEditResult | null; rec: number | null }
+  'collab.xlsx.apply'(op: XOp, kind?: ApplyKind): { res: XlsxEditResult | null; rec: number | null; carried?: Carried }
   'collab.xlsx.revert'(rec: number): XlsxEditResult | null
+  /** collaboration: these ops (by `rec`) were sequenced by the hub, they are never taken back (see `Adapter.sequenced`) */
+  'collab.xlsx.sequenced'(recs: number[]): void
   /** collaboration: a shared PPTX operation (recorded as slide snapshots) */
   'collab.pptx.apply'(op: POp): { res: PptxCollabResult; rec: number | null }
   'collab.pptx.revert'(rec: number): PptxCollabResult

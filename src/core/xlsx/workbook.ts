@@ -1,6 +1,8 @@
 import { OpcPackage, relOfType, type Rels } from '../opc'
 import { readXlsxComments, XlsxComments } from './comments'
 import type { LoadReport, RowPages, SheetLoader } from './import'
+import { attrsOf, CELL_KEEP, FORMULA_KEEP, openTag, type CellXtra } from './cellxtra'
+import { escText } from '../raw'
 import { toCsv } from '../convert'
 import { parseTheme, type Theme } from '../theme'
 import { Calc } from './calc'
@@ -16,6 +18,8 @@ import { cellValidation, formulaFor, literalList, MAX_VALIDATIONS, parseSqref, v
 import { isoToSerial } from './formula/dates'
 import type { Shift } from './follow'
 import type { PageRaw } from './pagesetup'
+import { MarkFlags, MarkSet, type MarkHolder, type MarkTracker } from './marks'
+import { joinCols } from './layout'
 import { MAX_COL, MAX_ROWS, MAX_COL_WIDTH, MAX_ROW_HEIGHT_PT, ooxmlCapped, ooxmlInt, ooxmlNumber } from './limits'
 import type { BlockOut, CellDetail, CellOut, ColInfo, FindMatch, FindOptions, Merge, Range, RangeStats, RowAttrs, RowOut, SheetFilter, SheetInfo, SheetProgress, TextRun, WorkbookMeta } from './types'
 
@@ -119,7 +123,14 @@ export function sheetFilter(d: SheetData): SheetFilter | null {
   return { range: { ...d.filter }, cols: cols.sort((a, b) => a - b) }
 }
 
-export class SheetData {
+/** the save marks of a sheet that are flags (bits of `SheetData.marks`) */
+const F = { structural: 1, dirtyCols: 2, dirtyMerges: 4, dirtyView: 8, dirtyFilter: 16, formulaChanged: 32, dirtyValidations: 64 } as const
+
+export class SheetData implements MarkHolder {
+  /** while collaborating: what is told of the save marks set on this sheet (see `MarkTracker`) */
+  log?: MarkTracker
+  /** the save marks that are flags (see the accessors below) */
+  private marks = new MarkFlags(this)
   /** shared formula groups: si → master cell key + formula text */
   shared = new Map<number, { master: number; text: string }>()
   /** dependent cell key → shared formula si */
@@ -136,9 +147,16 @@ export class SheetData {
   /** the criteria of the filter's columns, by column of the sheet */
   filterCols = new Map<number, FilterCol>()
   /** the filter changed, or moved with rows / columns: its element is written from the model */
-  dirtyFilter = false
+  get dirtyFilter() {
+    return this.marks.has(F.dirtyFilter)
+  }
+  set dirtyFilter(v: boolean) {
+    this.marks.set(F.dirtyFilter, v)
+  }
   /** edited cell keys (r * MAX_COL + c) */
-  edited = new Set<number>()
+  edited = new MarkSet(this)
+  /** what cells of the file hold that the model has no place for (rich value metadata, runs of inline text, data tables…), by cell key: see `CellXtra` */
+  xtra = new Map<number, CellXtra>()
   /** row heights in pt / hidden flags (from the file or the editor) */
   rowAttrs = new Map<number, RowAttrs>()
   /** rows grown to fit a large font (no explicit height in the file): px */
@@ -146,19 +164,44 @@ export class SheetData {
   /** attributes of <sheetProtection> when the sheet is protected (`sheet="1"`) */
   protection?: Record<string, string>
   /** whole-sheet rewrite needed (rows/cols inserted or deleted) */
-  structural = false
+  get structural() {
+    return this.marks.has(F.structural)
+  }
+  set structural(v: boolean) {
+    this.marks.set(F.structural, v)
+  }
   /** sections to regenerate on save */
-  dirtyCols = false
-  dirtyMerges = false
-  dirtyView = false
+  get dirtyCols() {
+    return this.marks.has(F.dirtyCols)
+  }
+  set dirtyCols(v: boolean) {
+    this.marks.set(F.dirtyCols, v)
+  }
+  get dirtyMerges() {
+    return this.marks.has(F.dirtyMerges)
+  }
+  set dirtyMerges(v: boolean) {
+    this.marks.set(F.dirtyMerges, v)
+  }
+  get dirtyView() {
+    return this.marks.has(F.dirtyView)
+  }
+  set dirtyView(v: boolean) {
+    this.marks.set(F.dirtyView, v)
+  }
   /** rows whose height/visibility changed */
-  dirtyRows = new Set<number>()
+  dirtyRows = new MarkSet(this)
   /** rows whose cells moved as wholes (a sort): written again from the model, every cell of them */
-  rewrite = new Set<number>()
+  rewrite = new MarkSet(this)
   /** formulas rewritten because another sheet changed */
-  formulaChanged = false
+  get formulaChanged() {
+    return this.marks.has(F.formulaChanged)
+  }
+  set formulaChanged(v: boolean) {
+    this.marks.set(F.formulaChanged, v)
+  }
   /** formula cells computed anew since the sheet was read: the value the file holds for them is stale */
-  revalued = new Set<number>()
+  revalued = new MarkSet(this)
   /** the cells of the shared formulas have their own text in `formulas` (`expandShared`) */
   sharedExpanded = false
   /** rows / columns inserted and deleted since the sheet was read, in order: what points at its cells in its XML follows when it is written */
@@ -188,7 +231,12 @@ export class SheetData {
   /** the data validations of the sheet (the rules for what may be typed in its cells), on the cells they are on now */
   validations: DataValidation[] = []
   /** a validation was set or taken away: their element is written from the model */
-  dirtyValidations = false
+  get dirtyValidations() {
+    return this.marks.has(F.dirtyValidations)
+  }
+  set dirtyValidations(v: boolean) {
+    this.marks.set(F.dirtyValidations, v)
+  }
   colInfo: ColInfo[] = []
   defaultColW = 64
   defaultRowH = 20
@@ -254,6 +302,17 @@ class SheetHandler implements SaxHandler {
   private fArray = ''
   private cm = 0
   private inIs = false
+  /** inside a phonetic run (`<rPh>`) of an inline string: its text is not the cell's */
+  private inPh = false
+  /** the content of the `<is>` being read as the file has it, and whether it holds more than one plain `<t>` (runs, phonetic guides) */
+  private isRaw = ''
+  private isRich = false
+  private isSelf = false
+  /** what the cell being read holds that the model does not: attributes of `<c>`, of `<f>`, the content of `<is>`, a data table */
+  private xc = ''
+  private xf = ''
+  private xis = ''
+  private xdt?: Record<string, string>
   /** inside the sheet's <autoFilter>; the <filterColumn> being read */
   private inFilter = false
   private fcol?: { id: number; shown: string[]; blank: boolean; any: boolean; other: boolean }
@@ -277,7 +336,13 @@ class SheetHandler implements SaxHandler {
     private dynamic: (cm: number) => boolean = () => false,
   ) {}
 
-  open(name: string, a: Attrs): boolean | void {
+  open(name: string, a: Attrs, selfClosing = false): boolean | void {
+    // the content of an inline string is kept as written when it is more than text (rich runs, phonetic guides)
+    if (this.inIs && name !== 'is') {
+      this.isRaw += openTag(name, a, selfClosing)
+      this.isSelf = selfClosing
+      if (name === 'r' || name === 'rPh' || name === 'phoneticPr') this.isRich = true
+    }
     switch (name) {
       case 'c': {
         if (!this.rowCells) return true
@@ -293,6 +358,10 @@ class SheetHandler implements SaxHandler {
         this.val = ''
         this.formula = ''
         this.hasVal = false
+        this.xc = attrsOf(a, CELL_KEEP)
+        this.xf = ''
+        this.xis = ''
+        this.xdt = undefined
         return
       }
       case 'autoFilter': {
@@ -338,16 +407,23 @@ class SheetHandler implements SaxHandler {
         this.capture = 2
         this.fShared = a.t === 'shared' && a.si !== undefined ? Number(a.si) : -1
         this.fArray = a.t === 'array' && a.ref ? a.ref : ''
+        this.xf = attrsOf(a, FORMULA_KEEP)
+        // a what-if data table: the first cell of its cells holds the element, without a formula text
+        if (a.t === 'dataTable') this.xdt = { ...a }
         return
       case 'is':
         this.inIs = true
+        this.isRaw = ''
+        this.isRich = false
         this.hasVal = true
         return
       case 't':
-        if (this.inIs) this.capture = 3
+        if (this.inIs && !this.inPh) this.capture = 3
         return
       case 'rPh':
-        return true
+        if (!this.inIs) return true
+        this.inPh = true
+        return
       case 'row': {
         this.headerReady = true
         const row = a.r === undefined ? this.row + 1 : (ooxmlInt(a.r, 1, MAX_ROWS) ?? 0) - 1
@@ -481,6 +557,10 @@ class SheetHandler implements SaxHandler {
   }
 
   close(name: string): void {
+    // (an element that closed itself, `<b/>`, was written so: its end comes right after its start)
+    if (this.inIs && name !== 'is') this.isRaw += this.isSelf ? '' : `</${name}>`
+    this.isSelf = false
+    if (name === 'rPh') this.inPh = false
     switch (name) {
       case 'v':
       case 'f':
@@ -500,6 +580,7 @@ class SheetHandler implements SaxHandler {
         return
       case 'is':
         this.inIs = false
+        this.xis = this.isRich ? this.isRaw : ''
         return
       case 'formula1':
       case 'formula2':
@@ -531,6 +612,8 @@ class SheetHandler implements SaxHandler {
         if (again) this.rowUnordered = true
         else this.rowLast = c
         const key = this.row * MAX_COL + c
+        // (a column read twice: the cell read last is the cell, with what it holds as well)
+        if (again) this.d.xtra.delete(key)
         if (this.formula) {
           this.d.formulas.set(key, this.formula)
           if (!this.d.clock && CLOCK.test(this.formula)) this.d.clock = true
@@ -556,6 +639,7 @@ class SheetHandler implements SaxHandler {
           if (this.formula) {
             this.d.uncached.push(this.row * MAX_COL + c)
             cells.push(c, T_EMPTY, '', this.cStyle)
+            this.keepXtra(key, T_EMPTY, '')
           } else if (this.cStyle) cells.push(c, T_EMPTY, '', this.cStyle)
           return
         }
@@ -592,6 +676,7 @@ class SheetHandler implements SaxHandler {
           }
         }
         cells.push(c, type, v, this.cStyle)
+        this.keepXtra(key, type, v)
         if (!this.rowHasHt) {
           const pt = this.fontPt[this.cStyle] ?? this.basePt
           if (pt > this.rowMaxPt) this.rowMaxPt = pt
@@ -614,7 +699,19 @@ class SheetHandler implements SaxHandler {
     }
   }
 
+  /** what the cell just read holds beyond its value (when it holds any), with the value it belongs to */
+  private keepXtra(key: number, t: number, v: unknown) {
+    const x: CellXtra = { t, v }
+    if (this.xc) x.c = this.xc
+    if (this.xf) x.f = this.xf
+    // (the text of an inline string is what the runs say: the runs are kept with the cell only while it is that string)
+    if (this.xis && this.cType === 'inlineStr') x.is = this.xis
+    if (this.xdt && !this.formula) x.dt = this.xdt
+    if (x.c || x.f || x.is || x.dt) this.d.xtra.set(key, x)
+  }
+
   text(t: string): void {
+    if (this.inIs) this.isRaw += escText(t)
     if (this.capture === 1) this.val += t
     else if (this.capture === 2) this.formula += t
     else if (this.capture === 3) this.val += t
@@ -959,6 +1056,8 @@ export class XlsxWorkbook {
           })
           sizes = h.newSizes.splice(0)
         }
+        // (one form of the columns, whatever runs the file cut them in: see `joinCols`)
+        d.colInfo = joinCols(d.colInfo)
         d.done = true
         emit({ ...this.snapshot(index, d, sizes, !sentHeader), merges: d.merges, ...(stale ? { recalc: true } : {}) })
         // files written by libraries often omit cached formula results, or hold zeros and say to compute: they are computed

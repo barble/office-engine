@@ -12,6 +12,7 @@ import { detectSeparator, fieldValue } from '../convert'
 import { composes, isWindows1258, knownEncoding } from '../encoding'
 import type { ByteSource } from '../source'
 import type { ColInfo } from './types'
+import { joinCols } from './layout'
 import { MAX_COL, T_BOOL, T_NUM, T_STR, type SheetData } from './workbook'
 
 export interface DelimitedImport {
@@ -204,7 +205,7 @@ async function parseStream(d: SheetData, imp: DelimitedImport, enc: Encoding, re
     report.bytes?.(loaded, total)
     if (header || parser!.r >= HEADER_ROWS) {
       if (!header) {
-        d.colInfo = parser!.header()
+        d.colInfo = joinCols(parser!.header())
         header = true
       }
       await report.chunk()
@@ -213,7 +214,7 @@ async function parseStream(d: SheetData, imp: DelimitedImport, enc: Encoding, re
   parser!.end()
   if (parser!.widest) imp.onWarning?.(columnsWarning(parser!.widest))
   else if (d.pages && scanner!.maxFields > MAX_COL) imp.onWarning?.(columnsWarning(scanner!.maxFields))
-  if (!header) d.colInfo = parser!.header()
+  if (!header) d.colInfo = joinCols(parser!.header())
   d.pages?.finish()
   // no XML to patch: saving writes every row (and the column widths) from the model
   d.structural = true

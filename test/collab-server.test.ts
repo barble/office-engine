@@ -155,4 +155,38 @@ describe('reference collab server', () => {
       x.client.destroy()
     }
   }, 60_000)
+
+  test('two copies that differ: the server rebuilds the room from its log and stops only the copy unlike it', async () => {
+    const http = await start(19_000 + Math.floor(Math.random() * 1000))
+    await fetch(`${http}/rooms/d1/file`, { method: 'PUT', body: Bun.file(SAMPLE), headers: { 'X-File-Name': 'sample.xlsx' } })
+    const join = async (name: string) => {
+      const client = await DocumentClient.open(`${http}/rooms/d1/file?seq=0`, { worker: false })
+      await client.call('xlsx.load', 0)
+      const collab = startCollab(client, { transport: http.replace('http', 'ws') + '/collab', room: 'd1', user: { name }, digestDelay: 20 })
+      const told: number[] = []
+      collab.on('diverged', (seq) => told.push(seq))
+      for (let i = 0; i < 300 && collab.status !== 'live'; i++) await sleep(10)
+      expect(collab.status).toBe('live')
+      return { client, collab, told }
+    }
+    const a = await join('Ann')
+    const b = await join('Bob')
+    await a.client.call('xlsx.set', 0, [{ r: 2, c: 9, input: 'shared' }])
+    await settle([a.collab, b.collab])
+    await sleep(200)
+    expect([a.told, b.told]).toEqual([[], []])
+    // Bob's copy changed behind the room's back: one each, no majority; the log says Ann's is the room's
+    await b.client.direct('xlsx.set', 0, [{ r: 7, c: 9, input: 'stray' }])
+    await a.client.call('xlsx.set', 0, [{ r: 3, c: 9, input: 'next' }])
+    for (let i = 0; i < 300 && b.collab.status !== 'error'; i++) await sleep(20)
+    expect(b.collab.status).toBe('error')
+    expect(b.told.length).toBe(1)
+    await sleep(200)
+    expect(a.told).toEqual([])
+    expect(a.collab.status).toBe('live')
+    for (const x of [a, b]) {
+      x.collab.close()
+      x.client.destroy()
+    }
+  }, 60_000)
 })

@@ -35,6 +35,17 @@ export function decodeEntities(s: string): string {
 const isWs = (c: number) => c === 32 || c === 9 || c === 10 || c === 13
 
 /**
+ * An attribute value as written (between its quotes) as the text it stands for. A tab, a line break or a carriage
+ * return written as itself counts as a space (XML 1.0 §3.3.3, attribute-value normalization; a CR LF pair is one
+ * line break, so one space): only written as a character reference (`&#10;`) is it kept. What Office reads and what
+ * `escAttr` writes, so a value read and written again means the same.
+ */
+export function attrValue(raw: string): string {
+  if (/[\t\n\r]/.test(raw)) raw = raw.replace(/\r\n|[\t\n\r]/g, ' ')
+  return raw.indexOf('&') >= 0 ? decodeEntities(raw) : raw
+}
+
+/**
  * Elements inside one another, at most: far more than a document nests (tables in tables in text boxes stay under a
  * hundred), and few enough for the code that walks a tree by calling itself. A file nested deeper is refused with an
  * error, instead of running out of stack somewhere later.
@@ -317,7 +328,7 @@ export class SaxParser {
         }
         an = this.relPrefixes.has(pfx) ? 'r:' + local : local
       } else if (an === 'xmlns') continue
-      attrs[an] = raw.indexOf('&') >= 0 ? decodeEntities(raw) : raw
+      attrs[an] = attrValue(raw)
     }
     const skip = this.h.open(name, attrs, self)
     if (self) {

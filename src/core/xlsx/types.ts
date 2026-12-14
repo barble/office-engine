@@ -198,6 +198,13 @@ export interface CellInput {
   c: number
   /** raw user input ('' clears; '=…' formula) */
   input: string
+  /**
+   * The number format a formula takes from the cells it reads, typed into a cell of the General format ("=A1" shows as
+   * A1 does, "=A1+30" as the date A1 is), as it was resolved where it was typed ('' : none). Collaboration carries it:
+   * the cells read may have other formats by the time others apply the input (a concurrent sort moved them). Left out:
+   * resolved where the input is applied.
+   */
+  fmt?: string
 }
 
 /** how the inputs of an `xlsx.set` are read */
@@ -288,6 +295,21 @@ export interface XlsxEditResult {
   moved?: { axis: 'row' | 'col'; at: number; n: number }
 }
 
+/**
+ * A cell format as content: the `<xf>` with the font, fill, border and number format code it points at (not their
+ * indexes in some workbook's tables, which two collaborators may number differently while their edits cross). What
+ * an operation says of a format it did not derive (paint format) is this, and every replica `adopt`s it into its own
+ * table: the same content gives the same entry, or a new one appended alike everywhere.
+ */
+export interface XfSpec {
+  xf: string
+  font?: string
+  fill?: string
+  border?: string
+  /** the code of a custom number format (built-in ones are told by the `numFmtId` in `xf`) */
+  numFmt?: string
+}
+
 /** a copied cell: kind of value (as the workbook holds it: number, text, boolean, error…), value, format, formula (no "=") */
 export type ClipCell = [type: number, value: number | string, style: number, formula?: string, dynamic?: boolean] | null
 
@@ -325,7 +347,12 @@ export type SheetOp =
    * Writes copied cells (`xlsx.copy`) with their top left at that of `range`: values, formats, formulas. `from`: where
    * they were copied; `moved`: they were cut (and cleared there): references to them follow them here.
    */
-  | { op: 'paste'; range: Range; cells: ClipCell[][]; from: { sheet: string; r0: number; c0: number }; moved?: boolean }
+  /**
+   * `styles`: the formats of the cells as content, by the style index they have in `cells` (a style index is the table of
+   * the workbook they were copied in: in a room, a collaborator's numbers its entries otherwise); without it, the
+   * indexes are this workbook's
+   */
+  | { op: 'paste'; range: Range; cells: ClipCell[][]; from: { sheet: string; r0: number; c0: number }; moved?: boolean; styles?: Record<number, XfSpec> }
   /**
    * `order`: the rows of the range in their new order (index i: the row, counted from the first, that goes to row i).
    * Given, the rows are moved so, not sorted again: in a room the same rows move for everyone, also where someone
@@ -339,9 +366,11 @@ export type SheetOp =
   | { op: 'validate'; range: Range; rule: ListRule | null }
   /**
    * The sheet's filter: on over `range` (its first row is the header row, the rows under it are what it filters), or,
-   * `range: null`, off (every row it hid is shown, its criteria are gone).
+   * `range: null`, off (every row it hid is shown, its criteria are gone). The range is cut to the cells the sheet has
+   * (a whole column selected is filtered as far as its cells go); `exact`: it was cut already, where the filter was
+   * made, and is taken as it is (in a room every participant's sheet may reach further or less far at that moment).
    */
-  | { op: 'filter'; range: Range | null }
+  | { op: 'filter'; range: Range | null; exact?: boolean }
   /**
    * The values of filter column `col` (a column of the sheet) whose rows are shown: as the cells show them, '' for
    * blank cells; null clears the column's criterion. The rows are then hidden or shown by every column's values.

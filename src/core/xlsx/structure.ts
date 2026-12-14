@@ -5,14 +5,17 @@
 import { shiftFormula, translateFormula, translator } from './formula'
 import type { ColInfo, Merge, Range, RowAttrs } from './types'
 import type { Shift } from './follow'
+import type { CellXtra } from './cellxtra'
 import { MAX_COL, MAX_ROWS, T_EMPTY, type FilterCol, type SheetData } from './workbook'
 import { shiftValidations, type DataValidation } from './validation'
+import { joinCols } from './layout'
 
 export interface Snapshot {
   rows: (unknown[] | undefined)[]
   formulas: Map<number, string>
   arrays: Map<number, Merge>
   dynamic: Set<number>
+  xtra: Map<number, CellXtra>
   shifts: Shift[]
   merges: Merge[]
   colInfo: ColInfo[]
@@ -39,6 +42,8 @@ export function snapshot(d: SheetData): Snapshot {
     formulas: new Map(d.formulas),
     arrays: new Map(d.arrays),
     dynamic: new Set(d.dynamic),
+    // (an entry is never changed in place)
+    xtra: new Map(d.xtra),
     shifts: d.shifts.slice(),
     merges: d.merges.map((m) => ({ ...m })),
     colInfo: d.colInfo.map((c) => ({ ...c })),
@@ -60,9 +65,10 @@ export function restore(d: SheetData, s: Snapshot) {
   d.formulas = new Map(s.formulas)
   d.arrays = new Map(s.arrays)
   d.dynamic = new Set(s.dynamic)
+  d.xtra = new Map(s.xtra)
   d.shifts = s.shifts.slice()
   d.merges = s.merges.map((m) => ({ ...m }))
-  d.colInfo = s.colInfo.map((c) => ({ ...c }))
+  d.colInfo = joinCols(s.colInfo.map((c) => ({ ...c })))
   d.rowAttrs = new Map([...s.rowAttrs].map(([k, v]) => [k, { ...v }]))
   d.autoRowH = new Map(s.autoRowH)
   d.maxRow = s.maxRow
@@ -234,7 +240,7 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
       }
       cols.push({ ...ci, min, max })
     }
-    d.colInfo = cols
+    d.colInfo = joinCols(cols)
     d.dirtyCols = true
   }
   // formulas of this sheet: move keys + rewrite references
@@ -267,6 +273,22 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
     if (r < MAX_ROWS && c < MAX_COL) dynamic.add(r * MAX_COL + c)
   }
   d.dynamic = dynamic
+  // what the file holds of the cells besides their value (rich value metadata, runs, data tables) goes with them
+  if (d.xtra.size) {
+    const xtra = new Map<number, CellXtra>()
+    for (const [key, x] of d.xtra) {
+      let r = Math.floor(key / MAX_COL)
+      let c = key % MAX_COL
+      const v = axis === 'row' ? r : c
+      if (delta < 0 && v >= at && v < end) continue
+      if (v >= at) {
+        if (axis === 'row') r += delta
+        else c += delta
+      }
+      if (r < MAX_ROWS && c < MAX_COL) xtra.set(r * MAX_COL + c, x)
+    }
+    d.xtra = xtra
+  }
   for (const [key, rg] of d.arrays) {
     let r = Math.floor(key / MAX_COL)
     let c = key % MAX_COL
@@ -391,7 +413,7 @@ export function setColWidth(d: SheetData, c0: number, c1: number, px: number) {
     if (lo > from) out.push({ min: from, max: Math.min(lo - 1, c1), w })
     from = Math.max(from, hi + 1)
   }
-  d.colInfo = out.sort((a, b) => a.min - b.min)
+  d.colInfo = joinCols(out)
   d.dirtyCols = true
 }
 
@@ -427,7 +449,7 @@ export function setColStyle(d: SheetData, c0: number, c1: number, style: (st: nu
     }
     from = Math.max(from, hi + 1)
   }
-  d.colInfo = out.sort((x, y) => x.min - y.min)
+  d.colInfo = joinCols(out)
   d.dirtyCols = true
 }
 
