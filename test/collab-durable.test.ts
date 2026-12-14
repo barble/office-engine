@@ -348,6 +348,36 @@ describe('copies that went their own way are found', () => {
     expect(cs.map((c) => c.told())).toEqual([[1], [1]])
   })
 
+  test('a hub that does not compare fingerprints (one from before them) is sent none, and the session goes on', async () => {
+    const hub = new CollabHub()
+    const sent: string[] = []
+    // the hub as an older version is: no `digest` in its welcome, and a `digest` message refused as malformed
+    const older = {
+      connect(send: (m: HubMsg) => void) {
+        const conn = hub.connect((m) => {
+          if (m.t !== 'welcome') return send(m)
+          const { digest: _, ...rest } = m
+          send(rest)
+        })
+        return {
+          receive: (m: Parameters<typeof conn.receive>[0]) => {
+            sent.push(m.t)
+            if (m.t === 'digest') return send({ t: 'error', message: 'Malformed message' })
+            conn.receive(m)
+          },
+          close: () => conn.close(),
+        }
+      },
+    } as unknown as CollabHub
+    const a = client(older, 'Ann', { digestDelay: 5 })
+    await until(() => a.session.status === 'live', 'live')
+    await put(a, 'w')
+    await sleep(40)
+    expect(sent).not.toContain('digest')
+    expect(a.session.status).toBe('live')
+    a.session.close()
+  })
+
   test('no fingerprint is reported while a change of its own is pending', async () => {
     const waits: (() => void)[] = []
     const hub = new CollabHub({ onBatch: () => new Promise<void>((r) => waits.push(r)) })

@@ -157,6 +157,8 @@ export class CollabSession<Op = unknown> {
   /** what the hub gave with `site`: the site is ours again when we reconnect */
   private key?: string
   private digestTimer?: ReturnType<typeof setTimeout>
+  /** the hub compares fingerprints (`welcome.digest`): one that does not is sent none */
+  private hubDigests = false
   /** the last `rev` whose fingerprint was reported */
   private digested = -1
 
@@ -321,7 +323,7 @@ export class CollabSession<Op = unknown> {
 
   /** after the document changed: its fingerprint is reported once things are quiet (see `Adapter.digest`) */
   private scheduleDigest() {
-    if (!this.adapter.digest || this.closed) return
+    if (!this.adapter.digest || !this.hubDigests || this.closed) return
     clearTimeout(this.digestTimer)
     this.digestTimer = setTimeout(() => this.enqueue(() => this.reportDigest()), this.opts.digestDelay ?? 1500)
   }
@@ -400,6 +402,7 @@ export class CollabSession<Op = unknown> {
         const first = !this.joined
         this.site = m.site
         this.key = m.key
+        this.hubDigests = m.digest === true
         this.joined = true
         if (first) {
           this.log = (m.ctx ?? []) as Entry<Op>[]

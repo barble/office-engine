@@ -113,9 +113,11 @@ export type HubMsg =
   /**
    * `log` holds every batch with seq > `from`; `ctx` the joined snapshot's context (first join from a
    * snapshot); `reset` when the hub can't continue from the client's state (history lost or dropped, or another
-   * history than the client's); `key`, what gives the client its `site` again when it reconnects
+   * history than the client's); `key`, what gives the client its `site` again when it reconnects; `digest`, the hub
+   * compares fingerprints: a client sends its `digest` only then (a hub from before them refuses the message as
+   * malformed, which stops the client)
    */
-  | { t: 'welcome'; site: number; key?: string; seq: number; from: number; log: Batch[]; peers: PeerInfo[]; reset?: boolean; ctx?: Entry[] }
+  | { t: 'welcome'; site: number; key?: string; digest?: boolean; seq: number; from: number; log: Batch[]; peers: PeerInfo[]; reset?: boolean; ctx?: Entry[] }
   | { t: 'batch'; b: Batch }
   /** the client's copy of the document after `seq` is not the one the others hold (their `digest`s differ) */
   | { t: 'diverged'; seq: number }

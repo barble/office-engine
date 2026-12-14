@@ -300,7 +300,7 @@ export class CollabHub {
         reset = from > r.published || from < r.start || (from > 0 && !ctx)
       }
       send({
-        t: 'welcome', site, key: r.keys.get(site), seq: r.published, from, reset,
+        t: 'welcome', site, key: r.keys.get(site), digest: true, seq: r.published, from, reset,
         log: reset ? [] : r.log.filter((b) => b.seq > from && b.seq <= r.published),
         peers: [...r.peers.values()].map((p) => p.info),
         ...(ctx && !reset ? { ctx } : {}),
