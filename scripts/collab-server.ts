@@ -124,13 +124,16 @@ const store = new RoomStore(BUCKET ? s3Store(BUCKET) : DATA ? dirStore(DATA) : n
 /** documents are rebuilt on a worker thread: big sheets don't stall the sockets */
 const worker = () => new Worker(join(import.meta.dir, '../src/core/worker/worker.ts'), { type: 'module' })
 
-/** the document built headlessly from the stored snapshot `from` + the batches after it, handed to `use` */
-async function replay<T>(room: string, epoch: string, from: number, batches: Batch[], use: (client: DocumentClient, snap: Snapshot) => Promise<T>): Promise<T> {
+/**
+ * The document built headlessly from the stored snapshot `from` + the batches after it, handed to `use`. `asBase`: it
+ * is to be the room's new base file (a snapshot), which a DOCX room cannot have (see `NoSnapshots`).
+ */
+async function replay<T>(room: string, epoch: string, from: number, batches: Batch[], use: (client: DocumentClient, snap: Snapshot) => Promise<T>, asBase = false): Promise<T> {
   const [meta, bytes] = await Promise.all([store.snapshot(room, from, epoch), store.file(room, from, epoch)])
   if (!meta || !bytes) throw new Error(`snapshot ${from} of ${room} is missing`)
   const client = await DocumentClient.open(new Blob([bytes as BlobPart]), { worker })
   try {
-    if (client.kind === 'docx') throw new NoSnapshots()
+    if (asBase && client.kind === 'docx') throw new NoSnapshots()
     return await use(client, await compact(client, { from: meta, batches }))
   } finally {
     client.destroy()
@@ -139,13 +142,14 @@ async function replay<T>(room: string, epoch: string, from: number, batches: Bat
 
 /** the document at `upTo`: the stored snapshot `from` + the batches after it */
 function materialize(room: string, epoch: string, from: number, batches: Batch[]) {
-  return replay(room, epoch, from, batches, async (client, snap) => ({ snap, file: new Uint8Array(await (await client.call('save')).arrayBuffer()) }))
+  return replay(room, epoch, from, batches, async (client, snap) => ({ snap, file: new Uint8Array(await (await client.call('save')).arrayBuffer()) }), true)
 }
 
 /**
  * The fingerprint of the room's document after `seq` as its stored log builds it, for the hub to settle copies that
- * disagree with no majority (see `HubOptions.arbiter`): the nearest snapshot at or below `seq` + the stored batches.
- * Nothing when that cannot be built (a DOCX room, a log cut above `seq`): the hub then tells every copy of the split.
+ * disagree with no majority (see `HubOptions.arbiter`): the nearest snapshot at or below `seq` + the stored batches
+ * (for a DOCX room, which has none, the upload + every batch). Nothing when that cannot be built (a log cut above
+ * `seq`): the hub then tells every copy of the split.
  */
 async function arbiter(room: string, seq: number): Promise<string | undefined> {
   const head = await store.head(room)
@@ -160,12 +164,16 @@ async function arbiter(room: string, seq: number): Promise<string | undefined> {
     console.log(`[arbiter] ${room} @${seq}: ${d ?? 'no fingerprint'}`)
     return d ?? undefined
   } catch (e) {
-    if (e instanceof NoSnapshots) return undefined
-    throw e
+    console.error(`[arbiter] ${room} @${seq}:`, e)
+    return undefined
   }
 }
 
-/** DOCX edits live in the view's editor: those rooms keep replaying from the upload */
+/**
+ * DOCX operations name paragraphs and runs as the uploaded file has them (ids given in reading order, source runs): a
+ * file saved from a snapshot has others, and the history after it would land elsewhere for whoever opens it. Those
+ * rooms keep replaying from the upload (`compact` refuses a DOCX snapshot as a base).
+ */
 class NoSnapshots extends Error {}
 
 const running = new Map<string, Promise<void>>()

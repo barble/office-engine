@@ -1,13 +1,15 @@
 /**
  * Server-side snapshots: replays shared history onto a document headlessly, exactly the way a
- * collaborator applies it, so the result can be saved as the room's new base file.
+ * collaborator applies it, so the result can be saved as the room's new base file. A DOCX history
+ * is applied to the uploaded file only (seq 0), by an editor with no view when none is registered:
+ * its result is for a fingerprint or a download, not a base (see docs/collaboration.md).
  *
  *   const client = await DocumentClient.open(snapshotFile, { worker: false })
  *   const snap = await compact(client, { from: snapshotMeta, batches })
  *   const file = await client.call('save')        // store it, then hub.snapshot(room, snap)
  */
 import type { DocumentClient } from '../core/worker/client'
-import { getHost } from './hosts'
+import { docxHost, docxWritten } from './docx-host'
 import { startCollab } from './index'
 import type { Batch, ClientMsg, HubMsg, Snapshot } from './protocol'
 import type { Transport, TransportStatus } from './transport'
@@ -44,8 +46,12 @@ class ReplayTransport implements Transport {
  * now holds. Save the document afterwards with `client.call('save')`.
  */
 export async function compact(client: DocumentClient, opts: CompactOptions): Promise<Snapshot> {
-  if (client.kind === 'docx' && !getHost(client, 'docx')) throw new Error('compact: DOCX needs its editor host registered (registerHost)')
+  // (DOCX edits are applied by an editor: the view's, or one with no view)
+  const host = client.kind === 'docx' ? await docxHost(client) : undefined
   const from = opts.from ?? { seq: 0, ctx: [] }
+  // DOCX operations name paragraphs and their runs as the uploaded file has them (ids given in reading order, source
+  // runs): a file saved from a snapshot has others, and the history after it would land elsewhere
+  if (client.kind === 'docx' && from.seq > 0) throw new Error('compact: a DOCX history is applied to the uploaded file (seq 0)')
   const batches = opts.batches.filter((b) => b.seq > from.seq).sort((a, b) => a.seq - b.seq)
   batches.forEach((b, i) => {
     if (b.seq !== from.seq + i + 1) throw new Error(`compact: batch ${from.seq + i + 1} is missing`)
@@ -64,6 +70,7 @@ export async function compact(client: DocumentClient, opts: CompactOptions): Pro
       check()
     })
     await collab.session.idle()
+    if (host) await docxWritten(host)
     if (collab.session.rev !== seq) throw new Error(`compact: stopped at ${collab.session.rev} of ${seq}`)
     return { seq, ctx: collab.session.context(opts.window ?? 1000) }
   } finally {

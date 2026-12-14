@@ -3,7 +3,7 @@ import { DocumentClient } from '../src/core/worker/client'
 import type { Block, Inline, Paragraph } from '../src/core/docx/types'
 import { CollabHub } from '../src/collab/hub'
 import { registerHost } from '../src/collab/hosts'
-import { startCollab, type Collab } from '../src/collab'
+import { compact, startCollab, type Collab } from '../src/collab'
 import { MemoryTransport } from '../src/collab/transport'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
 import { opBackspace, opDelete, opEnter, opInsert } from '../src/react/edit/input'
@@ -297,6 +297,11 @@ describe('collab docx', () => {
       expect(await fingerprint(b)).toBe(await fingerprint(a))
       // and each copy's worker holds what its editor's model writes
       for (const x of [a, b]) expect(await outOfStep(x)).toEqual([])
+      // the room's history applied to the uploaded file with no view (a server's `compact`, the arbiter) is that document
+      const server = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
+      await compact(server, { batches: hub.rooms.get('d')!.log })
+      expect(await server.call('collab.digest')).toBe(await fingerprint(a))
+      server.destroy()
       const ra = await load(sa)
       const rb = await load(sb)
       const strip = (xs: string[]) => xs.map((x) => x.split('|').slice(2).join('|'))
