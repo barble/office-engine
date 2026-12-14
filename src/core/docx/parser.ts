@@ -70,6 +70,8 @@ export interface ParaRecord {
   sid: string
   lst?: 'bullet' | 'number'
   marker?: ListMarker
+  /** the look of the paragraph mark, which its list marker takes (see `markerOf`) */
+  markRs?: RunStyle
 }
 
 /** run ordinal → original source (reconversion of generated XML) */
@@ -426,14 +428,19 @@ export function collectParas(roots: XEl[], into = new Map<XEl, number>()): Map<X
   return into
 }
 
+/** the look of a list marker: the paragraph mark's (`markRs`) with its level's, never underlined or highlighted */
+export function markerLook(markRs: RunStyle, levelRs: RunStyle | undefined): RunStyle {
+  const ms = merge<RunStyle>(markRs, levelRs)
+  delete ms.u
+  delete ms.hl
+  return ms
+}
+
 export function markerOf(numbering: Numbering, num: NumPr, markRs: RunStyle): { marker: ListMarker; lst: 'bullet' | 'number' } | undefined {
   const listed = numbering.next(num.numId, num.ilvl)
   if (!listed) return undefined
-  const ms = merge<RunStyle>(markRs, listed.level.rs)
-  delete ms.u
-  delete ms.hl
   return {
-    marker: { text: listed.level.suff === 'space' ? listed.text + ' ' : listed.text, s: ms, tab: listed.level.suff === 'tab' },
+    marker: { text: listed.level.suff === 'space' ? listed.text + ' ' : listed.text, s: markerLook(markRs, listed.level.rs), tab: listed.level.suff === 'tab' },
     lst: listed.level.fmt === 'bullet' ? 'bullet' : 'number',
   }
 }
@@ -577,7 +584,7 @@ export class Converter {
       if (forced) {
         lst = level.fmt === 'bullet' ? 'bullet' : 'number'
         if (forced.marker) cur.marker = forced.marker
-        else cur.marker = { text: level.fmt === 'bullet' ? '•' : '', s: merge<RunStyle>(markRs, level.rs), tab: level.suff === 'tab' }
+        else cur.marker = { text: level.fmt === 'bullet' ? '•' : '', s: markerLook(markRs, level.rs), tab: level.suff === 'tab' }
       } else {
         const m = markerOf(this.numbering, numPr, markRs)
         if (m) {
@@ -597,6 +604,7 @@ export class Converter {
       sid,
       lst,
       marker: cur.marker,
+      markRs,
     }
     if (forced) forced.rec = rec
     const pid = forced ? forced.pid : this.hooks.para?.(el, rec)
@@ -1714,14 +1722,14 @@ export class DocxDocument {
       let next: ListMarker | undefined
       let lst: 'bullet' | 'number' | undefined
       if (inf.num) {
-        const base = inf.marker?.s ?? {}
-        const m = markerOf(this.numbering, inf.num, base)
+        // (its look from the paragraph's mark as last converted: never the one it had, which another history gave it)
+        const m = markerOf(this.numbering, inf.num, inf.markRs ?? {})
         if (m) {
-          next = { ...m.marker, s: inf.marker?.s ?? m.marker.s }
+          next = m.marker
           lst = m.lst
         }
       }
-      if ((next?.text ?? null) !== (inf.marker?.text ?? null) || lst !== inf.lst) {
+      if (JSON.stringify(next ?? null) !== JSON.stringify(inf.marker ?? null) || lst !== inf.lst) {
         inf.marker = next
         inf.lst = lst
         changed.set(pid, inf)

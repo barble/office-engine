@@ -275,3 +275,20 @@ describe('runs that look alike under their style keep what is their own', () => 
   })
 })
 
+describe('a list marker looks as its paragraph mark does, however it came to be numbered', () => {
+  test('the item a split makes has the marker look of the one it was split from', async () => {
+    const S = `${import.meta.dir}/../playground/public/samples/sample.docx`
+    const events: { event: string; data: any }[] = []
+    const engine = new Engine((event, data) => events.push({ event, data }))
+    await engine.open(Bun.file(S) as unknown as Blob, {})
+    await engine.call('docx.start', [])
+    const ps = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).filter((b): b is Paragraph => b.t === 'p')
+    const item = ps.find((p) => p.lst === 'bullet' && p.runs.some((r) => r.t === 'text' && r.text.startsWith('Revenue grew')))!
+    expect(item.marker?.s.sz).toBeDefined()
+    const [left, right] = [item.runs.map((r) => (r.t === 'text' ? { ...r, text: r.text.slice(0, 7) } : r)), item.runs.map((r) => (r.t === 'text' ? { ...r, text: r.text.slice(7) } : r))]
+    const next: Paragraph = { ...item, pid: 990001, from: item.pid, runs: right, edited: true }
+    const res = (await engine.call('docx.edit', [{ anchor: item.pid, list: [paraSpec([{ ...item, runs: left, edited: true }]), paraSpec([next])] }])) as EditResult
+    // the new item's marker, numbered here for the first time: its look is its paragraph mark's (the size included)
+    expect(res.markers[990001]?.s).toEqual(item.marker!.s)
+  })
+})

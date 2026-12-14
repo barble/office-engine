@@ -119,6 +119,19 @@ const said = (r: Inline): string => {
   return JSON.stringify(r.text) + (marks ? `[${marks}]` : '')
 }
 
+/** `v` as JSON with its keys in order and undefined ones left out: two copies' records compared by what they hold */
+const canon = (v: unknown): string =>
+  JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, (x as Record<string, unknown>)[k]])) : x))
+
+/**
+ * How a copy shows its paragraphs (what is not written but worked out from what is): each one's look, style, list marker,
+ * and the look of each character. Two copies holding the same document show it the same.
+ */
+const shown = (st: DocState): string[] =>
+  flat(st.blocks).map((p) =>
+    canon({ pid: p.pid, ps: p.ps, sid: p.sid, marker: p.marker, lst: p.lst, ilvl: p.ilvl, chars: p.runs.flatMap((r) => (r.t === 'text' ? [...r.text].map(() => canon(r.s)) : [r.t])) }),
+  )
+
 /** the paragraphs, those of tables' cells included, in order */
 const flat = (blocks: Block[]): Paragraph[] => blocks.flatMap((b) => (b.t === 'p' ? [b] : b.t === 'tbl' ? b.rows.flatMap((r) => r.cells.flatMap((c) => flat(c.blocks))) : []))
 
@@ -330,6 +343,11 @@ describe('collab docx', () => {
       expect(await fingerprint(b)).toBe(await fingerprint(a))
       // and each copy's worker holds what its editor's model writes
       for (const x of [a, b]) expect(await outOfStep(x)).toEqual([])
+      // and they show it the same (looks, styles, list markers are each copy's own conversion of what is written)
+      const [va, vb] = [shown(a.st), shown(b.st)]
+      const k = va.findIndex((x, i) => x !== vb[i])
+      if (k >= 0) console.log(`seed ${start} (${mix}): shown differently\n  Ann ${va[k].slice(0, 600)}\n  Bob ${vb[k]?.slice(0, 600)}`)
+      expect(vb).toEqual(va)
       // the room's history applied to the uploaded file with no view (a server's `compact`, the arbiter) is that document
       const server = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
       await compact(server, { batches: hub.rooms.get('d')!.log })
@@ -1151,6 +1169,34 @@ describe('collab docx tracked changes', () => {
     expect(runsText((a.st.blocks[pi] as Paragraph).runs as RRun[])).toBe('Hir the platform team soon')
     expect(a.editor.changeCount()).toBe(0)
     for (const x of [a, b]) x.client.destroy()
+  })
+})
+
+describe('collab docx: what each copy shows', () => {
+  test('a paragraph joined to the title shows the title’s look, on the copy that joined it and on the other', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    const title = a.st.blocks[0] as Paragraph
+    expect(title.sid).toBe('Title')
+    const look = (st: DocState) => canon((st.blocks[0] as Paragraph).runs.filter((r) => r.t === 'text').map((r) => r.s))
+    // Bob joins the paragraph after the title to it: its text came with the look of its own style
+    opBackspace(b.editor, { a: { pa: '1', o: 0 }, f: { pa: '1', o: 0 } })
+    await settle([a.collab, b.collab])
+    for (const x of [a, b]) while (x.editor.busy) await sleep(5)
+    for (const x of [a, b]) {
+      // the plain text joined looks as the title's own plain text does
+      const p = x.st.blocks[0] as Paragraph
+      const chars = p.runs.flatMap((r) => (r.t === 'text' ? [...r.text].map(() => canon(r.s)) : ['']))
+      const text = runsText(p.runs as RRun[])
+      expect(text.startsWith('Quarterly ReportThis document')).toBe(true)
+      expect(chars[text.indexOf('This document')]).toBe(chars[0])
+    }
+    expect(look(b.st)).toBe(look(a.st))
+    expect(shown(b.st)).toEqual(shown(a.st))
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
   })
 })
 

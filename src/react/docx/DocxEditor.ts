@@ -106,6 +106,10 @@ export interface FormatState {
 
 const path = (pa: string) => pa.split('.').map(Number)
 
+/** the ids of the paragraphs of a table's cells */
+const pidsIn = (b: Block | undefined): number[] =>
+  b?.t !== 'tbl' ? [] : b.rows.flatMap((r) => r.cells.flatMap((c) => c.blocks.flatMap((x) => (x.t === 'p' && x.pid !== undefined ? [x.pid] : pidsIn(x)))))
+
 /** edits that are not the author's own typing: never turned into tracked changes */
 const UNTRACKED = new Set(['undo', 'redo', 'collab', 'accept', 'reject', 'restore'])
 
@@ -526,7 +530,15 @@ export class DocxEditor implements RichHost<Paragraph> {
 
   private commit(pa: string, before: Paragraph[], next: Paragraph[], want?: boolean) {
     const c = this.container(pa)!
-    const structural = want || next.some((p) => p.pd !== before.find((b) => b.pid === p.pid)?.pd)
+    // (a paragraph new here is converted too: its look, its style, its list marker were taken from the paragraph it came
+    // from, and the worker says what it is; a collaborator's copy, which converts what it receives, shows that. So is one
+    // that takes in the text of a paragraph gone (a join): that text came with the look of its own paragraph's style;
+    // and an empty one given text: the text had no run to take its look from, only the paragraph mark's)
+    const was = (p: Paragraph) => before.find((b) => b.pid === p.pid)
+    const structural =
+      want ||
+      next.some((p) => p.pd !== was(p)?.pd || !was(p) || (plen(was(p)!.runs as RRun[]) === 0 && plen(p.runs as RRun[]) > 0)) ||
+      before.some((b) => !next.some((p) => p.pid === b.pid))
     if (c.cell && (this.st.blocks[c.cell[0]] as Table).tid !== undefined) {
       this.commitTable(c.cell[0], structural ? [...before, ...next].map((p) => p.pid!) : [])
       return
@@ -1216,7 +1228,8 @@ export class DocxEditor implements RichHost<Paragraph> {
   }
 
   /** Replaces top-level blocks (table insert/delete/restructure) with history + write-back. */
-  replaceBlocks(bi: number, count: number, next: Block[], sel: Sel | null, history = true) {
+  /** `want`: the paragraphs brought in are converted again (what a collaborator's op brings is shown as this copy has it) */
+  replaceBlocks(bi: number, count: number, next: Block[], sel: Sel | null, history = true, want = false) {
     const before = this.st.blocks.slice(bi, bi + count)
     this.st.blocks.splice(bi, count, ...next)
     next.forEach((b, i) => this.estimate(before[i] ?? before[0], b))
@@ -1228,12 +1241,14 @@ export class DocxEditor implements RichHost<Paragraph> {
     const anchorP = [...before, ...next].find((b): b is Paragraph => b.t === 'p' && b.pid !== undefined && beforeKeys.has(key(b)) && nextKeys.has(key(b)))
     const added = next.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined && !beforeKeys.has(key(b)))
     const removed = before.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined && !nextKeys.has(key(b)))
+    // (paragraphs new here are converted, as an edit's are: see `commit`)
+    const convert = want || added.length > 0
     // paragraphs kept but replaced by another version (undo, collaborators) must reach the worker too
     const beforeObj = new Map(before.map((b) => [key(b), b]))
     const changed = next.some((b) => b.t === 'p' && b.pid !== undefined && beforeObj.has(key(b)) && beforeObj.get(key(b)) !== b)
     if (anchorP && (added.length || removed.length || changed)) {
       const list = next.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined)
-      this.sendParas(anchorP.pid!, list.map((p) => paraSpec([p])), removed.map((p) => p.pid!))
+      this.sendParas(anchorP.pid!, list.map((p) => paraSpec([p])), removed.map((p) => p.pid!), convert)
     } else if (!anchorP && (added.length || removed.length)) {
       // no paragraph of the range stays (a table and the empty paragraph after it, taken away or brought back by a
       // collaborator's edit or the undo of it): those going are taken out on their own, those coming are written after
@@ -1252,8 +1267,8 @@ export class DocxEditor implements RichHost<Paragraph> {
         const specs = added.map((p) => paraSpec([p]))
         const prev = near(bi - 1, -1)
         const after = prev ? null : near(bi + next.length, 1)
-        if (prev) this.sendParas(prev[0].pid!, [paraSpec(prev), ...specs])
-        else if (after) this.sendParas(after[0].pid!, [...specs, paraSpec(after)])
+        if (prev) this.sendParas(prev[0].pid!, [paraSpec(prev), ...specs], [], convert)
+        else if (after) this.sendParas(after[0].pid!, [...specs, paraSpec(after)], [], convert)
       }
     }
     for (const b of before) if (b.t === 'tbl' && !nextKeys.has(key(b)) && (b.tid !== undefined || b.item !== undefined)) this.send('docx.table', { tid: b.tid ?? -1, item: b.item, spec: null }, [], [])
@@ -1261,7 +1276,8 @@ export class DocxEditor implements RichHost<Paragraph> {
       if (b.t !== 'tbl') return
       // an original table coming back (undo of its deletion) is regenerated from the model like a new one
       if (b.tid === undefined && !beforeKeys.has(key(b))) this.st.blocks[bi + i] = { ...b, tid: this.nextPid++ }
-      this.commitTable(bi + i)
+      // (the paragraphs of a table new here are new too: converted, see `commit`)
+      this.commitTable(bi + i, want || !beforeKeys.has(key(b)) ? pidsIn(this.st.blocks[bi + i]) : [])
     })
     this.onCommit?.({ kind: 'blocks', bi, before, next })
     if (!history) this.catchUp()
