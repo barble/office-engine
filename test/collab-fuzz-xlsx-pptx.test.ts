@@ -9,7 +9,7 @@
  *   FUZZ_KNOWN=<name>,<name> bun test …                         only those
  *   FUZZ_NOSHRINK=1                                             print the failing run as it was found
  *
- * (test/collab-fuzz.test.ts is the DOCX fuzzer.) A failure prints the seed, the minimal action trace (delta debugging over
+ * (DOCX: test/collab-fuzz-docx.test.ts on the same harness, and the timer-driven test/collab-docx.test.ts.) A failure prints the seed, the minimal action trace (delta debugging over
  * the events, deliveries and connection drops included) and the first differing part.
  */
 import { describe, expect, test } from 'bun:test'
