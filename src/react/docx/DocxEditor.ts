@@ -44,13 +44,6 @@ export interface CommentPlace {
 const QUOTE_MAX = 200
 const WORD = /[\p{L}\p{N}_'’-]/u
 
-/** comment threads the runs mark */
-const marksOf = (ps: Paragraph[]) => {
-  const out = new Set<string>()
-  for (const p of ps) for (const r of p.runs) if (r.t === 'text' || r.t === 'img') for (const id of r.cm ?? []) out.add(id)
-  return out
-}
-
 export interface DocState {
   blocks: Block[]
   heights: WeakMap<Block, number>
@@ -553,13 +546,7 @@ export class DocxEditor implements RichHost<Paragraph> {
       else remove.push(b.pid)
     }
     const anchor = before[0].pid!
-    // a thread's text left these paragraphs: its other paragraphs mark their own part of the range from now on
-    const had = marksOf(before)
-    if (had.size) {
-      const kept = marksOf(next)
-      const lost = [...had].filter((id) => !kept.has(id))
-      if (lost.length) this.remark(new Set(lost), new Set([...pids, ...remove, ...before.map((b) => b.pid!)]))
-    }
+    // (a comment range whose text left these paragraphs is marked anew where its text is when the document is saved)
     this.sendParas(anchor, specs, remove, structural)
   }
 
@@ -605,28 +592,6 @@ export class DocxEditor implements RichHost<Paragraph> {
    */
   private get settled() {
     return !this.inflight && !this.held.length
-  }
-
-  /**
-   * Paragraphs still written as they were read (with the comment marks of the file) that hold text of threads `ids`
-   * are written from the model from now on: each marks its own part of the range, which saving joins into one.
-   */
-  private remark(ids: Set<string>, skip: Set<number>) {
-    const tables = new Set<number>()
-    const visit = (list: Block[], bi: number | undefined) => {
-      list.forEach((b, i) => {
-        if (b.t === 'tbl') return b.rows.forEach((r) => r.cells.forEach((c) => visit(c.blocks, i)))
-        if (b.t !== 'p' || b.pid === undefined || b.edited || b.ro || skip.has(b.pid)) return
-        if (!b.runs.some((r) => (r.t === 'text' || r.t === 'img') && r.cm?.some((id) => ids.has(id)))) return
-        skip.add(b.pid)
-        const parts = this.partsOf(list, b.pid, i)
-        for (const p of parts) p.edited = true
-        if (bi !== undefined && (this.st.blocks[bi] as Table).tid !== undefined) tables.add(bi)
-        else this.sendParas(b.pid, [paraSpec(parts)])
-      })
-    }
-    visit(this.st.blocks, undefined)
-    for (const bi of tables) this.commitTable(bi)
   }
 
   // ---------------------------------------------------------------- comments

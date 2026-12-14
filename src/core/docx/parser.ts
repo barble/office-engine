@@ -17,7 +17,7 @@ import type {
   Block, CellBorders, DocxMeta, Float, ShapeGeo, HeaderFooters, HFKind, Inline, ListMarker, PageBorders, PageSet, PageSetup, Paragraph, ParaStyle, PTab, RunSet, RunStyle, SectExtra, SrcRef, SymChar, Table, TrackMark, TableCell, TableRow, WordArt,
 } from './types'
 import { DEFAULT_PAGE, RUN_OBJECTS, RUN_TEXT } from './types'
-import { PAGE_FIELD } from './spec'
+import { PAGE_FIELD, TRACK_SLOT } from './spec'
 
 interface FieldState {
   instr: string
@@ -81,11 +81,28 @@ export interface GenRun {
 export interface ConvHooks {
   /** registers an editable paragraph; returns its id */
   para?(el: XEl, rec: ParaRecord): number | undefined
-  forced?: { pid: number; root: XEl; map: GenRun[]; layer?: Layer; marker?: ListMarker; rec?: ParaRecord }
+  forced?: {
+    pid: number
+    root: XEl
+    map: GenRun[]
+    layer?: Layer
+    marker?: ListMarker
+    rec?: ParaRecord
+    /**
+     * The XML is the file's own paragraph: its comment marks are read, as when the file was opened, from the threads
+     * open where it stands in the file (`open`) and those whose range began before it (`before`). Generated XML instead
+     * has them in `map`.
+     */
+    asRead?: { open: readonly string[]; before: (id: string) => boolean }
+  }
   /** body item currently being converted (tables remember it) */
   item?: () => number
   /** comment ranges in the body: the thread root of a w:id (undefined: not a known comment) */
   comment?(num: string | undefined): string | undefined
+  /** a thread's range or reference is met in the body for the first time */
+  seen?(id: string): void
+  /** the comment threads of a paragraph of the body, read (see `ParaCm`) */
+  paraCm?(pid: number, cm: ParaCm): void
   /** the number a footnote / endnote reference shows (its place among the document's notes) */
   note?(kind: 'foot' | 'end', id: string | undefined): string | undefined
   /** the chart read from the chart part at `target`, where it could be */
@@ -100,6 +117,17 @@ export interface ConvHooks {
    * for a sound file, where a field may well end in a later paragraph (an IF over several, a table of contents).
    */
   fieldsCut?: boolean
+}
+
+/**
+ * The comment threads a paragraph of the file has to do with, as read: those whose range is open at its start, those
+ * covering text of it, those whose range starts or ends in it. (Empty ones are left out.)
+ */
+export interface ParaCm {
+  open?: string[]
+  text?: string[]
+  start?: string[]
+  end?: string[]
 }
 
 const sameMarks = (a: string[] | undefined, b: string[] | undefined) => (a?.length ?? 0) === (b?.length ?? 0) && (!a || a.every((x, i) => b![i] === x))
@@ -445,6 +473,8 @@ export class Converter {
   private open: string[] = []
   /** threads whose range was seen */
   readonly seen = new Set<string>()
+  /** the comment marks met in the paragraph of the body being read, whose own they are (a text box's are its paragraph's) */
+  private paraMarks?: { start: Set<string>; end: Set<string> }
 
   constructor(
     private styles: StyleSheet,
@@ -452,7 +482,22 @@ export class Converter {
     private theme: Theme,
     private rels: Rels,
     private hooks: ConvHooks = {},
-  ) {}
+  ) {
+    if (hooks.forced?.asRead) this.open = [...hooks.forced.asRead.open]
+  }
+
+  /** comment marks are read from the XML: the body's, and a paragraph of the file converted again as read */
+  private get readsMarks(): boolean {
+    return !!this.hooks.comment && (!this.hooks.forced || !!this.hooks.forced.asRead)
+  }
+
+  /** a thread's range or reference was met: whether it was the first time */
+  private see(id: string): boolean {
+    if (this.seen.has(id) || this.hooks.forced?.asRead?.before(id)) return false
+    this.seen.add(id)
+    this.hooks.seen?.(id)
+    return true
+  }
 
   blocks(el: XEl, out: Block[]): void {
     switch (el.n) {
@@ -487,13 +532,17 @@ export class Converter {
 
   /** a comment range opens or closes (generated paragraphs carry their marks in `forced.map` instead) */
   private rangeMark(el: XEl) {
-    if (this.hooks.forced || !this.hooks.comment) return
-    const id = this.hooks.comment(el.a.id)
+    if (!this.readsMarks) return
+    const id = this.hooks.comment!(el.a.id)
     if (!id) return
     if (el.n === 'commentRangeStart') {
       if (!this.open.includes(id)) this.open.push(id)
-      this.seen.add(id)
-    } else this.open = this.open.filter((x) => x !== id)
+      this.see(id)
+      this.paraMarks?.start.add(id)
+    } else {
+      this.open = this.open.filter((x) => x !== id)
+      this.paraMarks?.end.add(id)
+    }
   }
 
   /** comment threads covering what is converted now */
@@ -556,6 +605,9 @@ export class Converter {
     if (forced) forced.rec = rec
     const pid = forced ? forced.pid : this.hooks.para?.(el, rec)
     if (pid !== undefined) cur.pid = pid
+    // a paragraph of the body, read: the threads it has to do with (see `ParaCm`)
+    const cmOf = !forced && pid !== undefined && this.hooks.paraCm ? { open: this.open.length ? [...this.open] : undefined, outer: this.paraMarks } : undefined
+    if (cmOf) this.paraMarks = { start: new Set(), end: new Set() }
     const saved = this.cur
     this.cur = { pid, runs: collectRuns(el), forced }
     const savedField = this.inField
@@ -615,6 +667,14 @@ export class Converter {
     this.inField = savedField
     this.fieldMarks = savedMarks
     if (this.fields.length > 0) rec.ro = true
+    if (cmOf) {
+      const text = new Set<string>()
+      for (const p of parts) for (const r of p.runs) if (r.t === 'text' || r.t === 'img') for (const id of r.cm ?? []) text.add(id)
+      const list = (s: Set<string>) => (s.size ? [...s] : undefined)
+      const cm: ParaCm = { open: cmOf.open, text: list(text), start: list(this.paraMarks!.start), end: list(this.paraMarks!.end) }
+      this.paraMarks = cmOf.outer
+      if (cm.open || cm.text || cm.start || cm.end) this.hooks.paraCm!(pid!, cm)
+    }
     for (const p of parts) {
       if (rec.ro) p.ro = true
       out.push(p)
@@ -632,6 +692,8 @@ export class Converter {
     const k = cur.runs.get(r)
     if (cur.forced) {
       const g = k === undefined ? undefined : cur.forced.map[k]
+      // (the file's own paragraph: its marks are read, as from the file)
+      if (cur.forced.asRead) return g ? { src: g.src, d: g.d, cm: this.marks() } : { cm: this.marks() }
       return g ? { src: g.src, d: g.d, cm: g.cm } : {}
     }
     if (k === undefined) return { cm: this.marks() }
@@ -673,7 +735,9 @@ export class Converter {
         case 'del':
         case 'moveFrom': {
           const prev = this.tc
-          this.tc = { k: c.n === 'ins' || c.n === 'moveTo' ? 'ins' : 'del', id: c.a.id, author: c.a.author, date: c.a.date, ...(c.n === 'moveTo' || c.n === 'moveFrom' ? { mv: true } : {}) }
+          // (a change the editor made has no id of the file: the one it is written with until the save numbers it is not its own)
+          const id = c.a.id?.startsWith(TRACK_SLOT) ? undefined : c.a.id
+          this.tc = { k: c.n === 'ins' || c.n === 'moveTo' ? 'ins' : 'del', id, author: c.a.author, date: c.a.date, ...(c.n === 'moveTo' || c.n === 'moveFrom' ? { mv: true } : {}) }
           // a deletion inside an insertion: both stay (rejecting everything must take the text out)
           if (this.tc.k === 'del' && prev?.k === 'ins') this.tc.ins = prev
           this.inlines(c.c, base, href, lk, sink)
@@ -833,11 +897,8 @@ export class Converter {
           break
         case 'commentReference': {
           // a comment without a range: it covers the character before it
-          const id = !this.hooks.forced && this.hooks.comment ? this.hooks.comment(c.a.id) : undefined
-          if (id && !this.seen.has(id)) {
-            this.seen.add(id)
-            sink.markLast(id)
-          }
+          const id = this.readsMarks ? this.hooks.comment!(c.a.id) : undefined
+          if (id && this.see(id)) sink.markLast(id)
           break
         }
         case 'pict':
@@ -1247,7 +1308,17 @@ export class DocxDocument {
   groups = new Map<string, number[]>()
   /** paragraphs removed with nothing in their place → the member of their group they followed (undefined: none), see applyEdit */
   gone = new Map<number, number | undefined>()
+  /** the XML of the paragraphs written otherwise than as read (new ones, those whose content changed), see `paraXml` */
   genXml = new Map<number, string>()
+  /** the comment threads of each paragraph of the file, as read (those that have to do with none are left out) */
+  cmFile = new Map<number, ParaCm>()
+  /** the paragraphs of the file each thread has to do with (text or marks), in the file's order */
+  cmParas = new Map<string, number[]>()
+  /**
+   * Where a thread's range (or reference) is first met in the body: the id the next paragraph of the file has (ids
+   * are given in the file's order). A paragraph converted again as read has the threads met before it.
+   */
+  cmSeen = new Map<string, number>()
   /** whole body items replaced by the editor (regenerated tables; '' = deleted) */
   itemXml = new Map<number, string>()
   /**
@@ -1505,6 +1576,17 @@ export class DocxDocument {
         return pid
       },
       comment: (num) => this.comments.rootOfNum(num),
+      seen: (id) => {
+        if (!this.cmSeen.has(id)) this.cmSeen.set(id, this.nextPid)
+      },
+      paraCm: (pid, cm) => {
+        this.cmFile.set(pid, cm)
+        for (const id of new Set([...(cm.text ?? []), ...(cm.start ?? []), ...(cm.end ?? [])])) {
+          let list = this.cmParas.get(id)
+          if (!list) this.cmParas.set(id, (list = []))
+          list.push(pid)
+        }
+      },
       note: this.noteText,
       chart: (target) => {
         const model = this.charts.get(target)
@@ -1608,11 +1690,19 @@ export class DocxDocument {
     return this.captured
   }
 
-  /** Re-converts generated paragraph XML into blocks (styles, list levels resolved by the engine). */
-  reconvert(pid: number, xml: string, map: GenRun[], layer: Layer | undefined, marker?: ListMarker): { blocks: Block[]; rec: ParaRecord } {
+  /**
+   * Re-converts generated paragraph XML into blocks (styles, list levels resolved by the engine). `asRead`: the XML is
+   * the file's own paragraph `pid`, which has the comment threads it had when the file was read.
+   */
+  reconvert(pid: number, xml: string, map: GenRun[], layer: Layer | undefined, marker?: ListMarker, asRead = false): { blocks: Block[]; rec: ParaRecord } {
     const root = parseXml(xml, undefined, DOCX_UNDERSTOOD)
     const forced: NonNullable<ConvHooks['forced']> = { pid, root, map, layer, marker }
-    const conv = new Converter(this.styles, this.numbering, this.theme, this.rels, { forced, note: this.noteText, chart: (target) => this.charts.get(target) })
+    const hooks: ConvHooks = { forced, note: this.noteText, chart: (target) => this.charts.get(target) }
+    if (asRead) {
+      forced.asRead = { open: this.cmFile.get(pid)?.open ?? [], before: (id) => (this.cmSeen.get(id) ?? Infinity) <= pid }
+      hooks.comment = (num) => this.comments.rootOfNum(num)
+    }
+    const conv = new Converter(this.styles, this.numbering, this.theme, this.rels, hooks)
     const out: Block[] = []
     conv.paragraph(root, out)
     return { blocks: out, rec: forced.rec! }

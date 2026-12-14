@@ -11,6 +11,7 @@ import { plen, runsText, type RRun } from '../src/react/edit/rich'
 import { BlobSource } from '../src/core/source'
 import { ZipArchive } from '../src/core/zip'
 import { rebuildZip } from '../src/core/zipwrite'
+import { wordDocx } from './comments-builder'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -983,7 +984,8 @@ describe('collab docx tracked changes', () => {
     const pi = a.st.blocks.findIndex((x) => x.t === 'p' && runsText(x.runs as RRun[]).startsWith('Hire the platform team'))
     const pa = String(pi)
     const end = 'Hire the platform team'.length
-    opInsert(a.editor, { a: { pa, o: end }, f: { pa, o: end } }, ' soon')
+    // typed a letter at a time: Ann's copy writes the paragraph at each, Bob's may get them together
+    for (const [k, ch] of [...' soon'].entries()) opInsert(a.editor, { a: { pa, o: end + k }, f: { pa, o: end + k } }, ch)
     a.editor.input.lastSel = { a: { pa, o: 4 }, f: { pa, o: 4 } }
     opBackspace(a.editor, { a: { pa, o: 4 }, f: { pa, o: 4 } })
     await settle([a.collab, b.collab])
@@ -991,6 +993,9 @@ describe('collab docx tracked changes', () => {
       (st.blocks[pi] as Paragraph).runs.filter((r) => r.t === 'text' && r.tc).map((r) => `${(r as any).tc.k}:${(r as any).text}:${(r as any).tc.author}`)
     expect(marks(b.st)).toEqual(['del:e:Ann', 'ins: soon:Ann'])
     expect(b.editor.changeCount()).toBe(2)
+    // the files are the same: a suggestion is numbered in the file by where it stands, not by how often it was written
+    const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
+    expect(await savedDiff(sa, sb)).toBeUndefined()
     b.editor.review(true, true)
     await settle([a.collab, b.collab])
     expect(runsText((a.st.blocks[pi] as Paragraph).runs as RRun[])).toBe('Hir the platform team soon')
@@ -1018,6 +1023,41 @@ describe('collab docx links', () => {
     const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
     expect(await savedDiff(sa, sb)).toBeUndefined()
     for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+})
+
+describe('collab docx comments', () => {
+  test('the text a comment range starts with, deleted by one editor (the paragraphs after it never sent): both files have the range where its text is now, alike; undone, the file\'s marks', async () => {
+    const hub = new CollabHub()
+    const src = await wordDocx()
+    const a = await open(hub, 'Ann', () => 3, src)
+    const b = await open(hub, 'Bob', () => 5, src)
+    await settle([a.collab, b.collab])
+    // "world" ends the first paragraph: the range of the thread spanning two paragraphs starts there
+    const SPAN = '1A2B3C04'
+    const covered = (blocks: Block[]) =>
+      blocks.flatMap((p) => (p.t === 'p' ? [p.runs.filter((r) => r.t === 'text' && r.cm?.includes(SPAN)).map((r) => (r as { text: string }).text).join('')] : [])).filter(Boolean)
+    expect(covered(a.st.blocks)).toEqual(['world', 'Second'])
+    const o = runsText((a.st.blocks[0] as Paragraph).runs as RRun[]).indexOf('world')
+    a.editor.input.lastSel = { a: { pa: '0', o }, f: { pa: '0', o: o + 5 } }
+    opDelete(a.editor, { a: { pa: '0', o }, f: { pa: '0', o: o + 5 } })
+    await settle([a.collab, b.collab])
+    const saves = async () => {
+      const blobs = await Promise.all([a, b].map((x) => x.client.call('save') as Promise<Blob>))
+      return { blobs, xml: await Promise.all(blobs.map(async (x) => (await ZipArchive.open(new BlobSource(x))).text('word/document.xml'))) }
+    }
+    const cut = await saves()
+    expect(cut.xml[1]).toBe(cut.xml[0])
+    const re = await load(cut.blobs[0])
+    expect(covered(re.st.blocks)).toEqual(['Second'])
+    // Ann takes it back: Bob gets it as an edit, Ann as her paragraph as it was read; the files are the file's again
+    a.editor.undo()
+    await settle([a.collab, b.collab])
+    const back = await saves()
+    expect(back.xml[1]).toBe(back.xml[0])
+    expect(covered((await load(back.blobs[1])).st.blocks)).toEqual(['world', 'Second'])
+    for (const x of [a, b, re]) x.client.destroy()
     for (const x of [a, b]) x.collab.close()
   })
 })

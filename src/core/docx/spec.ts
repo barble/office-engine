@@ -26,6 +26,9 @@ export function inlineSpec(x: Inline): SpecRun {
 }
 
 /** Write-back spec for a paragraph (all page-break parts sharing one pid). */
+/** the w:id a tracked change the editor made is written with until the save numbers it (see `numberChanges`) */
+export const TRACK_SLOT = 'tc:'
+
 export function paraSpec(parts: Paragraph[]): ParaSpec {
   const p0 = parts[0]
   return {
