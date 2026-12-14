@@ -68,8 +68,8 @@ describe('docx headers / footers', () => {
     const saved = (await engine.call('save', [])) as Blob
     const zip = await ZipArchive.open(new BlobSource(saved))
     const doc = await zip.text('word/document.xml')
-    expect(doc).toMatch(/<w:headerReference w:type="default" r:id="rId\d+"\/>/)
-    expect(doc).toMatch(/<w:headerReference w:type="first" r:id="rId\d+"\/>/)
+    expect(doc).toMatch(/<w:headerReference w:type="default" r:id="R[0-9a-f]{16}"\/>/)
+    expect(doc).toMatch(/<w:headerReference w:type="first" r:id="R[0-9a-f]{16}"\/>/)
     expect(doc).toContain('<w:titlePg/>')
     expect(await zip.text('[Content_Types].xml')).toContain('wordprocessingml.footer+xml')
     const re = await open(saved)

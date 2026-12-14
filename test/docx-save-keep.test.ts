@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Engine } from '../src/core/worker/engine'
 import { paraSpec } from '../src/core/docx/spec'
-import type { Block, Inline, Paragraph } from '../src/core/docx/types'
+import type { Block, EditResult, Inline, Paragraph } from '../src/core/docx/types'
 import { BlobSource } from '../src/core/source'
 import { ZipArchive } from '../src/core/zip'
 import { bareDocx } from './docx-builder'
@@ -122,8 +122,9 @@ describe('an edited paragraph keeps what the model does not edit', () => {
     const kept = await editSave(body)
     expect(kept.xml).toContain('<w:ins w:id="3" w:author="Bob"')
     expect(kept.xml).toContain('<w:del w:id="4" w:author="Bob"')
+    // (text typed into it, not tracked: two pieces of the change; two pieces side by side are one change again)
     const split = await editSave(body, (runs) =>
-      runs.flatMap((r) => (r.t === 'text' && r.tc?.k === 'ins' ? [{ ...r, text: 'ins' }, { ...r, text: 'erted' }] : [r])),
+      runs.flatMap((r): Inline[] => (r.t === 'text' && r.tc?.k === 'ins' ? [{ ...r, text: 'ins' }, { t: 'text', text: ' typed ', s: r.s }, { ...r, text: 'erted' }] : [r])),
     )
     const ids = [...split.xml.matchAll(/<w:ins w:id="(\d+)"/g)].map((m) => m[1])
     expect(ids.length).toBe(2)
@@ -151,5 +152,106 @@ describe('an edited paragraph keeps what the model does not edit', () => {
     const { xml } = await editSave(body)
     for (const part of ['<w:pgNum/>', '<w:dayShort/>', '<w:rubyBase>', '<w:fldSimple w:instr=" MERGEFIELD x ">', '<w:smartTag w:uri="u" w:element="place">', '<w:moveFrom w:id="2"', '<w:rPrChange w:id="9"'])
       expect(xml).toContain(part)
+  })
+})
+
+describe('an edited paragraph is written from what it holds, not from how the model cuts it', () => {
+  test('text runs written alike, one after the other, are one run: whatever look the model shows them with', async () => {
+    const body = '<w:p><w:r><w:t>One two</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve"> bold</w:t></w:r></w:p>'
+    // the model cuts the first run in two, with a look shown differently (as one copy can, before the styles are
+    // applied again): nothing of it is written. The bold text is edited: the paragraph is written from the model.
+    const { xml } = await editSave(body, (runs) =>
+      runs.flatMap((r, i): Inline[] => (r.t !== 'text' ? [r] : i === 0 ? [{ ...r, text: 'One ' }, { ...r, text: 'two', s: { ...r.s, sz: 26 } }] : [{ ...r, text: r.text + '!' }])),
+    )
+    expect(xml).toContain('<w:r><w:t xml:space="preserve">One two</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve"> bold!</w:t></w:r>')
+  })
+})
+
+describe('tracked changes are written by what the document holds, not by how often it was written', () => {
+  const body = '<w:p><w:r><w:t xml:space="preserve">Plain text</w:t></w:r></w:p><w:p><w:r><w:t>Other</w:t></w:r></w:p>'
+  const mark = { k: 'ins' as const, author: 'Ann', date: '2026-12-01T10:00:00Z' }
+  /** the document.xml saved after the first paragraph got a suggestion, written `times` times */
+  async function suggested(times: number, cut = false) {
+    const events: { event: string; data: any }[] = []
+    const engine = new Engine((event, data) => events.push({ event, data }))
+    await engine.open(await bareDocx(body), {})
+    await engine.call('docx.start', [])
+    const [p] = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).filter((b): b is Paragraph => b.t === 'p')
+    const plain = p.runs[0] as Extract<Inline, { t: 'text' }>
+    // (`cut`: the model holds the suggestion as two runs, a look shown differently on one: not written)
+    const added: Inline[] = cut
+      ? [{ t: 'text', text: ' ad', s: plain.s, tc: mark }, { t: 'text', text: 'ded', s: { ...plain.s, sz: 26 }, tc: mark }]
+      : [{ t: 'text', text: ' added', s: plain.s, tc: mark }]
+    for (let i = 0; i < times; i++) await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([{ ...p, runs: [plain, ...added], edited: true }])] }])
+    const saved = (await engine.call('save', [])) as Blob
+    return (await ZipArchive.open(new BlobSource(saved))).text('word/document.xml')
+  }
+
+  test('a suggestion written once or three times is saved the same, numbered after the file’s own', async () => {
+    const [once, thrice] = await Promise.all([suggested(1), suggested(3)])
+    expect(thrice).toBe(once)
+    expect(once).toMatch(/<w:ins w:id="\d+" w:author="Ann" w:date="2026-12-01T10:00:00Z"><w:r><w:t xml:space="preserve"> added<\/w:t><\/w:r><\/w:ins>/)
+  })
+
+  test('a suggestion converted again is still one made since the document was opened (no id of the file): typing next to it goes on with it', async () => {
+    const events: { event: string; data: any }[] = []
+    const engine = new Engine((event, data) => events.push({ event, data }))
+    await engine.open(await bareDocx(body), {})
+    await engine.call('docx.start', [])
+    const [p] = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).filter((b): b is Paragraph => b.t === 'p')
+    const runs: Inline[] = [p.runs[0], { t: 'text', text: ' added', s: (p.runs[0] as { s: object }).s, tc: mark }]
+    const res = (await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([{ ...p, runs, edited: true }])], want: true }])) as EditResult
+    const back = (res.blocks[p.pid!] as Paragraph[])[0].runs.find((r) => r.t === 'text' && r.tc)
+    expect(back && back.t === 'text' && back.tc).toEqual({ ...mark, id: undefined })
+  })
+
+  test('a suggestion the model holds in two runs written alike is one change', async () => {
+    expect(await suggested(1, true)).toBe(await suggested(1))
+  })
+})
+
+describe('lists the editor makes are numbered by their kind, not by the order they were made in', () => {
+  test('a bulleted and a numbered list made in either order: the same numbering, the same paragraphs', async () => {
+    const body = '<w:p><w:r><w:t>One</w:t></w:r></w:p><w:p><w:r><w:t>Two</w:t></w:r></w:p>'
+    const save = async (order: ('bullet' | 'number')[]) => {
+      const events: { event: string; data: any }[] = []
+      const engine = new Engine((event, data) => events.push({ event, data }))
+      await engine.open(await bareDocx(body), {})
+      await engine.call('docx.start', [])
+      const ps = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).filter((b): b is Paragraph => b.t === 'p')
+      for (const list of order) {
+        const p = ps[list === 'bullet' ? 0 : 1]
+        await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([{ ...p, pd: { list }, edited: true }])] }])
+      }
+      const zip = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+      return [await zip.text('word/document.xml'), await zip.text('word/numbering.xml')]
+    }
+    const [one, other] = await Promise.all([save(['bullet', 'number']), save(['number', 'bullet'])])
+    expect(other).toEqual(one)
+    expect(one[1]).toContain('w:numFmt w:val="bullet"')
+  })
+})
+
+describe('pictures the editor puts in are numbered by where they stand, not by how often they were written', () => {
+  const PNG = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0))
+  const body = '<w:p><w:r><w:t>One</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline><wp:docPr id="9000" name="Picture 9000"/></wp:inline></w:drawing></w:r></w:p>'
+
+  test('a picture written once or three times is saved the same, after the ids of the file’s own drawings', async () => {
+    const save = async (times: number) => {
+      const events: { event: string; data: any }[] = []
+      const engine = new Engine((event, data) => events.push({ event, data }))
+      await engine.open(await bareDocx(body), {})
+      await engine.call('docx.start', [])
+      const [p] = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).filter((b): b is Paragraph => b.t === 'p')
+      const { rid, path } = (await engine.call('docx.image', [PNG.slice().buffer, 'png'])) as { rid: string; path: string }
+      const runs: Inline[] = [...p.runs, { t: 'img', rid, target: path, w: 10, h: 10 }]
+      for (let i = 0; i < times; i++) await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([{ ...p, runs, edited: true }])] }])
+      const zip = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+      return zip.text('word/document.xml')
+    }
+    const [once, thrice] = await Promise.all([save(1), save(3)])
+    expect(thrice).toBe(once)
+    expect(once).toContain('<wp:docPr id="9001" name="Picture 9001"/>')
+    expect(once).toContain('<pic:cNvPr id="9001" name="Picture"/>')
   })
 })

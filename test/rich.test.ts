@@ -30,3 +30,25 @@ describe('rich text ops', () => {
     expect(prevBoundary(s, s.length)).toBe(4)
   })
 })
+
+describe('runs join only when they are alike in everything they hold', () => {
+  const run = (text: string, more: object): RRun => ({ t: 'text', text, s: {}, ...more }) as RRun
+  test('a deletion of text someone inserted does not join a plain deletion (an id left undefined does not stand for the insertion)', () => {
+    const mine = { k: 'del', author: 'Ann', date: 'D', id: undefined }
+    const ofTheirs = { k: 'del', author: 'Ann', date: 'D', ins: { k: 'ins', author: 'Bob', date: 'D' } }
+    const out = normalize([run('This', { tc: mine }), run('ort', { tc: ofTheirs })])
+    expect(out.map((r) => (r as { text: string }).text)).toEqual(['This', 'ort'])
+    expect((out[1] as { tc?: { ins?: object } }).tc?.ins).toEqual({ k: 'ins', author: 'Bob', date: 'D' })
+  })
+
+  test('direct formatting: one key undefined on one side and another set on the other are not alike', () => {
+    const out = normalize([run('a', { d: { b: true, i: undefined } }), run('b', { d: { b: true, u: 'single' } })])
+    expect(out.length).toBe(2)
+  })
+
+  test('alike runs join, whatever object holds the same insertion, and an undefined key is no key', () => {
+    const ins = () => ({ k: 'ins', author: 'Bob', date: 'D' })
+    const out = normalize([run('a', { tc: { k: 'del', author: 'Ann', date: 'D', ins: ins() } }), run('b', { tc: { k: 'del', author: 'Ann', date: 'D', ins: ins(), id: undefined } })])
+    expect(out.map((r) => (r as { text: string }).text)).toEqual(['ab'])
+  })
+})

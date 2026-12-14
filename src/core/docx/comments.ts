@@ -44,8 +44,6 @@ export interface DocxCommentOrig {
 export class DocxComments extends CommentStore<DocxCommentOrig> {
   /** w:id in the file → comment id */
   readonly byNum = new Map<number, string>()
-  /** w:id given to comments that were not read from the file */
-  readonly nums = new Map<string, number>()
   /** thread roots whose range was found in the body when it was read */
   readonly inBody = new Set<string>()
   /** start tag of the comments part as read (its namespace declarations) */
@@ -178,10 +176,14 @@ export interface FixResult {
 /**
  * One range per thread in body XML: the first start and the last end of each root's marks stay (the replies' marks
  * join them there), every other mark goes, so do the marks of comments that are no longer there. `num` gives each
- * comment its w:id in the saved file.
+ * comment its w:id in the saved file. A thread whose marks are those already (one start, one end and one reference
+ * for each of its comments, or a reference alone, with the file's ids: as the file has them) keeps them as they are:
+ * the body is then written the same whether it was edited and set back or never touched, and the references keep
+ * their look.
  */
 export function fixCommentMarks(xml: string, store: DocxComments, num: (id: string) => number): FixResult {
-  type Tok = { at: number; end: number; kind: 's' | 'e' | 'r'; root?: string; W: string; rest?: string }
+  /** `root`: the thread of a root's own mark; `own`: the comment a mark is of (a reply's too), `thread` its thread */
+  type Tok = { at: number; end: number; kind: 's' | 'e' | 'r'; root?: string; W: string; rest?: string; own?: string; thread?: string }
   const toks: Tok[] = []
   /** a reference run without its reference, when it holds anything else (text, a tab, a picture): that stays */
   const restOf = (run: string, W: string): string | undefined => {
@@ -203,8 +205,13 @@ export function fixCommentMarks(xml: string, store: DocxComments, num: (id: stri
   }
   MARK_RE.lastIndex = 0
   for (let m = MARK_RE.exec(xml); m; m = MARK_RE.exec(xml)) {
-    if (m[2]) toks.push({ at: m.index, end: m.index + m[0].length, kind: m[2] === 'commentRangeStart' ? 's' : 'e', root: rootOf(ID_RE.exec(m[3])?.[1]), W: m[1] ?? '' })
-    else toks.push({ at: m.index, end: m.index + m[0].length, kind: 'r', root: rootOf(ID_RE.exec(m[5])?.[1]), W: m[4] ?? '', rest: restOf(m[0], m[4] ?? '') })
+    const v = ID_RE.exec(m[2] ? m[3] : m[5])?.[1]
+    // (as the file numbers it: a number, the comment's own w:id there)
+    const own = v !== undefined && /^\d+$/.test(v) ? store.byNum.get(Number(v)) : undefined
+    const c = own !== undefined ? store.get(own) : undefined
+    const mark = { at: m.index, end: m.index + m[0].length, root: rootOf(v), own: c ? own : undefined, thread: c ? (c.parent ?? own) : undefined }
+    if (m[2]) toks.push({ ...mark, kind: m[2] === 'commentRangeStart' ? 's' : 'e', W: m[1] ?? '' })
+    else toks.push({ ...mark, kind: 'r', W: m[4] ?? '', rest: restOf(m[0], m[4] ?? '') })
   }
   if (!toks.length) return { xml, found: new Set() }
   const first = new Map<string, Tok>()
@@ -221,11 +228,32 @@ export function fixCommentMarks(xml: string, store: DocxComments, num: (id: stri
   // replies after their root, oldest first
   const thread = new Map<string, string[]>()
   for (const t of store.threads()) if (found.has(t.root.id)) thread.set(t.root.id, [t.root.id, ...t.replies.map((r) => r.id)])
+  // the threads whose marks are already one range (see above): kept as they are
+  const asWritten = new Set<string>()
+  const byRoot = new Map<string, Tok[]>()
+  for (const t of toks) if (t.thread) (byRoot.get(t.thread) ?? byRoot.set(t.thread, []).get(t.thread)!).push(t)
+  for (const [root, ts] of byRoot) {
+    const ids = thread.get(root)
+    if (!ids) continue
+    const one = (kind: Tok['kind']) => {
+      const of = ts.filter((t) => t.kind === kind).map((t) => t.own)
+      return of.length === ids.length && ids.every((id) => of.includes(id))
+    }
+    const starts = ts.filter((t) => t.kind === 's')
+    const ends = ts.filter((t) => t.kind === 'e')
+    // (a range, starts before ends; or none: a comment on a point, its reference alone)
+    const range = (one('s') && one('e') && Math.max(...starts.map((t) => t.at)) < Math.min(...ends.map((t) => t.at))) || (!starts.length && !ends.length)
+    if (range && one('r') && ids.every((id) => store.orig.get(id)?.num === num(id))) asWritten.add(root)
+  }
   const out: string[] = []
   let pos = 0
   for (const t of toks) {
     out.push(xml.slice(pos, t.at))
     pos = t.end
+    if (t.thread && asWritten.has(t.thread)) {
+      out.push(xml.slice(t.at, t.end))
+      continue
+    }
     if (t.rest) out.push(t.rest)
     const ids = t.root ? thread.get(t.root) : undefined
     if (!ids || !t.root) continue
@@ -254,19 +282,18 @@ export const markEnd = (W: string, id: string) => `<${W}commentRangeEnd ${W}id="
 const paraIdOf = (id: string, k: number | 'last') => paraIdFrom(`docx comment\n${id}\n${k}`)
 
 /**
- * w:id of every comment in the saved file: those read keep theirs, new ones come after (and keep the one they got
- * for later saves, whose body is read back from the first)
+ * w:id of every comment in one save of the file: those read keep theirs, new ones come after, in the order the save
+ * asks for them (the body's marks in document order, then the comments part). Worked out anew at every save, from
+ * the document as it is then: two copies holding the same document number it the same, whatever they saved before.
  */
 export function numbering(store: DocxComments): (id: string) => number {
+  const given = new Map<string, number>()
+  let next = Math.max(-1, ...store.byNum.keys()) + 1
   return (id) => {
     const o = store.orig.get(id)
     if (o) return o.num
-    let n = store.nums.get(id)
-    if (n === undefined) {
-      n = Math.max(-1, ...store.byNum.keys()) + 1
-      store.nums.set(id, n)
-      store.byNum.set(n, id)
-    }
+    let n = given.get(id)
+    if (n === undefined) given.set(id, (n = next++))
     return n
   }
 }
@@ -311,7 +338,20 @@ function commentsRoot(tag: string | undefined, decl: (k: (keyof typeof NS)[]) =>
 }
 
 /** the comments of the thread roots `keep` (and of what the body never had), written into the package */
-export async function writeDocxComments(pkg: OpcPackage, mainPath: string, store: DocxComments, num: (id: string) => number, found: Set<string>): Promise<void> {
+/** a comment part of the file, as a save writes it */
+export interface DocxCommentFile {
+  key: 'comments' | 'ex' | 'ids' | 'ext' | 'people'
+  name: string
+  rel: string
+  ct: string
+  xml: string
+}
+
+/**
+ * The comment parts of the file (`found`: the threads whose range the body holds), worked out from the comments:
+ * nothing is written. `writeDocxComments` puts them in the package.
+ */
+export function docxCommentFiles(store: DocxComments, num: (id: string) => number, found: Set<string>): DocxCommentFile[] {
   // threads that were in the body and are no longer there go; those that never were (headers, footnotes) stay
   const live = store.threads().filter((t) => found.has(t.root.id) || (store.orig.has(t.root.id) && !store.inBody.has(t.root.id)))
   const list: DocComment[] = live.flatMap((t) => [t.root, ...t.replies])
@@ -332,7 +372,7 @@ export async function writeDocxComments(pkg: OpcPackage, mainPath: string, store
   }
   const decl = (keys: (keyof typeof NS)[]) => keys.map((k) => ` xmlns:${k}="${NS[k]}"`).join('')
   const ignorable = (keys: string[]) => ` mc:Ignorable="${keys.join(' ')}"`
-  const files: { key: 'comments' | 'ex' | 'ids' | 'ext' | 'people'; name: string; rel: string; ct: string; xml: string }[] = [
+  const files: DocxCommentFile[] = [
     { key: 'comments', name: 'comments', rel: REL, ct: CT + 'comments+xml', xml: `${XML_HEAD}${commentsRoot(store.rootTag, decl, ignorable)}${comments}</w:comments>` },
     {
       key: 'ex', name: 'commentsExtended', rel: REL_EX, ct: CT + 'commentsExtended+xml',
@@ -363,11 +403,18 @@ export async function writeDocxComments(pkg: OpcPackage, mainPath: string, store
       .map(([name, id]) => `<w15:person w15:author="${escAttr(name)}"><w15:presenceInfo w15:providerId="None" w15:userId="${escAttr(id ?? name)}"/></w15:person>`)
       .join('')}</w15:people>`,
   })
+  return files
+}
+
+/** puts the comment parts `files` (see `docxCommentFiles`) in the package, with their relationships the first time */
+export async function writeDocxComments(pkg: OpcPackage, mainPath: string, store: DocxComments, files: DocxCommentFile[]): Promise<void> {
+  const rels = [...(await pkg.rels(mainPath)).values()]
   for (const f of files) {
-    let path = store.paths[f.key]
+    // the file's part, or the one a save before made (the package says where: nothing is kept of it elsewhere, so a
+    // trial save on a copy of the package, see `OpcPackage.fork`, leaves the next save its work to do)
+    let path = store.paths[f.key] ?? rels.find((r) => !r.external && r.type === f.rel)?.target
     if (!path) {
-      path = (store.paths[f.key] = `word/${f.name}.xml`)
-      if (pkg.has(path)) path = store.paths[f.key] = pkg.freeName('word', f.name, 'xml')
+      path = pkg.has(`word/${f.name}.xml`) ? pkg.freeName('word', f.name, 'xml') : `word/${f.name}.xml`
       await pkg.addRel(mainPath, f.rel, path)
       await pkg.setContentType(path, f.ct)
     }

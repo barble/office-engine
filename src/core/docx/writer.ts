@@ -14,8 +14,8 @@ import {
 import type { Theme } from '../theme'
 import { DOCX_UNDERSTOOD, kid, parseXml, type XEl } from '../xml'
 import { Numbering } from './numbering'
-import { fixCommentMarks, markEnd, markStart, numbering as commentNumbering, writeDocxComments } from './comments'
-import { PAGE_FIELD } from './spec'
+import { docxCommentFiles, fixCommentMarks, markEnd, markStart, numbering as commentNumbering, writeDocxComments, type DocxCommentFile } from './comments'
+import { PAGE_FIELD, paraSpec, TRACK_SLOT } from './spec'
 import type { DocxDocument, GenRun } from './parser'
 import { fontName, HIGHLIGHT, readPPr, readRPr } from './styles'
 import type {
@@ -25,6 +25,7 @@ import type {
 import { RUN_OBJECTS, RUN_TEXT } from './types'
 import { dict } from '../dict'
 import { MC_NS, mathOmml, OE_NS } from '../math/omml'
+import { hash128, hexOf } from '../hash'
 
 export const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const NUMBERING_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering'
@@ -491,7 +492,12 @@ async function ensureList(doc: DocxDocument, kind: 'bullet' | 'number'): Promise
   const nodes = parseRaw(xml)
   const root = rootEl(nodes)!
   const W = prefixOf(root.q)
-  const { abstract, num } = doc.numbering.ids()
+  // The ids of the list made for a kind are the kind's, after the file's own: two copies that each made one, in
+  // another order (two people starting a bulleted and a numbered list), have the same numbering, the same ids.
+  const base = rel && doc.pkg.zip.has(path) ? new Numbering(parseXml(await doc.pkg.zip.text(path)), doc.theme).ids() : { abstract: 0, num: 1 }
+  const k = kind === 'bullet' ? 0 : 1
+  const abstract = base.abstract + k
+  const num = base.num + k
   const absNode = parseRaw(abstractXml(W, abstract, kind))[0] as RNode
   const numNode = parseRaw(`<${W}num ${W}numId="${num}"><${W}abstractNumId ${W}val="${abstract}"/></${W}num>`)[0] as RNode
   const idxOf = (l: string, last: boolean) => {
@@ -501,12 +507,16 @@ async function ensureList(doc: DocxDocument, kind: 'bullet' | 'number'): Promise
     })
     return at
   }
+  /** before the first of the lists made here with a greater id (the file's have smaller ones): in the order of their ids */
+  const before = (l: string, attr: string, id: number) => root.c.findIndex((c) => isNode(c) && local(c.q) === l && Number(getAttr(c, W + attr)) > id)
   const lastAbs = idxOf('abstractNum', true)
   const firstNum = idxOf('num', false)
-  root.c.splice(lastAbs >= 0 ? lastAbs + 1 : firstNum >= 0 ? firstNum : root.c.length, 0, absNode)
+  const absAt = before('abstractNum', 'abstractNumId', abstract)
+  root.c.splice(absAt >= 0 ? absAt : lastAbs >= 0 ? lastAbs + 1 : firstNum >= 0 ? firstNum : root.c.length, 0, absNode)
   const lastNum = idxOf('num', true)
   const cleanup = idxOf('numIdMacAtCleanup', false)
-  root.c.splice(lastNum >= 0 ? lastNum + 1 : cleanup >= 0 ? cleanup : root.c.length, 0, numNode)
+  const numAt = before('num', 'numId', num)
+  root.c.splice(numAt >= 0 ? numAt : lastNum >= 0 ? lastNum + 1 : cleanup >= 0 ? cleanup : root.c.length, 0, numNode)
   root.self = false
   const out = serialize(nodes)
   doc.pkg.setPart(path, out)
@@ -616,17 +626,35 @@ function delTextXml(text: string, W: string): string {
 /**
  * A run wrapped in its tracked change. The change keeps the w:id the file gave it (a review tool, a macro or a diff tells
  * changes apart by it); a fresh one is made when it cannot: the id was used already (a change split by editing is two
- * elements, and one id must not stand for both), came from another paragraph (a copy), or is not a number.
+ * elements, and one id must not stand for both), came from another paragraph (a copy), or is not a number. A fresh id
+ * is a placeholder (`tc:`): the save numbers the changes by where they stand in the document (`numberChanges`), not
+ * by how many times their paragraphs were written, which is not the same on two copies of the document.
  */
-function trackXml(doc: DocxDocument, W: string, tc: TrackMark, run: string, ids: TrackIds): string {
+function trackXml(W: string, tc: TrackMark, run: string, ids: TrackIds): string {
   const tag = tc.k === 'ins' ? (tc.mv ? 'moveTo' : 'ins') : tc.mv ? 'moveFrom' : 'del'
-  const own = ids.keep && tc.id !== undefined && /^\d{1,9}$/.test(tc.id) && !ids.used.has(tc.id) ? tc.id : undefined
-  const id = own ?? String(doc.nextTrackId++)
+  const own = ownTrackId(tc, ids) !== undefined && !ids.used.has(tc.id!) ? tc.id : undefined
+  const id = own ?? `${TRACK_SLOT}${ids.used.size}`
   ids.used.add(id)
   const attrs = ` ${W}id="${id}"` + (tc.author ? ` ${W}author="${escText(tc.author).replace(/"/g, '&quot;')}"` : '') + (tc.date ? ` ${W}date="${escText(tc.date)}"` : '')
   const out = `<${W}${tag}${attrs}>${run}</${W}${tag}>`
   // text deleted after someone inserted it: the deletion inside the insertion, as Word writes it
-  return tc.k === 'del' && tc.ins ? trackXml(doc, W, tc.ins, out, ids) : out
+  return tc.k === 'del' && tc.ins ? trackXml(W, tc.ins, out, ids) : out
+}
+
+/** the w:id of the file a change keeps, when it may (see `trackXml`) */
+const ownTrackId = (tc: TrackMark, ids: TrackIds) => (ids.keep && tc.id !== undefined && /^\d{1,9}$/.test(tc.id) ? tc.id : undefined)
+
+/** what a change is, for runs to join under it: its kind, author, time, the insertion it deletes, the file's id */
+const trackKey = (tc: TrackMark, ids: TrackIds): string =>
+  JSON.stringify([tc.k, tc.author, tc.date, !!tc.mv, ownTrackId(tc, ids), tc.ins ? [tc.ins.k, tc.ins.author, tc.ins.date, !!tc.ins.mv, ownTrackId(tc.ins, ids)] : null])
+
+/**
+ * The tracked changes written with a placeholder id numbered in the order they stand in `xml`, from `base` (above the
+ * file's own ids): the same document is numbered the same, however its paragraphs came to be written.
+ */
+export function numberChanges(xml: string, base: number): string {
+  let n = base
+  return xml.replace(new RegExp(`(\\s(?:\\w+:)?id=")${TRACK_SLOT}\\d+"`, 'g'), (_, head: string) => `${head}${n++}"`)
 }
 
 /** the tracked-change ids written in one paragraph; `keep`: the paragraph is the file's own (a copy gets fresh ids) */
@@ -745,6 +773,16 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
 
   const map: GenRun[] = []
   let body = ''
+  /**
+   * The text run written last, while nothing has been written after it. A text run that would be written with the
+   * same properties joins it when nothing comes between them: no mark, link, wrapper or page break. Then the XML is
+   * that of the text and its look, not of how the model happens to cut it. Two runs that write alike can differ in
+   * what is not written: the look shown, which source run they came from. So a run typed here and the same text
+   * received from a peer were written as two runs on one copy and one on another.
+   */
+  let lastText: { start: number; end: number; text: string; key: string; head: string; tail: string; content: (text: string) => string } | undefined
+  /** the new pictures written so far: each one's id until the save numbers it (see `DRAWING_SLOT`) */
+  let pictures = 0
   let openLink: string | undefined
   // the w:hyperlink of the file the open link was written from (its attributes were carried along)
   let openLinkNode: RNode | undefined
@@ -832,18 +870,18 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
           const y = run.sym
           if (y && typeof y.char === 'string' && /^[0-9A-Fa-f]{1,4}$/.test(y.char) && (y.font === undefined || typeof y.font === 'string')) {
             const xml = runXml(baseRPr(undefined), `<${W}sym${y.font ? ` ${W}font="${escAttr(y.font)}"` : ''} ${W}char="${y.char.toUpperCase()}"/>`)
-            body += run.tc ? trackXml(doc, W, run.tc, xml, ids) : xml
+            body += run.tc ? trackXml(W, run.tc, xml, ids) : xml
             map.push({ cm: run.cm })
           }
         } else if (run.obj === 'image') {
-          body += imageRunXml(W, run.rid, run.w, run.h, run.name, run.alt)
+          body += imageRunXml(W, run.rid, run.w, run.h, `${DRAWING_SLOT}${spec.pid}.${pictures++}`, run.name, run.alt)
           map.push({ cm: run.cm })
         } else if (run.obj === 'math') {
           // (from the clipboard or a peer: checked)
           const m = run.math
           if (m && typeof m.tex === 'string' && (m.delim === '$' || m.delim === '$$')) {
             const xml = mathOmml({ tex: m.tex, delim: m.delim }, W, true)
-            body += run.tc ? trackXml(doc, W, run.tc, xml, ids) : xml
+            body += run.tc ? trackXml(W, run.tc, xml, ids) : xml
             map.push({ cm: run.cm })
           }
         } else {
@@ -865,8 +903,8 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
                   setAttr(n, m ? `${m[1]}:embed` : 'r:embed', run.rid)
                 }
               })
-              body += run.tc ? trackXml(doc, W, run.tc, serialize(r), ids) : serialize(r)
-            } else body += run.tc ? trackXml(doc, W, run.tc, serialize(src), ids) : serialize(src)
+              body += run.tc ? trackXml(W, run.tc, serialize(r), ids) : serialize(r)
+            } else body += run.tc ? trackXml(W, run.tc, serialize(src), ids) : serialize(src)
             map.push({ src: run.src, cm: run.cm })
           }
         }
@@ -895,8 +933,25 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
       if (run.set && Object.keys(run.set).length) applyRunSet((rPr ??= el(W + 'rPr')), run.set, W)
       if (!run.text) continue
       openMarks(run)
-      body += run.tc ? trackXml(doc, W, run.tc, runXml(rPr, run.tc.k === 'del' ? delTextXml(run.text, W) : textContentXml(run.text, W)), ids) : runXml(rPr, textContentXml(run.text, W))
-      map.push({ src: run.src, d: run.set, cm: run.cm })
+      const props = rPr && rPr.c.length ? serialize(rPr) : ''
+      // (a tracked change too: text of one change, written alike, is one run of one change element). Runs that differ
+      // in the comment threads covering them stay two: the one written is converted back with what the first of them
+      // holds (`map`), and the second would lose its threads in the editor's model, on the copy that converts it.
+      const key = props + '\u0000' + (run.tc ? trackKey(run.tc, ids) : '') + '\u0000' + (run.cm?.length ? JSON.stringify(run.cm) : '')
+      if (lastText && lastText.end === body.length && lastText.key === key) {
+        // written the same way as the text run just before it, with nothing between them: one run (see `lastText`)
+        lastText.text += run.text
+        body = body.slice(0, lastText.start) + lastText.head + `<${W}r>${props}${lastText.content(lastText.text)}</${W}r>` + lastText.tail
+        lastText.end = body.length
+      } else {
+        const start = body.length
+        const content = (text: string) => (run.tc?.k === 'del' ? delTextXml(text, W) : textContentXml(text, W))
+        // (the change element around the run, if any: its id is the one this run's change gets)
+        const [head, tail] = run.tc ? trackXml(W, run.tc, '\u0002', ids).split('\u0002') : ['', '']
+        body += head + runXml(rPr, content(run.text)) + tail
+        map.push({ src: run.src, d: run.set, cm: run.cm })
+        lastText = { start, end: body.length, text: run.text, key, head, tail, content }
+      }
       closeMarks(run)
     }
   })
@@ -914,11 +969,153 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   return { xml: `<${pq}${attrs}>${ppr}${starts}${body}${ends}</${pq}>`, map }
 }
 
-/** the XML a paragraph is written as: its source untouched when nothing changed, else generated */
-async function paraXml(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[] }> {
-  const orig = spec.pristine && spec.pid === spec.from ? origPara(doc, spec.pid) : undefined
-  if (!orig) return genParagraph(doc, spec)
-  return { xml: serialize(orig), map: collectRunsRaw(orig).map((_, k) => ({ src: [spec.pid, k] as SrcRef })) }
+/**
+ * What a paragraph is written as now: generated XML, or none (`read`) when its content is the file's paragraph as
+ * read, by whatever edits it came back to it. Such a paragraph's XML is worked out when the document is saved (see
+ * `bodyXml`), from the document as it stands then: the file's own XML, or, where a comment range it is part of
+ * changed elsewhere, XML generated from it as read. So what a paragraph is written as depends on what the document
+ * holds, never on the edits that led there (text typed and deleted, a format set and taken back, by one person or
+ * another; a collaborator's undo arrives as an edit, `pristine` tells it apart only by history).
+ * `xml` / `map` are what the paragraph converts from: the XML generated from it (the model as the editor has it,
+ * what is not written included), the file's own when it was not edited (`file`: its comment marks are read).
+ */
+async function paraXml(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[]; read: boolean; file: boolean }> {
+  const orig = origPara(doc, spec.pid)
+  if (orig && spec.pristine) return { xml: serialize(orig), map: srcMap(spec.pid, orig), read: true, file: true }
+  const gen = await genParagraph(doc, spec)
+  return { ...gen, read: !!orig && gen.xml === (await writtenAsRead(doc, spec.pid)), file: false }
+}
+
+/** the runs of a paragraph of the file, each its own source */
+const srcMap = (pid: number, orig: RNode): GenRun[] => collectRunsRaw(orig).map((_, k) => ({ src: [pid, k] as SrcRef }))
+
+/** per document: a paragraph of the file, written from its own model as read (that never changes: it is cached) */
+const asReadXml = new WeakMap<DocxDocument, Map<number, string>>()
+
+async function writtenAsRead(doc: DocxDocument, pid: number): Promise<string> {
+  let byPid = asReadXml.get(doc)
+  if (!byPid) asReadXml.set(doc, (byPid = new Map()))
+  const known = byPid.get(pid)
+  if (known !== undefined) return known
+  const orig = origPara(doc, pid)!
+  const parts = doc.reconvert(pid, serialize(orig), srcMap(pid, orig), doc.info.get(pid)?.layer, undefined, true).blocks.filter((b): b is Paragraph => b.t === 'p')
+  const xml = parts.length ? (await genParagraph(doc, { ...paraSpec(parts), pristine: false })).xml : ''
+  byPid.set(pid, xml)
+  return xml
+}
+
+/** a paragraph's place in a table the editor regenerated: its XML is put there at the save (see `paraXml`) */
+const slot = (pid: number) => `\u0001${pid}\u0001`
+const SLOT_RE = /\u0001(\d+)\u0001/g
+
+/** a paragraph converted, its XML kept as `paraXml` says */
+function keepPara(doc: DocxDocument, pid: number, x: { xml: string; read: boolean }) {
+  if (x.read) doc.genXml.delete(pid)
+  else doc.genXml.set(pid, x.xml)
+}
+
+/** the comment threads generated XML marks (it marks every thread whose text it holds, start and end) */
+const markedIn = (xml: string): Set<string> => new Set([...xml.matchAll(/<(?:\w+:)?commentRangeStart\b[^>]*?\s(?:\w+:)?id="cm:([^"]*)"/g)].map((m) => m[1]))
+
+/**
+ * The paragraphs of the body as they stand, in order: a table the editor regenerated by the paragraphs in its cells.
+ * Those of the file that no edit reached included.
+ */
+function bodyOrder(doc: DocxDocument): number[] {
+  const out: number[] = []
+  const touched = new Set<number>()
+  for (const key of doc.groups.keys()) touched.add(Number(key.split(':')[0]))
+  for (let i = 0; i < doc.items.length; i++) {
+    if (doc.itemXml.has(i)) {
+      if (doc.itemXml.get(i)) out.push(...(doc.itemTables.get(i) ?? []))
+      continue
+    }
+    const pids = doc.itemParas.get(i) ?? []
+    for (let o = 0; o < pids.length; o++) {
+      const g = touched.has(i) ? doc.groups.get(`${i}:${o}`) : undefined
+      if (!g) {
+        if (pids[o] !== undefined) out.push(pids[o])
+        continue
+      }
+      for (const x of g) out.push(...(doc.newTables.get(x) ?? [x]))
+    }
+  }
+  return out
+}
+
+/**
+ * The paragraphs whose content is the file's as read (see `paraXml`) that are written from that content, generated,
+ * rather than as the file's XML: those a comment range needs to mark their part of it.
+ *
+ * The file's XML of a paragraph holds the file's marks of the ranges it is part of. A thread none of whose paragraphs
+ * changed (all there, all as read) keeps them all, as the file had them. One whose paragraphs changed is marked anew:
+ * a generated paragraph marks its own part of every range (start and end), and saving keeps a thread's first start
+ * and last end (`fixCommentMarks`). Its range is then whole when its first start comes no later than its first text
+ * and its last end no earlier than its last text; else the paragraph of that text marks its part, and so on until
+ * every range is whole. A thread left with no text loses its marks (and leaves the file). All of it is worked out
+ * from the document as it stands: the same document is written the same, whatever edits made it.
+ */
+async function remarked(doc: DocxDocument, order: number[]): Promise<Set<number>> {
+  const out = new Set<number>()
+  type Cm = { text: ReadonlySet<string>; start: ReadonlySet<string>; end: ReadonlySet<string> }
+  // a generated paragraph marks its own part of every thread it holds text of
+  const own = (ids: Set<string>): Cm => ({ text: ids, start: ids, end: ids })
+  /** the threads each paragraph holds text of, starts and ends the range of, as written now (none: left out) */
+  const cms = new Map<number, Cm>()
+  for (const pid of order) {
+    const xml = doc.genXml.get(pid)
+    if (xml !== undefined) {
+      if (xml.includes('commentRangeStart')) cms.set(pid, own(markedIn(xml)))
+      continue
+    }
+    const f = doc.cmFile.get(pid)
+    if (f && (f.text || f.start || f.end)) cms.set(pid, { text: new Set(f.text), start: new Set(f.start), end: new Set(f.end) })
+  }
+  if (!cms.size) return out
+  const at = new Map(order.map((pid, i) => [pid, i]))
+  const asRead = (pid: number) => !doc.genXml.has(pid) && !out.has(pid)
+  for (let changed = true; changed; ) {
+    changed = false
+    const holders = new Map<string, number[]>()
+    for (const pid of order) {
+      const c = cms.get(pid)
+      if (!c) continue
+      for (const id of new Set([...c.text, ...c.start, ...c.end])) {
+        let list = holders.get(id)
+        if (!list) holders.set(id, (list = []))
+        list.push(pid)
+      }
+    }
+    // (worked out from the paragraphs as they are written at the start of this round: the order threads are looked at in does not matter)
+    const remark = new Set<number>()
+    for (const [id, list] of holders) {
+      // untouched: every paragraph of the file it has to do with is there as read, no other one has it
+      if (list.every(asRead) && (doc.cmParas.get(id) ?? []).every((pid) => at.has(pid) && asRead(pid))) continue
+      const text = list.filter((pid) => cms.get(pid)!.text.has(id))
+      if (!text.length) {
+        // no text left: its marks go too
+        for (const pid of list) remark.add(pid)
+        continue
+      }
+      let firstStart = Infinity
+      let lastEnd = -Infinity
+      for (const pid of list) {
+        if (cms.get(pid)!.start.has(id)) firstStart = Math.min(firstStart, at.get(pid)!)
+        if (cms.get(pid)!.end.has(id)) lastEnd = Math.max(lastEnd, at.get(pid)!)
+      }
+      if (firstStart > at.get(text[0])!) remark.add(text[0])
+      if (lastEnd < at.get(text[text.length - 1])!) remark.add(text[text.length - 1])
+    }
+    for (const pid of remark) {
+      if (!asRead(pid)) continue
+      out.add(pid)
+      const ids = markedIn(await writtenAsRead(doc, pid))
+      if (ids.size) cms.set(pid, own(ids))
+      else cms.delete(pid)
+      changed = true
+    }
+  }
+  return out
 }
 
 /**
@@ -930,8 +1127,8 @@ export async function convertParas(doc: DocxDocument, specs: ParaSpec[], bare = 
   if (!doc.ready) throw new Error('Document is still loading')
   const out: Block[][] = []
   for (const spec of specs) {
-    const { xml, map } = await paraXml(doc, spec)
-    const blocks = doc.reconvert(spec.pid, xml, map, bare ? undefined : doc.info.get(spec.from)?.layer).blocks
+    const { xml, map, file } = await paraXml(doc, spec)
+    const blocks = doc.reconvert(spec.pid, xml, map, bare ? undefined : doc.info.get(spec.from)?.layer, undefined, file).blocks
     const paras = blocks.filter((b): b is Paragraph => b.t === 'p')
     // numbering is the document's: the marker keeps its text, and takes the look the paragraph gives it now
     const look = paras[0]?.marker?.s
@@ -1006,9 +1203,9 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
   for (const spec of op.list) {
     const tplInfo = doc.info.get(spec.from) ?? anchor
     const prev = doc.info.get(spec.pid)
-    const { xml, map } = await paraXml(doc, spec)
-    doc.genXml.set(spec.pid, xml)
-    const { blocks: bl, rec } = doc.reconvert(spec.pid, xml, map, tplInfo.layer, prev?.marker)
+    const x = await paraXml(doc, spec)
+    keepPara(doc, spec.pid, x)
+    const { blocks: bl, rec } = doc.reconvert(spec.pid, x.xml, x.map, tplInfo.layer, prev?.marker, x.file)
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst })
     if (op.want) blocks[spec.pid] = bl
   }
@@ -1035,12 +1232,38 @@ function editResult(doc: DocxDocument, blocks: Record<number, Block[]>, listy: b
   return { blocks, markers }
 }
 
-let drawingId = 7000
+/**
+ * The id a new picture is written with until the save numbers it (`numberDrawings`): its paragraph and its place there,
+ * not how many pictures were written before it (a counter gave a picture another id each time its paragraph was
+ * written again, and another on each copy of the document).
+ */
+const DRAWING_SLOT = 'dp:'
 
-function imageRunXml(W: string, rid: string, w: number, h: number, name = 'Picture', alt?: string): string {
+/**
+ * The pictures written with a placeholder id (see `DRAWING_SLOT`) numbered in the order they stand in `xml`, after the
+ * ids the file's own drawings have: the same document is numbered the same, however its paragraphs came to be written.
+ */
+function numberDrawings(xml: string, base: number): string {
+  if (!xml.includes(`"${DRAWING_SLOT}`) && !xml.includes(` ${DRAWING_SLOT}`)) return xml
+  const given = new Map<string, number>()
+  let n = base
+  return xml.replace(new RegExp(`${DRAWING_SLOT}(\\d+\\.\\d+)`, 'g'), (_, key: string) => {
+    let id = given.get(key)
+    if (id === undefined) given.set(key, (id = n++))
+    return String(id)
+  })
+}
+
+/** the first id after those of the drawings of the body as the file has it (7001 at least, as the editor always wrote) */
+function drawingBase(doc: DocxDocument): number {
+  let max = 7000
+  for (const item of doc.items) for (const m of item.matchAll(/<(?:\w+:)?docPr\b[^>]*?\sid="(\d{1,9})"/g)) max = Math.max(max, Number(m[1]))
+  return max + 1
+}
+
+function imageRunXml(W: string, rid: string, w: number, h: number, id: string, name = 'Picture', alt?: string): string {
   const cx = Math.round(w * 12700)
   const cy = Math.round(h * 12700)
-  const id = ++drawingId
   const A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
   const PIC = 'http://schemas.openxmlformats.org/drawingml/2006/picture'
   const WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'
@@ -1063,7 +1286,7 @@ const IMG_TYPES: Record<string, string> = dict({ png: 'image/png', jpg: 'image/j
 export async function addImage(doc: DocxDocument, bytes: Uint8Array, ext: string): Promise<{ rid: string; path: string }> {
   ext = ext.toLowerCase().replace('jpeg', 'jpg')
   if (!IMG_TYPES[ext]) throw new Error(`Unsupported image type .${ext}`)
-  const path = doc.pkg.freeName('word/media', 'image', ext)
+  const path = doc.pkg.contentName('word/media', 'image', bytes, ext)
   doc.pkg.setPart(path, bytes)
   await doc.pkg.ensureDefaultType(ext, IMG_TYPES[ext])
   const rid = await doc.pkg.addRel(doc.mainPath, IMAGE_REL, path)
@@ -1138,10 +1361,11 @@ function rawTables(tc: RNode | undefined): RNode[] {
 }
 
 /**
- * Regenerates a whole table from the editor model, reusing original row/cell properties. `paras` receives the XML each
- * paragraph of the cells is written as, in document order.
+ * Regenerates a whole table from the editor model, reusing original row/cell properties. Each paragraph of its cells
+ * has its place in it (`slot`): the XML it is written as is put there at the save. `paras` receives them, as
+ * `paraXml` gives them, in document order.
  */
-export async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaSpec; xml: string; map: GenRun[] }[] = []): Promise<string> {
+async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean }[]): Promise<string> {
   let orig: RNode | undefined
   if (spec.item !== undefined) {
     const nodes = parseRaw(doc.items[spec.item] ?? '')
@@ -1222,7 +1446,8 @@ export async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec
       for (const [k, p] of cell.paras.entries()) {
         const x = await paraXml(doc, p)
         paras.push({ spec: p, ...x })
-        content += kept(k) + x.xml
+        keepPara(doc, p.pid, x)
+        content += kept(k) + slot(p.pid)
       }
       const after = kept(cell.paras.length, true)
       // (a cell ends with a paragraph: Word does not open a file where one ends with a table)
@@ -1243,7 +1468,7 @@ export async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec
 export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditResult> {
   if (!doc.ready) throw new Error('Document is still loading')
   doc.markEdited()
-  const paras: { spec: ParaSpec; xml: string; map: GenRun[] }[] = []
+  const paras: { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean }[] = []
   const xml = op.spec ? await genTable(doc, op.spec, paras) : ''
   const pids = paras.map((p) => p.spec.pid)
   // the paragraphs it held: a list among them numbered the lists after it
@@ -1273,11 +1498,11 @@ export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditRe
   }
   const want = new Set(op.want)
   const blocks: Record<number, Block[]> = {}
-  for (const { spec, xml, map } of paras) {
+  for (const { spec, xml, map, file } of paras) {
     const prev = doc.info.get(spec.pid)
     const tpl = doc.info.get(spec.from) ?? prev
     if (!tpl || (prev?.xml === xml && !want.has(spec.pid))) continue
-    const { blocks: bl, rec } = doc.reconvert(spec.pid, xml, map, tpl.layer, prev?.marker)
+    const { blocks: bl, rec } = doc.reconvert(spec.pid, xml, map, tpl.layer, prev?.marker, file)
     // (never an edit's anchor: the place kept is only there to have one)
     const { item, ord } = prev ?? tpl
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst, xml })
@@ -1518,45 +1743,82 @@ function applyHF(sect: RNode, doc: DocxDocument) {
   if (doc.titlePgSet !== undefined) setOrdered(sect, doc.titlePgSet ? el(W + 'titlePg') : undefined, 'titlePg', SECT_ORDER)
 }
 
-export async function saveDocx(doc: DocxDocument): Promise<Blob> {
-  if (!doc.ready) throw new Error('Document is still loading')
-  const comments = doc.comments
-  let body: string | undefined
-  if (doc.groups.size || doc.itemXml.size) {
-    const touched = new Set<number>()
-    for (const key of doc.groups.keys()) touched.add(Number(key.split(':')[0]))
-    const out: string[] = [doc.prefix]
-    for (let i = 0; i < doc.items.length; i++) {
-      const whole = doc.itemXml.get(i)
-      if (whole !== undefined) {
-        // keep whitespace that followed the item
-        out.push(whole + (/\s*$/.exec(doc.items[i])?.[0] ?? ''))
-        continue
-      }
-      if (!touched.has(i)) {
-        out.push(doc.items[i])
-        continue
-      }
-      const nodes = parseRaw(doc.items[i])
-      const paras = collectParasRaw(nodes)
-      for (let o = 0; o < paras.length; o++) {
-        const g = doc.groups.get(`${i}:${o}`)
-        if (!g) continue
-        const loc = paras[o]
-        loc.list[loc.index] = g.map((pid) => doc.genXml.get(pid) ?? (origPara(doc, pid) ? serialize(origPara(doc, pid)!) : '')).join('')
-      }
-      out.push(serialize(nodes))
-    }
-    out.push(doc.suffix)
-    body = out.join('')
+/**
+ * The main part's XML with the body as the editor left it (undefined: it changed nothing). Every paragraph is written
+ * as the document holds it now (see `paraXml`, `remarked`): the same document is written the same, whatever edits
+ * made it, on whichever copy.
+ */
+async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
+  if (!doc.groups.size && !doc.itemXml.size) return undefined
+  const regen = await remarked(doc, bodyOrder(doc))
+  const written = async (pid: number): Promise<string> => {
+    const xml = doc.genXml.get(pid)
+    // (a new table: the paragraphs of its cells go in their places)
+    if (xml !== undefined) return fill(xml)
+    if (regen.has(pid)) return writtenAsRead(doc, pid)
+    const orig = origPara(doc, pid)
+    return orig ? serialize(orig) : ''
   }
+  const fill = async (xml: string): Promise<string> => {
+    if (!xml.includes('\u0001')) return xml
+    const parts = xml.split(SLOT_RE)
+    // (split keeps the ids caught: every other part)
+    for (let k = 1; k < parts.length; k += 2) parts[k] = await written(Number(parts[k]))
+    return parts.join('')
+  }
+  const touched = new Set<number>()
+  for (const key of doc.groups.keys()) touched.add(Number(key.split(':')[0]))
+  for (const pid of regen) {
+    const at = doc.origLoc.get(pid)
+    if (at) touched.add(at.item)
+  }
+  const out: string[] = [doc.prefix]
+  for (let i = 0; i < doc.items.length; i++) {
+    const whole = doc.itemXml.get(i)
+    if (whole !== undefined) {
+      // keep whitespace that followed the item
+      out.push((await fill(whole)) + (/\s*$/.exec(doc.items[i])?.[0] ?? ''))
+      continue
+    }
+    if (!touched.has(i)) {
+      out.push(doc.items[i])
+      continue
+    }
+    const nodes = parseRaw(doc.items[i])
+    const paras = collectParasRaw(nodes)
+    for (let o = 0; o < paras.length; o++) {
+      const own = doc.ordPid.get(`${i}:${o}`)
+      const g = doc.groups.get(`${i}:${o}`) ?? (own !== undefined && regen.has(own) ? [own] : undefined)
+      if (!g) continue
+      const loc = paras[o]
+      const xml: string[] = []
+      for (const pid of g) xml.push(await written(pid))
+      loc.list[loc.index] = xml.join('')
+    }
+    out.push(serialize(nodes))
+  }
+  out.push(doc.suffix)
+  return numberDrawings(numberChanges(out.join(''), doc.nextTrackId), drawingBase(doc))
+}
+
+/**
+ * What a save writes of the document itself, worked out from the document and written nowhere: the main part's XML
+ * (undefined: the file's, which no edit reached) and the comment parts (undefined: as they are). The save puts them
+ * in the package (`saveDocx`); the document's fingerprint is made of them (`docxDigest`).
+ */
+async function savedParts(doc: DocxDocument): Promise<{ body?: string; comments?: DocxCommentFile[] }> {
+  const comments = doc.comments
+  let body = await bodyXml(doc)
+  let files: DocxCommentFile[] | undefined
   // comments: one range per thread in the body, then the comment parts when they changed
   if (body !== undefined || comments.dirty) {
     const num = commentNumbering(comments)
-    const fixed = fixCommentMarks(body ?? (await doc.pkg.text(doc.mainPath)), comments, num)
+    // (the body as the file has it when no edit reached it: never the one a previous save left in the package, whose
+    // new comments were numbered for that save's document)
+    const fixed = fixCommentMarks(body ?? doc.prefix + doc.items.join('') + doc.suffix, comments, num)
     body = fixed.xml
     const lost = [...comments.inBody].some((id) => !fixed.found.has(id))
-    if (comments.dirty || lost) await writeDocxComments(doc.pkg, doc.mainPath, comments, num, fixed.found)
+    if (comments.dirty || lost) files = docxCommentFiles(comments, num, fixed.found)
   }
   // section properties are rebuilt from the file as opened on every save: the package's main part may hold a
   // previous save's, and a change undone since must not stay in it
@@ -1571,6 +1833,30 @@ export async function saveDocx(doc: DocxDocument): Promise<Blob> {
   }
   // an equation made from TeX (pasted): its TeX attributes are in a namespace Word must be told to ignore
   if (body?.includes(' oe:tex=')) body = withMathNs(body)
+  return { body, comments: files }
+}
+
+/**
+ * A fingerprint (32 hex digits) of the document: of the file a save would write, worked out on a copy of the package
+ * (nothing is written). A save is a function of the document (see `paraXml`, `bodyXml`, `numberChanges`, the ids of
+ * relationships, the names of pictures): two copies that hold the same document have the same fingerprint, whatever
+ * edits made it and whatever they saved before; copies that differ in anything the file would hold do not.
+ */
+export async function docxDigest(doc: DocxDocument): Promise<string> {
+  if (!doc.ready) throw new Error('Document is still loading')
+  const { body, comments } = await savedParts(doc)
+  const pkg = doc.pkg.fork()
+  if (comments) await writeDocxComments(pkg, doc.mainPath, doc.comments, comments)
+  if (body !== undefined) pkg.setPart(doc.mainPath, body)
+  const keys = await pkg.partKeys()
+  const list = [...keys].map(([p, k]) => `${p.toLowerCase()}\u0000${k}`).sort()
+  return hexOf(hash128(list.join('\n')), 32)
+}
+
+export async function saveDocx(doc: DocxDocument): Promise<Blob> {
+  if (!doc.ready) throw new Error('Document is still loading')
+  const { body, comments } = await savedParts(doc)
+  if (comments) await writeDocxComments(doc.pkg, doc.mainPath, doc.comments, comments)
   if (body !== undefined) doc.pkg.setPart(doc.mainPath, body)
   return doc.pkg.save(DOCX_MIME)
 }

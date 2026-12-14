@@ -255,7 +255,7 @@ export async function addSlideImage(pres: PptxPresentation, index: number, bytes
 export async function addImagePart(pres: PptxPresentation, bytes: Uint8Array, ext: string): Promise<string> {
   ext = ext.toLowerCase().replace('jpeg', 'jpg')
   if (!IMG_TYPES[ext]) throw new Error(`Unsupported image type .${ext}`)
-  const path = pres.pkg.freeName('ppt/media', 'image', ext)
+  const path = pres.pkg.contentName('ppt/media', 'image', bytes, ext)
   pres.pkg.setPart(path, bytes)
   await pres.pkg.ensureDefaultType(ext, IMG_TYPES[ext])
   return path

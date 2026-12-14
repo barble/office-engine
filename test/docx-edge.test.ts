@@ -104,7 +104,7 @@ describe('several sections', () => {
     expect(sects.length).toBe(2)
     for (const s of sects) {
       expect(s).toContain('w:left="720"')
-      expect(s).toMatch(/<w:footerReference w:type="first" r:id="rId\d+"\/>/)
+      expect(s).toMatch(/<w:footerReference w:type="first" r:id="R[0-9a-f]{16}"\/>/)
     }
   })
 })

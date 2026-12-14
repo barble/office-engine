@@ -1,6 +1,7 @@
-import { el, getAttr, isNode, kidsOf, parseRaw, rootEl, serialize, setAttr } from './raw'
+import { el, getAttr, isNode, kidsOf, local, parseRaw, rootEl, serialize, setAttr, type RNode } from './raw'
+import { hash128, hash128Bytes, hexOf } from './hash'
 import { normalize, ZipArchive } from './zip'
-import { rebuildZip, type PartData } from './zipwrite'
+import { crc32, rebuildZip, type PartData } from './zipwrite'
 import { decodeXml, kids, parseXml, utf8Declaration, type XEl } from './xml'
 import { dict } from './dict'
 
@@ -85,10 +86,47 @@ export function relsPathFor(part: string): string {
   return (d ? d + '/' : '') + '_rels/' + f + '.rels'
 }
 
+/** a key compared without case (part names, extensions are; relationship ids compare the same either way here) */
+const keyOf = (k: string) => k.toLowerCase()
+
+/** the id of a new relationship: made from its type, target and mode (`k`: the next one, when that one is taken) */
+function relId(type: string, target: string, external: boolean, k: number): string {
+  // 'R' and 16 hex digits, as the Open XML SDK names the relationships it adds (an xsd:ID: it starts with a letter)
+  return 'R' + hexOf(hash128(`${type}\n${target}\n${external ? 'External' : 'Internal'}${k ? `\n${k}` : ''}`), 16)
+}
+
+/**
+ * Puts the `tag` children of `root` in an order made of which there are, not of the order they were added in: those
+ * the file has (`orig`: their keys and places in it) where the file has them, those added after them (`before`: in
+ * front of them), by key. The other children (white space between elements) keep their places.
+ */
+function settleOrder(root: RNode, tag: string, key: (n: RNode) => string, orig: Map<string, number>, added: 'before' | 'after') {
+  const slots: number[] = []
+  const nodes: RNode[] = []
+  root.c.forEach((c, i) => {
+    if (isNode(c) && local(c.q) === tag) {
+      slots.push(i)
+      nodes.push(c)
+    }
+  })
+  const filed = nodes.filter((n) => orig.has(keyOf(key(n)))).sort((a, b) => orig.get(keyOf(key(a)))! - orig.get(keyOf(key(b)))!)
+  const fresh = nodes.filter((n) => !orig.has(keyOf(key(n)))).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0))
+  const order = added === 'after' ? [...filed, ...fresh] : [...fresh, ...filed]
+  slots.forEach((at, i) => (root.c[at] = order[i]))
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
 export class OpcPackage {
   private relsCache = new Map<string, Promise<Rels>>()
   private xmlCache = new Map<string, Promise<XEl | undefined>>()
   private contentTypes?: Promise<Map<string, string>>
+  /** see `originalKeys` */
+  private origKeys = new Map<string, Promise<Map<string, number>>>()
   /** edited parts: normalized path → { path, data } (data null = deleted) */
   private changes = new Map<string, { path: string; data: PartData | null }>()
 
@@ -98,6 +136,40 @@ export class OpcPackage {
     const ch = this.changes.get(normalize(path))
     if (ch) return ch.data !== null
     return this.zip.has(path)
+  }
+
+  /**
+   * A copy of the package as it is now, sharing its archive: what is changed in one is not in the other. For what a
+   * save would write, worked out without writing it (a document's fingerprint).
+   */
+  fork(): OpcPackage {
+    const f = new OpcPackage(this.zip)
+    for (const [k, v] of this.changes) f.changes.set(k, v)
+    // (the keys of the parts as the file has them: the same archive)
+    f.origKeys = this.origKeys
+    return f
+  }
+
+  /**
+   * Every part of the package, by path, with a key of what it holds as a save writes it: CRC-32 and size (of a part
+   * as read, the archive's; nothing is read). Two packages with the same keys hold the same parts, as far as a
+   * fingerprint tells.
+   */
+  async partKeys(): Promise<Map<string, string>> {
+    const out = new Map<string, string>()
+    for (const p of this.paths()) {
+      const ch = this.changes.get(normalize(p))
+      if (!ch?.data) {
+        const e = this.zip.get(p)
+        if (e) out.set(p, `${e.crc.toString(16)}.${e.size}`)
+        continue
+      }
+      const d = ch.data
+      // (as the save writes it: text with its declaration, in UTF-8)
+      const bytes = typeof d === 'string' ? new TextEncoder().encode(utf8Declaration(d)) : d instanceof Uint8Array ? d : new Uint8Array(await new Response(d()).arrayBuffer())
+      out.set(p, `${crc32(bytes).toString(16)}.${bytes.length}`)
+    }
+    return out
   }
 
   get dirty(): boolean {
@@ -191,21 +263,55 @@ export class OpcPackage {
     return rebuildZip(this.zip, m, type)
   }
 
-  /** Adds a relationship from `part` to `target` (absolute part path); returns its id. */
+  /**
+   * The relationship from `part` to `target` (absolute part path, or a URL when `external`): the one it has (the same
+   * type, target and mode), or a new one; returns its id. A new relationship's id is made from what it is (`relId`),
+   * and the relationships of the part stand in an order that does not depend on the order they were added in (see
+   * `settleOrder`): two copies of a document that got the same relationships in another order (collaborators each
+   * adding a link, a picture) write the same part.
+   */
   async addRel(part: string, type: string, target: string, external = false): Promise<string> {
     const rp = relsPathFor(part)
     const nodes = this.has(rp)
       ? parseRaw(await this.text(rp))
       : parseRaw('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>')
     const root = rootEl(nodes)!
-    const ids = new Set(kidsOf(root, 'Relationship').map((r) => getAttr(r, 'Id')))
-    let n = ids.size + 1
-    while (ids.has(`rId${n}`)) n++
-    const id = `rId${n}`
-    root.c.push(el('Relationship', external ? { Id: id, Type: type, Target: target, TargetMode: 'External' } : { Id: id, Type: type, Target: relativeTarget(dirOf(part), target) }))
+    const to = external ? target : relativeTarget(dirOf(part), target)
+    const rels = kidsOf(root, 'Relationship')
+    const same = rels.find((r) => getAttr(r, 'Type') === type && getAttr(r, 'Target') === to && (getAttr(r, 'TargetMode') === 'External') === external)
+    if (same) return getAttr(same, 'Id')!
+    const ids = new Set(rels.map((r) => getAttr(r, 'Id')))
+    let id = relId(type, to, external, 0)
+    // (another relationship with this id: never met, 64 bits; the next id made from it)
+    for (let k = 1; ids.has(id); k++) id = relId(type, to, external, k)
+    root.c.push(el('Relationship', external ? { Id: id, Type: type, Target: to, TargetMode: 'External' } : { Id: id, Type: type, Target: to }))
     root.self = false
+    settleOrder(root, 'Relationship', (r) => getAttr(r, 'Id') ?? '', await this.originalKeys(rp, 'Relationship', 'Id'), 'after')
     this.setPart(rp, serialize(nodes))
     return id
+  }
+
+  /**
+   * The keys (attribute `attr` of the `tag` elements) of a part as the file has it, by their place in it: those of an
+   * XML part the editing added to stand after them (see `settleOrder`). Empty for a part the file does not have.
+   */
+  private async originalKeys(path: string, tag: string, attr: string): Promise<Map<string, number>> {
+    const key = `${normalize(path)}\n${tag}`
+    let known = this.origKeys.get(key)
+    if (!known) {
+      known = (async () => {
+        const out = new Map<string, number>()
+        if (!this.zip.has(path)) return out
+        const root = rootEl(parseRaw(await this.zip.text(path)))
+        kidsOf(root, tag).forEach((n, i) => {
+          const k = keyOf(getAttr(n, attr) ?? '')
+          if (!out.has(k)) out.set(k, i)
+        })
+        return out
+      })()
+      this.origKeys.set(key, known)
+    }
+    return known
   }
 
   /** removes the relationships of `part` with the ids `ids` */
@@ -423,7 +529,22 @@ export class OpcPackage {
     const root = rootEl(nodes)!
     if (kidsOf(root, 'Default').some((d) => getAttr(d, 'Extension')?.toLowerCase() === ext.toLowerCase())) return
     root.c.unshift(el('Default', { Extension: ext, ContentType: contentType }))
+    settleOrder(root, 'Default', (d) => getAttr(d, 'Extension') ?? '', await this.originalKeys(ct, 'Default', 'Extension'), 'before')
     this.setPart(ct, serialize(nodes))
+  }
+
+  /**
+   * The name of a part holding `bytes`, made from them: `word/media/image-1f0c….png`. The same picture gets the same
+   * name on every copy of the document, whatever the order pictures were added in, and one part however many times
+   * it is added. (A part of that name holding other bytes: never met, 64 bits; the next name made from it.)
+   */
+  contentName(dir: string, base: string, bytes: Uint8Array, ext: string): string {
+    const h = hash128Bytes(bytes)
+    for (let k = 0; ; k++) {
+      const p = `${dir}/${base}-${hexOf(k ? hash128(`${hexOf(h, 32)}#${k}`) : h, 16)}.${ext}`
+      const had = this.changed(p)
+      if (!this.has(p) || (had instanceof Uint8Array && sameBytes(had, bytes))) return p
+    }
   }
 
   /** Free part name like `word/media/image7.png`. */
@@ -442,6 +563,7 @@ export class OpcPackage {
     const pn = '/' + partName.replace(/^\/+/, '')
     root.c = root.c.filter((c) => !(isNode(c) && getAttr(c, 'PartName')?.toLowerCase() === pn.toLowerCase()))
     if (contentType) root.c.push(el('Override', { PartName: pn, ContentType: contentType }))
+    settleOrder(root, 'Override', (o) => getAttr(o, 'PartName') ?? '', await this.originalKeys(ct, 'Override', 'PartName'), 'after')
     this.setPart(ct, serialize(nodes))
   }
 

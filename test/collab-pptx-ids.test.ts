@@ -250,13 +250,14 @@ describe('collab pptx: pictures', () => {
     const one = PNG
     const two = new Uint8Array([...PNG, 1])
     const other = new Uint8Array([...PNG, 2])
-    // B gives slide 0 an image at the same time, and gets to the hub first: on A the two slides' new images both get
-    // the slide's next id (rId2), on B slide 0's goes one further (rId3)
+    // B gives slide 0 an image at the same time, and gets to the hub first. Counted per slide, the two slides' new
+    // images both got the slide's next id on A (rId2), and slide 0's one further on B (rId3): a picture had to be
+    // found through its own slide. A relationship's id is now made from what it leads to: two images, two ids.
     const pb = b.client.call('pptx.image', 0, other.buffer.slice(0), 'png')
     const r0 = (await a.client.call('pptx.image', 0, one.buffer.slice(0), 'png')) as string
     const r1 = (await a.client.call('pptx.image', 1, two.buffer.slice(0), 'png')) as string
     await pb
-    expect(r1).toBe(r0)
+    expect(r1).not.toBe(r0)
     await a.client.call('pptx.shapes', 0, [{ op: 'insert', kind: 'image', rid: r0, box: { x: 1, y: 1, w: 30, h: 30 } }])
     await a.client.call('pptx.shapes', 1, [{ op: 'insert', kind: 'image', rid: r1, box: { x: 1, y: 1, w: 30, h: 30 } }])
     await settle([a.collab, b.collab])
