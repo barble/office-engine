@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { BufferSource } from '../src/core/source'
 import { ZipArchive } from '../src/core/zip'
-import { crc32, gzipMember, writeZip, type PartData } from '../src/core/zipwrite'
+import { crc32, gzipMember, rebuildZip, writeZip, ZIP64, type PartData } from '../src/core/zipwrite'
 
 // the CRC a byte at a time, from the polynomial: what crc32 (eight bytes a step) is checked against
 const TABLE = Uint32Array.from({ length: 256 }, (_, n) => {
@@ -130,6 +130,137 @@ describe('writeZip', () => {
       expect(e.size).toBe(bytes.length)
       // read with the CRC checked
       expect(await zip.bytes(name)).toEqual(bytes)
+    }
+  })
+})
+
+const cat = (cs: Uint8Array[]): Uint8Array => {
+  const out = new Uint8Array(cs.reduce((n, c) => n + c.length, 0))
+  let p = 0
+  for (const c of cs) out.set(c, p), (p += c.length)
+  return out
+}
+
+/**
+ * The runtime's CompressionStream with a fault put in: `input` sees the chunks going into zlib, `output` all it wrote,
+ * as one array (a stand-in for a runtime whose stream plumbing loses, doubles or changes bytes).
+ */
+async function withFaultyCompressor<T>(fault: { input?: (chunks: Uint8Array[]) => Uint8Array[]; output?: (gz: Uint8Array) => Uint8Array }, run: () => Promise<T>): Promise<T> {
+  const Real = globalThis.CompressionStream
+  class Faulty {
+    readable: ReadableStream<Uint8Array>
+    writable: WritableStream<Uint8Array>
+    constructor(format: CompressionFormat) {
+      const real = new Real(format) as unknown as TransformStream<Uint8Array, Uint8Array>
+      const gather = (edit: (chunks: Uint8Array[]) => Uint8Array[]) => {
+        const got: Uint8Array[] = []
+        return new TransformStream<Uint8Array, Uint8Array>({
+          transform: (c) => void got.push(c),
+          flush: (ctrl) => edit(got).forEach((c) => ctrl.enqueue(c)),
+        })
+      }
+      const into = gather(fault.input ?? ((c) => c))
+      void into.readable.pipeTo(real.writable).catch(() => {})
+      this.writable = into.writable
+      this.readable = real.readable.pipeThrough(gather((c) => (fault.output ? [fault.output(cat(c))] : c)))
+    }
+  }
+  globalThis.CompressionStream = Faulty as unknown as typeof CompressionStream
+  try {
+    return await run()
+  } finally {
+    globalThis.CompressionStream = Real
+  }
+}
+
+describe('a saved part is checked before it is written', () => {
+  const xml = enc.encode('<w:p><w:r><w:t>checked</w:t></w:r></w:p>'.repeat(5000))
+  const save = () => writeZip(new Map<string, PartData>([['word/document.xml', () => new ReadableStream({ start(c) { for (let i = 0; i < xml.length; i += 4096) c.enqueue(xml.subarray(i, i + 4096)); c.close() } })]]))
+  const refused = /The file was not saved: the part “word\/document\.xml” does not read back as it was packed/
+
+  test('a byte of the deflate data changed on the way out', async () => {
+    await expect(withFaultyCompressor({ output: (gz) => ((gz[gz.length >> 1] ^= 0x01), gz) }, save)).rejects.toThrow(refused)
+  })
+
+  test('bytes of the deflate data doubled on the way out', async () => {
+    const mid = (gz: Uint8Array) => gz.length >> 1
+    await expect(withFaultyCompressor({ output: (gz) => cat([gz.subarray(0, mid(gz)), gz.subarray(mid(gz) - 40, mid(gz)), gz.subarray(mid(gz))]) }, save)).rejects.toThrow(refused)
+  })
+
+  test('a chunk lost on the way into zlib', async () => {
+    await expect(withFaultyCompressor({ input: (chunks) => chunks.filter((_, i) => i !== 3) }, save)).rejects.toThrow(refused)
+  })
+
+  test('a chunk changed on the way into zlib', async () => {
+    await expect(withFaultyCompressor({ input: (chunks) => chunks.map((c, i) => (i === 2 ? c.map((b, j) => (j === 7 ? b ^ 0x20 : b)) : c)) }, save)).rejects.toThrow(refused)
+  })
+
+  test('a trailer whose checksum is not that of the bytes', async () => {
+    await expect(withFaultyCompressor({ output: (gz) => ((gz[gz.length - 8] ^= 0x01), gz) }, save)).rejects.toThrow(refused)
+  })
+
+  test('a compressor that does its work right passes both checks', async () => {
+    const blob = await withFaultyCompressor({}, save)
+    const zip = await ZipArchive.open(new BufferSource(new Uint8Array(await blob.arrayBuffer())))
+    expect(await zip.bytes('word/document.xml')).toEqual(xml)
+  })
+})
+
+describe('ZIP64', () => {
+  /** the entry's local header: its version, its 32-bit sizes and its extra field */
+  function localHeader(bytes: Uint8Array, offset: number) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset + offset)
+    const nameLen = dv.getUint16(26, true)
+    const extraLen = dv.getUint16(28, true)
+    return { version: dv.getUint16(4, true), csize: dv.getUint32(18, true), size: dv.getUint32(22, true), extra: bytes.subarray(offset + 30 + nameLen, offset + 30 + nameLen + extraLen) }
+  }
+
+  test('sizes and offsets from ZIP64.at on are written in ZIP64 fields; written new or copied, the entries read back', async () => {
+    const at = ZIP64.at
+    // (lowered: 4 GB is not written in a test; a field of all ones means the same at any size)
+    ZIP64.at = 1000
+    try {
+      const entries = new Map<string, Uint8Array>([
+        ['small.xml', enc.encode('<a/>')], // sizes and offset under the bar
+        ['big.xml', enc.encode('<r>' + 'x'.repeat(50_000) + '</r>')], // its size over it, packed under it
+        ['image.bin', random(5000, 7)], // both sizes over it
+        ['late.xml', enc.encode('<b/>')], // small, but past it in the file
+      ])
+      const blob = await writeZip(new Map([...entries]))
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      const check = async (zip: ZipArchive, want: Map<string, Uint8Array>) => {
+        for (const [name, data] of want) {
+          const e = zip.get(name)!
+          expect(e.size).toBe(data.length)
+          expect(e.crc).toBe(reference(data))
+          expect(await zip.bytes(name)).toEqual(data)
+        }
+        expect(zip.list().length).toBe(want.size)
+      }
+      const zip = await ZipArchive.open(new BufferSource(bytes))
+      await check(zip, entries)
+
+      const small = localHeader(bytes, zip.get('small.xml')!.localOffset)
+      expect([small.version, small.size, small.extra.length]).toEqual([20, 4, 0])
+      for (const name of ['big.xml', 'image.bin']) {
+        const h = localHeader(bytes, zip.get(name)!.localOffset)
+        const x = new DataView(h.extra.buffer, h.extra.byteOffset, h.extra.byteLength)
+        expect([h.version, h.size, h.csize, x.getUint16(0, true), x.getUint16(2, true)]).toEqual([45, 0xffffffff, 0xffffffff, 1, 16])
+        expect(Number(x.getBigUint64(4, true))).toBe(entries.get(name)!.length)
+        expect(Number(x.getBigUint64(12, true))).toBe(zip.get(name)!.compSize)
+      }
+      expect(zip.get('late.xml')!.localOffset).toBeGreaterThan(1000)
+      // the end record sends the reader to the ZIP64 one: the directory starts past the bar
+      const eocd = new DataView(bytes.buffer, bytes.byteOffset + bytes.length - 22)
+      expect(eocd.getUint32(16, true)).toBe(0xffffffff)
+      expect(new DataView(bytes.buffer, bytes.byteOffset + bytes.length - 42).getUint32(0, true)).toBe(0x07064b50)
+
+      // copied as they are (unchanged) beside a changed one, and read back again
+      const changed = new Map(entries).set('small.xml', enc.encode('<a>changed</a>'))
+      const again = await ZipArchive.open(new BufferSource(new Uint8Array(await (await rebuildZip(zip, new Map([['small.xml', changed.get('small.xml')!]]))).arrayBuffer())))
+      await check(again, changed)
+    } finally {
+      ZIP64.at = at
     }
   })
 })

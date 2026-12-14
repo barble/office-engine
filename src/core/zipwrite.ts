@@ -39,6 +39,12 @@ const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
 
 export type PartData = Uint8Array | string | (() => ReadableStream<Uint8Array>)
 
+/**
+ * From this size or offset on, they are written in ZIP64 fields (their 32-bit fields holding 0xffffffff). An object,
+ * so that the tests can lower it: a file of 4 GB is not one to write in a test.
+ */
+export const ZIP64 = { at: 0xffffffff }
+
 interface Deflated {
   chunks: Uint8Array[]
   crc: number
@@ -46,35 +52,87 @@ interface Deflated {
   csize: number
 }
 
+/** a part that does not pack into what it was: the save stops with this rather than write the file */
+const notPacked = (name: string, why: string) =>
+  new Error(`The file was not saved: the part “${name}” does not read back as it was packed (${why}). The document is unchanged; try saving again.`)
+
 /**
- * Deflates (raw, as a ZIP entry holds it) a stream, with its CRC-32 and sizes. The stream is packed as gzip, whose
- * trailer carries the CRC-32 the runtime's zlib computed natively: there is no CRC pass over the bytes in JavaScript.
- * Without its header and trailer, gzip data is the raw deflate data (RFC 1952).
+ * Deflates (raw, as a ZIP entry holds it) the stream of the part `name`, with its CRC-32 and sizes, and checks what it
+ * wrote before it is written. The stream is packed as gzip: without its header and trailer, gzip data is the raw
+ * deflate data (RFC 1952), and the trailer carries the CRC-32 and size the runtime's zlib saw.
+ *
+ * Two checks, neither taking the compressor's word for anything:
+ * - the bytes going in: the CRC-32 computed here, as they pass, is the one in the trailer (a chunk lost or changed on
+ *   the way into zlib, or a trailer read wrong, differs);
+ * - the bytes coming out: the deflate data, exactly as the entry will hold it, is unpacked again by the runtime's
+ *   gunzip with that CRC-32 and the size in the trailer it is checked against (a chunk of the output lost, doubled
+ *   or changed, or cut wrong here, fails), and the bytes it gives are counted (the trailer holds the size modulo 2^32).
+ * So the entry unpacks to the bytes that were handed in, or the save fails: it never writes a part that reads back
+ * damaged (a reader finds that only when the file is opened again, too late).
  */
-async function deflate(input: ReadableStream<Uint8Array>): Promise<Deflated> {
+async function deflate(input: ReadableStream<Uint8Array>, name: string): Promise<Deflated> {
   let size = 0
+  let crc = 0
   const counted = input.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, ctrl) {
+        crc = crc32(chunk, crc)
         size += chunk.length
         ctrl.enqueue(chunk)
       },
     }),
   )
-  const out = counted.pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
-  const reader = out.getReader()
+  const chunks = await gathered(counted.pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>))
+  const total = chunks.reduce((n, c) => n + c.length, 0)
+  const member = gzipMember(chunks, total)
+  if (member.isize !== size >>> 0) throw notPacked(name, `${member.isize} bytes for ${size}`)
+  if (member.crc !== crc) throw notPacked(name, 'checksum')
+  const body = bytesOf(chunks, member.start, total - 8)
+  await readBack(body, crc, size, name)
+  return { chunks: body, crc, size, csize: total - 8 - member.start }
+}
+
+async function gathered(stream: ReadableStream<Uint8Array>): Promise<Uint8Array[]> {
+  const reader = stream.getReader()
   const chunks: Uint8Array[] = []
-  let total = 0
   for (;;) {
     const { done, value } = await reader.read()
-    if (done) break
+    if (done) return chunks
     chunks.push(value)
-    total += value.length
   }
-  const { start, crc, isize } = gzipMember(chunks, total)
-  // the trailer's length is the size modulo 2^32: one that differs means the trailer was not read right, nor its CRC
-  if (isize !== size >>> 0) throw new Error(`gzip trailer gives ${isize} bytes for ${size}`)
-  return { chunks: bytesOf(chunks, start, total - 8), crc, size, csize: total - 8 - start }
+}
+
+/**
+ * `body` (the deflate data of an entry) unpacked again as gzip, framed with the CRC-32 and size (modulo 2^32) the
+ * entry is written with: the runtime's gunzip refuses data that is cut short, damaged or followed by more, and data
+ * whose bytes have another CRC-32 or size than its trailer gives (Bun, Node, Chrome, Firefox and Safari were each seen to
+ * refuse every one of these). The bytes are counted here too, for the exact size.
+ */
+async function readBack(body: Uint8Array[], crc: number, size: number, name: string): Promise<void> {
+  const trailer = new Uint8Array(8)
+  const dv = new DataView(trailer.buffer)
+  dv.setUint32(0, crc, true)
+  dv.setUint32(4, size >>> 0, true)
+  const framed = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]))
+      for (const b of body) c.enqueue(b)
+      c.enqueue(trailer)
+      c.close()
+    },
+  })
+  const reader = framed.pipeThrough(new DecompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>).getReader()
+  let n = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      n += value.length
+    }
+  } catch {
+    throw notPacked(name, 'it does not unpack, or not to its checksum')
+  }
+  if (n !== size) throw notPacked(name, `${n} bytes for ${size}`)
 }
 
 /**
@@ -154,35 +212,63 @@ export async function rebuildZip(zip: ZipArchive | null, changes: Map<string, Pa
   const writeEntry = (name: string, method: number, crc: number, csize: number, size: number, time: number, date: number, body: BlobPart[]) => {
     const nameBytes = enc.encode(name)
     const utf8 = /[^\x20-\x7e]/.test(name) ? 0x800 : 0
-    if (offset > 0xfffffff0 || csize > 0xfffffff0) throw new Error('Saved file exceeds 4 GB (ZIP64 writing not supported)')
-    const lh = new Uint8Array(30 + nameBytes.length)
+    // Sizes or an offset of 4 GB or more are written in the entry's ZIP64 field, the 32 bits holding 0xffffffff: the
+    // local header's field has both sizes, the directory's the sizes and then the offset, those it needs (APPNOTE
+    // 4.5.3). (In 32 bits, a part of 4.3 GB was saved with its size cut to its low bits, and a file past 4 GB, a deck
+    // with three videos of 1.5 GB, with the place of its directory: files that do not read back.)
+    const bigSizes = size >= ZIP64.at || csize >= ZIP64.at
+    const bigOffset = offset >= ZIP64.at
+    const localExtra = bigSizes ? 20 : 0
+    const lh = new Uint8Array(30 + nameBytes.length + localExtra)
     const dv = new DataView(lh.buffer)
     dv.setUint32(0, 0x04034b50, true)
-    dv.setUint16(4, 20, true)
+    dv.setUint16(4, bigSizes ? 45 : 20, true)
     dv.setUint16(6, utf8, true)
     dv.setUint16(8, method, true)
     dv.setUint16(10, time, true)
     dv.setUint16(12, date, true)
     dv.setUint32(14, crc, true)
-    dv.setUint32(18, csize, true)
-    dv.setUint32(22, size, true)
+    dv.setUint32(18, bigSizes ? 0xffffffff : csize, true)
+    dv.setUint32(22, bigSizes ? 0xffffffff : size, true)
     dv.setUint16(26, nameBytes.length, true)
+    dv.setUint16(28, localExtra, true)
     lh.set(nameBytes, 30)
-    const ch = new Uint8Array(46 + nameBytes.length)
+    if (bigSizes) {
+      const x = 30 + nameBytes.length
+      dv.setUint16(x, 0x0001, true)
+      dv.setUint16(x + 2, 16, true)
+      dv.setBigUint64(x + 4, BigInt(size), true)
+      dv.setBigUint64(x + 12, BigInt(csize), true)
+    }
+    const centralExtra = (bigSizes ? 16 : 0) + (bigOffset ? 8 : 0)
+    const ch = new Uint8Array(46 + nameBytes.length + (centralExtra ? 4 + centralExtra : 0))
     const cv = new DataView(ch.buffer)
     cv.setUint32(0, 0x02014b50, true)
-    cv.setUint16(4, 20, true)
-    cv.setUint16(6, 20, true)
+    cv.setUint16(4, centralExtra ? 45 : 20, true)
+    cv.setUint16(6, centralExtra ? 45 : 20, true)
     cv.setUint16(8, utf8, true)
     cv.setUint16(10, method, true)
     cv.setUint16(12, time, true)
     cv.setUint16(14, date, true)
     cv.setUint32(16, crc, true)
-    cv.setUint32(20, csize, true)
-    cv.setUint32(24, size, true)
+    cv.setUint32(20, bigSizes ? 0xffffffff : csize, true)
+    cv.setUint32(24, bigSizes ? 0xffffffff : size, true)
     cv.setUint16(28, nameBytes.length, true)
-    cv.setUint32(42, offset, true)
+    cv.setUint16(30, centralExtra ? 4 + centralExtra : 0, true)
+    cv.setUint32(42, bigOffset ? 0xffffffff : offset, true)
     ch.set(nameBytes, 46)
+    if (centralExtra) {
+      let x = 46 + nameBytes.length
+      cv.setUint16(x, 0x0001, true)
+      cv.setUint16(x + 2, centralExtra, true)
+      x += 4
+      if (bigSizes) {
+        cv.setBigUint64(x, BigInt(size), true)
+        cv.setBigUint64(x + 8, BigInt(csize), true)
+        x += 16
+      }
+      if (bigOffset) cv.setBigUint64(x, BigInt(offset), true)
+    }
     parts.push(lh, ...body)
     central.push(ch)
     offset += lh.length + csize
@@ -190,7 +276,7 @@ export async function rebuildZip(zip: ZipArchive | null, changes: Map<string, Pa
   }
 
   const writeNew = async (name: string, data: PartData) => {
-    const d = await deflate(toStream(data))
+    const d = await deflate(toStream(data), name)
     const { time, date } = dosNow()
     writeEntry(name, 8, d.crc, d.csize, d.size, time, date, d.chunks as BlobPart[])
   }
@@ -214,13 +300,15 @@ export async function rebuildZip(zip: ZipArchive | null, changes: Map<string, Pa
   const eocd = new Uint8Array(22)
   const ev = new DataView(eocd.buffer)
   ev.setUint32(0, 0x06054b50, true)
-  // 65,535 entries or more: the count is in a ZIP64 end record (in the 16 bits of this one, 70,000 was 4,464 and the
-  // reader dropped every entry past them)
-  const zip64 = count >= 0xffff
-  ev.setUint16(8, zip64 ? 0xffff : count, true)
-  ev.setUint16(10, zip64 ? 0xffff : count, true)
-  ev.setUint32(12, cdSize, true)
-  ev.setUint32(16, offset, true)
+  // 65,535 entries or more, a directory of 4 GB or more or one that starts past 4 GB: what does not fit is in a ZIP64
+  // end record, its field here holding all ones (in the 16 bits of this one, 70,000 entries were 4,464 and the reader
+  // dropped every entry past them)
+  const many = count >= 0xffff
+  const zip64 = many || cdSize >= ZIP64.at || offset >= ZIP64.at
+  ev.setUint16(8, many ? 0xffff : count, true)
+  ev.setUint16(10, many ? 0xffff : count, true)
+  ev.setUint32(12, cdSize >= ZIP64.at ? 0xffffffff : cdSize, true)
+  ev.setUint32(16, offset >= ZIP64.at ? 0xffffffff : offset, true)
   const tail: BlobPart[] = []
   if (zip64) {
     const rec = new Uint8Array(56 + 20)
