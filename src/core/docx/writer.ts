@@ -25,6 +25,7 @@ import type {
 import { RUN_OBJECTS, RUN_TEXT } from './types'
 import { dict } from '../dict'
 import { MC_NS, mathOmml, OE_NS } from '../math/omml'
+import { hash128, hexOf } from '../hash'
 
 export const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const NUMBERING_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering'
@@ -1803,7 +1804,7 @@ async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
 /**
  * What a save writes of the document itself, worked out from the document and written nowhere: the main part's XML
  * (undefined: the file's, which no edit reached) and the comment parts (undefined: as they are). The save puts them
- * in the package (`saveDocx`).
+ * in the package (`saveDocx`); the document's fingerprint is made of them (`docxDigest`).
  */
 async function savedParts(doc: DocxDocument): Promise<{ body?: string; comments?: DocxCommentFile[] }> {
   const comments = doc.comments
@@ -1833,6 +1834,23 @@ async function savedParts(doc: DocxDocument): Promise<{ body?: string; comments?
   // an equation made from TeX (pasted): its TeX attributes are in a namespace Word must be told to ignore
   if (body?.includes(' oe:tex=')) body = withMathNs(body)
   return { body, comments: files }
+}
+
+/**
+ * A fingerprint (32 hex digits) of the document: of the file a save would write, worked out on a copy of the package
+ * (nothing is written). A save is a function of the document (see `paraXml`, `bodyXml`, `numberChanges`, the ids of
+ * relationships, the names of pictures): two copies that hold the same document have the same fingerprint, whatever
+ * edits made it and whatever they saved before; copies that differ in anything the file would hold do not.
+ */
+export async function docxDigest(doc: DocxDocument): Promise<string> {
+  if (!doc.ready) throw new Error('Document is still loading')
+  const { body, comments } = await savedParts(doc)
+  const pkg = doc.pkg.fork()
+  if (comments) await writeDocxComments(pkg, doc.mainPath, doc.comments, comments)
+  if (body !== undefined) pkg.setPart(doc.mainPath, body)
+  const keys = await pkg.partKeys()
+  const list = [...keys].map(([p, k]) => `${p.toLowerCase()}\u0000${k}`).sort()
+  return hexOf(hash128(list.join('\n')), 32)
 }
 
 export async function saveDocx(doc: DocxDocument): Promise<Blob> {

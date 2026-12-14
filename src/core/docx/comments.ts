@@ -410,7 +410,8 @@ export function docxCommentFiles(store: DocxComments, num: (id: string) => numbe
 export async function writeDocxComments(pkg: OpcPackage, mainPath: string, store: DocxComments, files: DocxCommentFile[]): Promise<void> {
   const rels = [...(await pkg.rels(mainPath)).values()]
   for (const f of files) {
-    // the file's part, or the one a save before made (the package says where: nothing is kept of it elsewhere)
+    // the file's part, or the one a save before made (the package says where: nothing is kept of it elsewhere, so a
+    // trial save on a copy of the package, see `OpcPackage.fork`, leaves the next save its work to do)
     let path = store.paths[f.key] ?? rels.find((r) => !r.external && r.type === f.rel)?.target
     if (!path) {
       path = pkg.has(`word/${f.name}.xml`) ? pkg.freeName('word', f.name, 'xml') : `word/${f.name}.xml`

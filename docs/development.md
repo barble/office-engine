@@ -125,11 +125,13 @@ Docker containers started or stopped while the suite runs make Chromium drop the
 
 CI runs a test that fails once more (`--retry=1`, unit and browser tests). One that passes then is listed in the run's summary and as a warning (`scripts/retried.sh`): a flaky test, to fix.
 
-The collaboration fuzz test for DOCX (`test/collab-docx.test.ts`, "concurrent typing … converge") lets two editors edit the same paragraphs with random delays, then compares them and their saved files. A seed says what is tried, not how the timers interleave it, so the same seed does not fail twice in the same way: a rare difference is found by running thousands.
+The collaboration fuzz test for DOCX (`test/collab-docx.test.ts`, "concurrent typing … converge") lets two editors edit the same paragraphs with random delays, then compares them, their saved files byte for byte, and their fingerprints (`collab.digest`). A seed says what is tried, not how the timers interleave it, so the same seed does not fail twice in the same way: a rare difference is found by running thousands.
 
 - `FUZZ_SEEDS=3000 bun test test/collab-docx.test.ts -t converge` runs seeds 1 to 3000 instead of the few the suite has: about a third of a second each on a quiet machine. `FUZZ_FROM=5000` starts elsewhere.
-- `FUZZ_MIX` picks what the steps do: `plain` (the usual mix), `tables` (half the steps insert a table, type in a cell, undo or redo) or `cells` (typing in cells, undo and redo). The usual mix hardly ever puts those together: it passed 2000 of 2000 seeds on a tree where `tables` failed 49 of 1000. Given without `FUZZ_SEEDS`, it runs the suite's seeds of that mix only.
-- When the copies differ, the test prints the last steps and the room's last batches. Read which operations the difference involves, then run a mix weighted to those.
+- `FUZZ_MIX` picks what the steps do: `plain` (the usual mix), `tables` (half the steps insert a table, type in a cell, undo or redo), `cells` (typing in cells, undo and redo) or `rich` (a third of the steps put a comment on text, a picture in, make a list, or start / stop tracking changes: what a save numbers). The usual mix hardly ever puts those together: it passed 2000 of 2000 seeds on a tree where `tables` failed 49 of 1000. Given without `FUZZ_SEEDS`, it runs the suite's seeds of that mix only.
+- When the copies differ, the test prints the last steps and the room's last batches; when their saved files differ, where they differ first and the paragraphs whose runs differ. Read which operations the difference involves, then run a mix weighted to those.
+- Each copy's worker must hold what its editor's model writes, paragraph by paragraph: one that does not names the paragraphs (a write lost, or a model changed by an answer to something it did not write).
+- `DEBUG_COLLAB=1` also replays the room's log in a third editor when the files differ, and says which copy the replay agrees with, paragraph by paragraph: the other one went wrong (its rebase, or an op that did not say all it did). The room's log follows, one line per op (`DEBUG_FROM_SEQ=40` starts it at batch 40).
 
 `bun test` only runs `test/` (`bunfig.toml`); `bun run test:e2e` runs `e2e/`.
 

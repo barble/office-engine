@@ -1,5 +1,5 @@
 import { DocxDocument } from '../docx/parser'
-import { addImage, addLink, applyEdit, applyTable, convertParas, ensureStyle, saveDocx, setHeaderFooter, setPage, setStyleLook } from '../docx/writer'
+import { addImage, addLink, applyEdit, applyTable, convertParas, docxDigest, ensureStyle, saveDocx, setHeaderFooter, setPage, setStyleLook } from '../docx/writer'
 import type { CanonStyle, EditOp, HFSet, PageSet, ParaSpec, StyleLook, TableOp } from '../docx/types'
 import { OpcPackage } from '../opc'
 import { PptxPresentation } from '../pptx/parser'
@@ -311,7 +311,7 @@ export class Engine {
       case 'collab.pptx.revert':
         return (this.pcollab ??= new PptxCollabWorker(this.need(this.pptx))).revert(args[0] as number)
       case 'collab.digest':
-        return this.xlsx ? xlsxDigest(this.xed()) : this.pptx ? pptxDigest(this.pptx) : null
+        return this.xlsx ? xlsxDigest(this.xed()) : this.pptx ? pptxDigest(this.pptx) : this.docx ? docxDigest(this.docx) : null
       case 'xlsx.block':
         return this.need(this.xlsx).block(args[0] as number, args[1] as number, args[2] as number)
       case 'xlsx.cell':

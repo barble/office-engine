@@ -599,6 +599,21 @@ export class DocxCollab implements Adapter<DocxOp> {
     }
   }
 
+  /**
+   * The document's fingerprint, for the divergence check (see `Adapter.digest`): of the file a save would write (see
+   * `docxDigest`). The editor writes the paragraphs an op changed to the worker after the op: the fingerprint is
+   * taken once every write is in (none when the editor does not get there: the next quiet moment tells).
+   */
+  async digest(): Promise<string | undefined> {
+    const ed = this.host?.editor
+    if (!ed) return undefined
+    for (let i = 0; ed.busy && i < 300; i++) await new Promise((r) => setTimeout(r, 10))
+    if (ed.busy) return undefined
+    const d = await this.client.direct('collab.digest')
+    // (a write started meanwhile: the fingerprint may be of half of it)
+    return ed.busy ? undefined : (d ?? undefined)
+  }
+
   conflicts(pending: DocxOp[], remote: DocxOp[]): boolean {
     const mine = new Set(pending.flatMap((o) => this.touched(o)))
     return remote.some((o) => this.touched(o).some((k) => mine.has(k)))

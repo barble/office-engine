@@ -12,8 +12,23 @@ import { BlobSource } from '../src/core/source'
 import { ZipArchive } from '../src/core/zip'
 import { rebuildZip } from '../src/core/zipwrite'
 import { wordDocx } from './comments-builder'
+import { genParagraph } from '../src/core/docx/writer'
+import { paraSpec } from '../src/core/docx/spec'
+import type { DocxDocument } from '../src/core/docx/parser'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
+// (a picture's size is read by the browser's Image, which the tests do not have: every picture is 1 × 1)
+if (!('Image' in globalThis)) {
+  ;(globalThis as Record<string, unknown>).Image = class {
+    naturalWidth = 1
+    naturalHeight = 1
+    onload?: () => void
+    set src(_: string) {
+      queueMicrotask(() => this.onload?.())
+    }
+  }
+}
+const PNG = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0))
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 /** `lag`: ms the engine takes to answer an edit, as a worker does (an edit made meanwhile is sent before the answer is back) */
@@ -73,6 +88,28 @@ async function savedDiff(a: Blob, b: Blob): Promise<string | undefined> {
   return undefined
 }
 
+/**
+ * The paragraphs whose XML the worker holds is not what the editor's model of them writes: the two halves of a copy out
+ * of step (a write lost, or a model changed by an answer that did not come from what it wrote). Read from the engine
+ * itself (a test's look inside the client).
+ */
+async function outOfStep(x: { client: DocumentClient; st: DocState; editor: DocxEditor }): Promise<string[]> {
+  while (x.editor.busy) await sleep(5)
+  const doc = (x.client as unknown as { engine: { docx: DocxDocument } }).engine.docx
+  const all = flat(x.st.blocks)
+  const out: string[] = []
+  for (const pid of new Set(all.map((p) => p.pid))) {
+    const held = pid === undefined ? undefined : doc.genXml.get(pid)
+    if (held === undefined) continue
+    const now = (await genParagraph(doc, { ...paraSpec(all.filter((p) => p.pid === pid)), pristine: false })).xml
+    if (now !== held) out.push(`${pid}: ${runsText(all.find((p) => p.pid === pid)!.runs as RRun[]).slice(0, 60)}`)
+  }
+  return out
+}
+
+/** the paragraphs, those of tables' cells included, in order */
+const flat = (blocks: Block[]): Paragraph[] => blocks.flatMap((b) => (b.t === 'p' ? [b] : b.t === 'tbl' ? b.rows.flatMap((r) => r.cells.flatMap((c) => flat(c.blocks))) : []))
+
 const text = (blocks: Block[]): string[] =>
   blocks.flatMap((b) => (b.t === 'p' ? [`${b.pid}|${b.sid ?? ''}|${runsText(b.runs as RRun[])}`] : b.t === 'tbl' ? b.rows.flatMap((r) => r.cells.flatMap((c) => text(c.blocks))) : []))
 
@@ -92,6 +129,9 @@ const MIXES = {
   // typing in cells, undo and redo, a table now and then: 3 of 1500 seeds differed before #95 (typing in a cell of a
   // table whose removal was still on its way)
   cells: { steps: 120, map: (x: number) => (x < 0.08 ? 0.88 : x < 0.5 ? 0.9 : x < 0.75 ? 0.93 : 0.97) },
+  // a third of the steps put a comment on text, a picture in, make a list, or start / stop tracking changes; the
+  // others are those of the usual mix (what a save numbers: comments, pictures, lists, suggestions)
+  rich: { steps: 120, map: (x: number) => x },
 }
 type Mix = keyof typeof MIXES
 
@@ -105,6 +145,9 @@ const SUITE: [Mix, number[]][] = [
   ['plain', [3, 8, 21, 55, 77, 101, 131, 202]],
   ['tables', [25, 42, 134, 141, 145, 211]],
   ['cells', [99, 334, 961, 1122]],
+  // each failed while runs covered by different comment threads were written as one (a thread lost on the copy that
+  // converted the paragraph: its worker and its model out of step)
+  ['rich', [8, 14, 25, 39, 42, 43]],
 ]
 const RUNS = ((): [Mix, number[]][] => {
   const { FUZZ_MIX: only, FUZZ_SEEDS: seeds, FUZZ_FROM: first } = process.env
@@ -141,9 +184,32 @@ describe('collab docx', () => {
         const pa = String(bi)
         const n = plen(p.runs as RRun[])
         const o = Math.floor(rand() * (n + 1))
+        const at = (o: number) => ({ a: { pa, o }, f: { pa, o } })
+        if (mix === 'rich' && rand() < 0.35) {
+          const y = rand()
+          const name = who === a ? 'Ann' : 'Bob'
+          steps.push(`${i} ${name} rich y=${y.toFixed(3)} ${p.pid}@${o}/${n} block ${bi}`)
+          if (y < 0.3 && n > 1) {
+            // a comment on (at most) three characters
+            const range = who.editor.commentRange({ a: { pa, o: Math.max(0, Math.min(o, n - 3)) }, f: { pa, o: Math.min(n, Math.max(0, Math.min(o, n - 3)) + 3) } })
+            const id = (who === a ? 'A' : 'B') + String(i).padStart(7, '0')
+            if (range) {
+              void who.client.call('comments.set', id, { id, author: { name }, time: '2026-12-01T10:00:00Z', text: `${name} ${i}` })
+              who.editor.markComment(id, range)
+            }
+          } else if (y < 0.5) void who.editor.insertImages([new File([PNG], 'p.png', { type: 'image/png' })], at(o))
+          else if (y < 0.75) {
+            who.editor.input.lastSel = at(o)
+            who.editor.toggleList(y < 0.62 ? 'bullet' : 'number')
+          } else {
+            who.editor.author = () => name
+            who.editor.setTracking(!who.editor.tracking)
+          }
+          if (rand() < 0.5) await sleep(Math.floor(rand() * 4))
+          continue
+        }
         const x = MIXES[mix].map(rand())
         steps.push(`${i} ${who === a ? 'Ann' : 'Bob'} x=${x.toFixed(3)} ${p.pid}@${o}/${n} block ${bi}`)
-        const at = (o: number) => ({ a: { pa, o }, f: { pa, o } })
         if (x < 0.45) opInsert(who.editor, at(o), who === a ? 'a' + i : 'B' + i)
         else if (x < 0.6 && n > 0) opDelete(who.editor, { a: { pa, o: Math.max(0, o - 2) }, f: { pa, o } })
         else if (x < 0.7) opEnter(who.editor, at(o))
@@ -183,8 +249,45 @@ describe('collab docx', () => {
       }
       expect(ta).toEqual(tb)
 
-      // the saved files hold the same text
+      // the saved files are the same, byte for byte: a save is the document, not the edits that made it on one copy
       const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
+      const differ = await savedDiff(sa, sb)
+      if (differ) {
+        console.log(`seed ${start} (${mix}): the saved files differ. ${differ}`)
+        // the paragraphs whose runs differ in what is written of them (text, link, direct formatting, comments)
+        const runsOf = (st: DocState) => flat(st.blocks).map((p) => `${p.pid}: ${JSON.stringify(p.runs.map((r) => (r.t === 'text' ? [r.text, r.lk, r.d, r.cm] : [r.t])))}`)
+        const [ma, mb] = [runsOf(a.st), runsOf(b.st)]
+        for (let k = 0; k < Math.max(ma.length, mb.length); k++) if (ma[k] !== mb[k]) console.log(`  Ann ${ma[k]}\n  Bob ${mb[k]}`)
+        console.log(steps.slice(-40).join('\n'))
+      }
+      if (differ && process.env.DEBUG_COLLAB) {
+        // the room's log replayed in order by a new client, with no rebase: the copy that differs from it went wrong
+        // (see docs/development.md)
+        const c = await open(hub, 'Cid', () => 0)
+        await settle([a.collab, b.collab, c.collab])
+        const runsOf = (st: DocState) => flat(st.blocks).map((p) => `${p.pid}: ${JSON.stringify(p.runs.map((r) => (r.t === 'text' ? [r.text, r.lk] : [r.t])))}`)
+        const [ma, mb, mc] = [runsOf(a.st), runsOf(b.st), runsOf(c.st)]
+        for (let k = 0; k < ma.length; k++) if (ma[k] !== mb[k]) console.log(`  replay ${mc[k] === ma[k] ? '= Ann' : mc[k] === mb[k] ? '= Bob' : 'neither'}: ${mc[k]}`)
+        const brief = (op: any): string => {
+          const txt = (runs: any[]) => runs.map((r: any) => (r.t === 'text' ? r.text + (r.lk ? `[${r.lk.slice(3, 7)}]` : '') : r.t)).join('|')
+          if (op.t === 'text') return `text p${op.pid} @${op.at} -${op.del} +"${txt(op.ins)}"`
+          if (op.t === 'paras') return `paras ${op.before.join(',')} -> ${op.next.map((p: any) => `p${p.pid}"${txt(p.runs)}"`).join(' ')}`
+          if (op.t === 'blocks') return `blocks ${JSON.stringify(op.before)} prev ${JSON.stringify(op.prev)} -> ${op.next.map((b: any) => (b.t === 'p' ? `p${b.pid}"${txt(b.runs)}"` : `tbl${b.tid ?? b.item}`)).join(' ')}`
+          return `${op.t} ${JSON.stringify(op).slice(0, 120)}`
+        }
+        for (const bt of hub.rooms.get('d')!.log) if (bt.seq >= Number(process.env.DEBUG_FROM_SEQ ?? 0)) for (const op of bt.ops as any[]) console.log(`  seq ${bt.seq} site ${bt.site} base ${bt.base} ${brief(op).slice(0, 260)}`)
+        c.client.destroy()
+        c.collab.close()
+      }
+      expect(differ).toBeUndefined()
+      // and so are their fingerprints (what the divergence check compares)
+      const fingerprint = async (x: typeof a) => {
+        while (x.editor.busy) await sleep(5)
+        return x.client.call('collab.digest')
+      }
+      expect(await fingerprint(b)).toBe(await fingerprint(a))
+      // and each copy's worker holds what its editor's model writes
+      for (const x of [a, b]) expect(await outOfStep(x)).toEqual([])
       const ra = await load(sa)
       const rb = await load(sb)
       const strip = (xs: string[]) => xs.map((x) => x.split('|').slice(2).join('|'))

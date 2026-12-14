@@ -1,7 +1,7 @@
 import { el, getAttr, isNode, kidsOf, local, parseRaw, rootEl, serialize, setAttr, type RNode } from './raw'
 import { hash128, hash128Bytes, hexOf } from './hash'
 import { normalize, ZipArchive } from './zip'
-import { rebuildZip, type PartData } from './zipwrite'
+import { crc32, rebuildZip, type PartData } from './zipwrite'
 import { decodeXml, kids, parseXml, utf8Declaration, type XEl } from './xml'
 import { dict } from './dict'
 
@@ -136,6 +136,40 @@ export class OpcPackage {
     const ch = this.changes.get(normalize(path))
     if (ch) return ch.data !== null
     return this.zip.has(path)
+  }
+
+  /**
+   * A copy of the package as it is now, sharing its archive: what is changed in one is not in the other. For what a
+   * save would write, worked out without writing it (a document's fingerprint).
+   */
+  fork(): OpcPackage {
+    const f = new OpcPackage(this.zip)
+    for (const [k, v] of this.changes) f.changes.set(k, v)
+    // (the keys of the parts as the file has them: the same archive)
+    f.origKeys = this.origKeys
+    return f
+  }
+
+  /**
+   * Every part of the package, by path, with a key of what it holds as a save writes it: CRC-32 and size (of a part
+   * as read, the archive's; nothing is read). Two packages with the same keys hold the same parts, as far as a
+   * fingerprint tells.
+   */
+  async partKeys(): Promise<Map<string, string>> {
+    const out = new Map<string, string>()
+    for (const p of this.paths()) {
+      const ch = this.changes.get(normalize(p))
+      if (!ch?.data) {
+        const e = this.zip.get(p)
+        if (e) out.set(p, `${e.crc.toString(16)}.${e.size}`)
+        continue
+      }
+      const d = ch.data
+      // (as the save writes it: text with its declaration, in UTF-8)
+      const bytes = typeof d === 'string' ? new TextEncoder().encode(utf8Declaration(d)) : d instanceof Uint8Array ? d : new Uint8Array(await new Response(d()).arrayBuffer())
+      out.set(p, `${crc32(bytes).toString(16)}.${bytes.length}`)
+    }
+    return out
   }
 
   get dirty(): boolean {
