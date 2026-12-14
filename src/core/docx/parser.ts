@@ -19,6 +19,7 @@ import type {
 import { DEFAULT_PAGE, RUN_OBJECTS, RUN_TEXT } from './types'
 import { PAGE_FIELD, TRACK_SLOT } from './spec'
 import { sameRecord } from '../same'
+import { hash128, hexOf } from '../hash'
 
 interface FieldState {
   instr: string
@@ -392,13 +393,16 @@ function pageFieldRuns(runs: Iterable<XEl>, cut = false): { runs: Set<XEl>; clos
   return { runs: out, closed, paged }
 }
 
-const RPR_READ = new Set(['b', 'bCs', 'i', 'iCs', 'strike', 'dstrike', 'caps', 'smallCaps', 'vanish', 'u', 'color', 'sz', 'szCs', 'rFonts', 'highlight', 'shd', 'vertAlign', 'spacing'])
-
-/** a signature of the run properties the converter does not read into a style (language, character style, direction…) */
-function rprExtra(rPr: XEl | undefined): string | undefined {
+/**
+ * The source run's own properties, all of them, as a signature: runs read from source runs that hold different ones are
+ * not joined. Two runs can look alike and write differently: bold of the run's own under a bold style looks as the
+ * style's bold does, and joined, the run took its neighbour's source and lost its own bold (seen when the style went).
+ * A hash: only compared, it carries none of the file's values to the views.
+ */
+function rprSig(rPr: XEl | undefined): string | undefined {
   let sig: string | undefined
-  for (const c of rPr?.c ?? []) if (!RPR_READ.has(c.n)) (sig ??= ''), (sig += c.n + JSON.stringify(c.a) + ';')
-  return sig
+  for (const c of rPr?.c ?? []) (sig ??= ''), (sig += c.n + JSON.stringify(c.a) + ';')
+  return sig === undefined ? undefined : hexOf(hash128(sig), 16)
 }
 
 const pick = (o: { src?: SrcRef }, _k: 'src'): { src?: SrcRef } => (o.src ? { src: o.src } : {})
@@ -808,7 +812,7 @@ export class Converter {
       sink.push({ t: 'ref', text: textOfRuns(r), s, src, ...(tc ? { tc } : {}), ...(ptab ? { ptab } : {}) })
       return
     }
-    const rp = (rprExtra(rPr) ?? '') + (this.wraps.length ? '|w' + this.wraps.join('.') : '') + (this.pointSeq ? '|m' + this.pointSeq : '') || undefined
+    const rp = (rprSig(rPr) ?? '') + (this.wraps.length ? '|w' + this.wraps.join('.') : '') + (this.pointSeq ? '|m' + this.pointSeq : '') || undefined
     const text = (t: string, style = s, link = href, fld?: string, fn?: number) =>
       sink.push({ t: 'text', text: t, s: style, href: link, lk: link === href ? lk : undefined, src, d, cm, ...(tc ? { tc } : {}), ...(rp ? { rp } : {}), ...(fld ? { fld, fn } : {}) })
     for (const c of r.c) {

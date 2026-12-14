@@ -102,7 +102,11 @@ async function outOfStep(x: { client: DocumentClient; st: DocState; editor: Docx
     const held = pid === undefined ? undefined : doc.genXml.get(pid)
     if (held === undefined) continue
     const now = (await genParagraph(doc, { ...paraSpec(all.filter((p) => p.pid === pid)), pristine: false })).xml
-    if (now !== held) out.push(`${pid}: ${runsText(all.find((p) => p.pid === pid)!.runs as RRun[]).slice(0, 60)}`)
+    if (now === held) continue
+    let k = 0
+    while (now[k] === held[k]) k++
+    out.push(`${pid}: ${runsText(all.find((p) => p.pid === pid)!.runs as RRun[]).slice(0, 60)}`)
+    if (process.env.DEBUG_COLLAB) console.log(`  out of step ${pid}\n    worker: ${held.slice(Math.max(0, k - 160), k + 200)}\n    model:  ${now.slice(Math.max(0, k - 160), k + 200)}`)
   }
   return out
 }
@@ -140,6 +144,10 @@ const MIXES = {
   // a third of the steps put a comment on text, a picture in, make a list, or start / stop tracking changes; the
   // others are those of the usual mix (what a save numbers: comments, pictures, lists, suggestions)
   rich: { steps: 120, map: (x: number) => x },
+  // a third of the steps change the document as a whole or bring blocks in: the page's margins, a header or footer, a
+  // paragraph's style (and a style updated from one), a paste of paragraphs (a table now and then); the others are
+  // those of the usual mix
+  doc: { steps: 120, map: (x: number) => x },
 }
 type Mix = keyof typeof MIXES
 
@@ -157,6 +165,9 @@ const SUITE: [Mix, number[]][] = [
   // converted the paragraph: its worker and its model out of step); 3064 one run in five while runs were alike when the
   // first's keys were (a deletion of a collaborator's insertion joined a plain deletion, and lost that insertion)
   ['rich', [8, 14, 25, 39, 42, 43, 3064]],
+  // each failed while runs that looked alike under their paragraph's style joined, though their own properties differed
+  // (bold of the run's own under a bold style taken for the style's: lost, and the copies' files told apart)
+  ['doc', [1, 2, 5, 6, 11, 15]],
 ]
 const RUNS = ((): [Mix, number[]][] => {
   const { FUZZ_MIX: only, FUZZ_SEEDS: seeds, FUZZ_FROM: first } = process.env
@@ -194,6 +205,28 @@ describe('collab docx', () => {
         const n = plen(p.runs as RRun[])
         const o = Math.floor(rand() * (n + 1))
         const at = (o: number) => ({ a: { pa, o }, f: { pa, o } })
+        if (mix === 'doc' && rand() < 0.35) {
+          const y = rand()
+          const name = who === a ? 'Ann' : 'Bob'
+          steps.push(`${i} ${name} doc y=${y.toFixed(3)} ${p.pid}@${o}/${n} block ${bi}`)
+          if (y < 0.15) void who.editor.setPage({ ml: 50 + (i % 4) * 10, mr: 50 + (i % 3) * 10 })
+          else if (y < 0.3) void who.editor.setHeaderFooter({ parts: { [y < 0.22 ? 'header' : 'footer']: [{ text: y < 0.22 ? `${name} ${i}` : '{PAGE}', align: 'center' }] } })
+          else if (y < 0.5) {
+            who.editor.input.lastSel = at(o)
+            void who.editor.applyCanon((['h1', 'h2', 'title', 'normal'] as const)[i % 4])
+          } else if (y < 0.6 && n > 1) {
+            who.editor.input.lastSel = { a: { pa, o: 0 }, f: { pa, o: Math.min(n, 3) } }
+            who.editor.toggle('i')
+            if (p.sid) void who.editor.updateStyle(p.sid)
+          } else {
+            const table = y > 0.9 ? `<table><tr><td>t${i}</td><td>u</td></tr></table>` : ''
+            const html = `<p><b>${name[0]}p${i}</b> pasted</p>${table}<p>after ${i}</p>`
+            const data = { files: [], getData: (t: string) => (t === 'text/html' ? html : '') } as unknown as DataTransfer
+            who.editor.pasteRich(at(o), data)
+          }
+          if (rand() < 0.5) await sleep(Math.floor(rand() * 4))
+          continue
+        }
         if (mix === 'rich' && rand() < 0.35) {
           const y = rand()
           const name = who === a ? 'Ann' : 'Bob'

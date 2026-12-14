@@ -255,3 +255,23 @@ describe('pictures the editor puts in are numbered by where they stand, not by h
     expect(once).toContain('<pic:cNvPr id="9001" name="Picture"/>')
   })
 })
+
+describe('runs that look alike under their style keep what is their own', () => {
+  test('bold of a run of its own, in a paragraph whose style is bold, stays the run’s when the paragraph is edited', async () => {
+    const styles = '<w:style w:type="paragraph" w:styleId="Strong"><w:name w:val="Strong"/><w:rPr><w:b/></w:rPr></w:style>'
+    const body = '<w:p><w:pPr><w:pStyle w:val="Strong"/></w:pPr><w:r><w:t xml:space="preserve">Plain </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r><w:r><w:t xml:space="preserve"> tail</w:t></w:r></w:p>'
+    const events: { event: string; data: any }[] = []
+    const engine = new Engine((event, data) => events.push({ event, data }))
+    await engine.open(await bareDocx(body, { styles }), {})
+    await engine.call('docx.start', [])
+    const [p] = events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).filter((b): b is Paragraph => b.t === 'p')
+    // all three look bold (the style's, the run's own): the model keeps them apart all the same
+    expect(p.runs.map((r) => (r.t === 'text' ? r.text : r.t))).toEqual(['Plain ', 'bold', ' tail'])
+    const runs = p.runs.map((r, i) => (i === 2 && r.t === 'text' ? { ...r, text: r.text + '!' } : r))
+    await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([{ ...p, runs, edited: true }])] }])
+    const xml = await (await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))).text('word/document.xml')
+    // (with another style, or none, "bold" is still bold)
+    expect(xml).toContain('<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">bold</w:t></w:r>')
+  })
+})
+
