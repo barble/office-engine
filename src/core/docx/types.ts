@@ -86,9 +86,9 @@ export interface ParaStyle {
 export type SrcRef = [pid: number, run: number, obj?: number]
 
 /** run children that become an object of their own in the model (local names) */
-export const RUN_OBJECTS: ReadonlySet<string> = new Set(['drawing', 'pict', 'object', 'footnoteReference', 'endnoteReference'])
+export const RUN_OBJECTS: ReadonlySet<string> = new Set(['drawing', 'pict', 'object', 'footnoteReference', 'endnoteReference', 'sym'])
 /** run children that become text in the model (local names) */
-export const RUN_TEXT: ReadonlySet<string> = new Set(['t', 'delText', 'tab', 'br', 'cr', 'noBreakHyphen', 'softHyphen', 'sym'])
+export const RUN_TEXT: ReadonlySet<string> = new Set(['t', 'delText', 'tab', 'br', 'cr', 'noBreakHyphen', 'softHyphen'])
 
 /**
  * Direct formatting changed by the user (written back as explicit run properties).
@@ -175,7 +175,17 @@ export type Inline =
    * `math`: a TeX formula (Markdown `$…$` / `$$…$$`), drawn from its TeX and saved back as it was written
    */
   /** `fld`: a simple field the PDF layout works out again (PAGEREF, DATE…), by its instruction */
-  | { t: 'ref'; text: string; s: RunStyle; src?: SrcRef; tc?: TrackMark; math?: TexMath; ptab?: PTab; note?: NoteRef; fld?: string }
+  | { t: 'ref'; text: string; s: RunStyle; src?: SrcRef; tc?: TrackMark; math?: TexMath; ptab?: PTab; note?: NoteRef; fld?: string; sym?: SymChar }
+
+/**
+ * A symbol character (w:sym): a glyph of a symbol font picked by its code, not a letter. `char` is the code as the file
+ * has it ("F0E0" is Wingdings' arrow, which reads as "à" in any other font), so it is written back as it was and never
+ * turned into text; the object shows the glyph in its font and counts as one character when editing.
+ */
+export interface SymChar {
+  font?: string
+  char: string
+}
 
 /** a footnote / endnote reference: the kind and the note's w:id */
 export type NoteRef = ['foot' | 'end', string]
@@ -335,6 +345,8 @@ export type SpecRun =
   | { obj: 'field'; kind: 'PAGE' | 'NUMPAGES'; instr?: string; set?: RunSet; cm?: string[] }
   /** a TeX formula with no source run (pasted): written as a new equation */
   | { obj: 'math'; math: TexMath; cm?: string[]; tc?: TrackMark }
+  /** a symbol character with no source run (pasted from another document): written as a new w:sym */
+  | { obj: 'sym'; sym: SymChar; cm?: string[]; tc?: TrackMark }
 
 export interface ParaSpec {
   pid: number

@@ -22,8 +22,30 @@ export type POp =
   /** puts the slide touched by op `target` back to its state before (`prev`) / after (`next`) it */
   | { t: 'revert'; id: string; target: string; which: 'prev' | 'next' }
 
+/** the largest shape id (`cNvPr@id` is an xsd:unsignedInt; tools that read it as a signed 32-bit integer stop here) */
+const MAX_SHAPE_ID = 0x7fffffff
+
+/**
+ * The id of a shape about to be inserted or duplicated, chosen once by whoever creates it (the client making the edit,
+ * before the operation is shared) and carried in the operation: every replica, a rebase and `compact` use it. Counted
+ * up on each replica (the slide's largest id + 1) two people inserting at once both got 4, and the next edit of one
+ * of them ("move my new shape") hit the other's shape after the merge. 31 random bits: practically unique on a slide
+ * (on a slide of 1000 shapes, an id is taken once in about 2 million inserts); the rare collision falls back to counting (`allocIds`).
+ */
+export function newShapeId(): number {
+  const a = new Uint32Array(1)
+  do crypto.getRandomValues(a)
+  while ((a[0] & MAX_SHAPE_ID) === 0)
+  return a[0] & MAX_SHAPE_ID
+}
+
 export function transformP(op: POp, prior: POp): POp | null {
-  if (prior.t === 'slides' && prior.op.op === 'delete' && 'slide' in op && op.slide === prior.op.path) return null
+  if (prior.t === 'slides' && prior.op.op === 'delete') {
+    if ('slide' in op && op.slide === prior.op.path) return null
+    // a comment on the deleted slide: deleting the slide took its comments, one set at the same time would bring one back
+    // (in the replicas that applied the deletion first it was left in the list, with no slide to be written to)
+    if (op.t === 'comment' && op.c?.at && 'slide' in op.c.at && op.c.at.slide === prior.op.path) return null
+  }
   return op
 }
 

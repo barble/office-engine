@@ -115,7 +115,7 @@ export function getAttr(n: RNode, name: string, loose = false): string | undefin
   ATTR_RE.lastIndex = 0
   let m: RegExpExecArray | null
   while ((m = ATTR_RE.exec(n.a))) {
-    if (m[1] === name || (loose && local(m[1]) === name)) return unescape(m[3] ?? m[4] ?? '')
+    if (m[1] === name || (loose && local(m[1]) === name)) return attrText(m[3] ?? m[4] ?? '')
   }
   return undefined
 }
@@ -189,8 +189,18 @@ export function escText(s: string): string {
   return s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\uFFFE\uFFFF]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
+/**
+ * Text as the value of an attribute. A tab, a line feed and a carriage return are written as character references:
+ * a parser turns them raw in an attribute value into spaces (XML 1.0 §3.3.3, attribute-value normalization), so a
+ * filter value, an alt text or a note author with a line break in it would read back with a space instead.
+ */
 export function escAttr(s: string): string {
-  return escText(s).replace(/"/g, '&quot;')
+  return escText(s).replace(/"/g, '&quot;').replace(/\t/g, '&#9;').replace(/\n/g, '&#10;').replace(/\r/g, '&#13;')
+}
+
+/** an attribute value as written as what it stands for: tab, line feed and carriage return as written are spaces (see `attrValue` in xml.ts) */
+function attrText(raw: string): string {
+  return unescape(/[\t\n\r]/.test(raw) ? raw.replace(/\r\n|[\t\n\r]/g, ' ') : raw)
 }
 
 function unescape(s: string): string {

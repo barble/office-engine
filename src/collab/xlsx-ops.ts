@@ -1,6 +1,7 @@
 /** XLSX collaboration operations (shared by the main-thread adapter and the worker) + their transforms. */
 import { renameSheetInFormula, shiftFormula, translateFormula } from '../core/xlsx/formula'
-import type { CellInput, ClipCell, FindOptions, FmtPatch, Range, SheetOp } from '../core/xlsx/types'
+import type { CellInput, ClipCell, FindOptions, Range, SheetOp } from '../core/xlsx/types'
+import type { FmtPatchX } from '../core/xlsx/editor'
 import { numberSyntax } from '../core/number-input'
 import type { CommentOp } from './comments'
 
@@ -16,7 +17,8 @@ export type PBookOp =
 export type XOp =
   /** `locale`: the tag numbers were typed in, for every replica to read them alike (left out: a decimal point); `validate`: to be checked here before it is shared, never sent */
   | { t: 'set'; id: string; sheet: string; cells: CellInput[]; locale?: string; validate?: boolean }
-  | { t: 'fmt'; id: string; sheet: string; range: Range; patch: FmtPatch }
+  /** `patch.style`: a paint-format op names its format as content (see `XfSpec`); `patch.xf` is what versions before sent, an index of the sender's table */
+  | { t: 'fmt'; id: string; sheet: string; range: Range; patch: FmtPatchX }
   /** `name`: the sheet's name where the operation was made, for rows / columns inserted or deleted (formulas typed meanwhile elsewhere read it by that name) */
   | { t: 'sheet'; id: string; sheet: string; op: SheetOp; name?: string }
   | { t: 'replace'; id: string; sheet: string; query: string; by: string; opts?: FindOptions; at?: { r: number; c: number } }
@@ -37,6 +39,14 @@ export function shiftIdx(x: number, at: number, n: number): number | null {
   if (n >= 0) return x >= at ? x + n : x
   const d = -n
   return x < at ? x : x < at + d ? null : x - d
+}
+
+/**
+ * where an insert at `at` goes after `n` items were inserted (n > 0) or deleted (n < 0) at `p`: an insert at the same place
+ * goes after the one before it, one into deleted items goes where they were
+ */
+export function shiftInsert(at: number, p: number, n: number): number {
+  return n >= 0 ? (at >= p ? at + n : at) : at < p ? at : at < p - n ? p : at + n
 }
 
 /** inclusive span [a, b] after an insert / delete; null when entirely deleted */
@@ -63,7 +73,7 @@ function shiftSheetOp(op: SheetOp, axis: 'row' | 'col', at: number, n: number): 
     case 'insertCols': {
       if ((op.op === 'insertRows') !== (axis === 'row')) return op
       // concurrent insert at the same place: the one sequenced first stays first
-      const x = n >= 0 ? (op.at >= at ? op.at + n : op.at) : op.at < at ? op.at : op.at < at - n ? at : op.at + n
+      const x = shiftInsert(op.at, at, n)
       return x === op.at ? op : { ...op, at: x }
     }
     case 'deleteRows':
@@ -173,15 +183,10 @@ function mapFormulas(op: XOp, fn: (f: string) => string): XOp {
   return op
 }
 
-/**
- * `op` after a sort that moved the rows of `range` as `order` says (row i of the range now holds the row that was
- * `order[i]`): what it writes to a cell of one of those rows goes where the row went, a formula it types reading the
- * cells it read. Typed at the same moment as the sort, it was meant for the row, not for the place.
- */
-function overSort(op: XOp, range: Range, order: number[]): XOp {
-  if (order.length !== range.r1 - range.r0 + 1) return op
+/** where row `r` goes when the rows of `range` are sorted as `order` says (a cell outside the range, or `c0..c1` not inside its columns, stays) */
+function sortedRow(range: Range, order: number[]): (r: number, c0: number, c1?: number) => number {
   let to: number[] | undefined
-  const row = (r: number, c0: number, c1 = c0) => {
+  return (r, c0, c1 = c0) => {
     if (r < range.r0 || r > range.r1 || c0 < range.c0 || c1 > range.c1) return r
     if (!to) {
       to = new Array<number>(order.length)
@@ -189,6 +194,16 @@ function overSort(op: XOp, range: Range, order: number[]): XOp {
     }
     return range.r0 + (to[r - range.r0] ?? r - range.r0)
   }
+}
+
+/**
+ * `op` after a sort that moved the rows of `range` as `order` says (row i of the range now holds the row that was
+ * `order[i]`): what it writes to a cell of one of those rows goes where the row went, a formula it types reading the
+ * cells it read. Typed at the same moment as the sort, it was meant for the row, not for the place.
+ */
+function overSort(op: XOp, range: Range, order: number[]): XOp {
+  if (order.length !== range.r1 - range.r0 + 1) return op
+  const row = sortedRow(range, order)
   if (op.t === 'set') {
     let changed = false
     const cells = op.cells.map((c) => {
@@ -273,6 +288,13 @@ function transformComment(op: Extract<XOp, { t: 'comment' }>, prior: XOp): XOp |
   const at = op.c?.at
   if (!at || !('sheet' in at)) return op
   if (prior.t === 'book') return prior.op.op === 'delete' && prior.op.path === at.sheet ? null : op
+  // a sort moves the threads of its cells with their rows (the editor does): a comment set meanwhile was meant for the thread
+  if (prior.t === 'sheet' && prior.op.op === 'sort' && prior.op.order && prior.sheet === at.sheet) {
+    const { range, order } = prior.op
+    if (order.length !== range.r1 - range.r0 + 1) return op
+    const r = sortedRow(range, order)(at.r, at.c)
+    return r === at.r ? op : { ...op, c: { ...op.c!, at: { ...at, r } } }
+  }
   if (prior.t !== 'sheet' || !STRUCTURAL.has(prior.op.op) || prior.sheet !== at.sheet) return op
   const p = prior.op as { op: string; at: number; n: number }
   const row = p.op.endsWith('Rows')
@@ -298,7 +320,17 @@ const formats = (op: XOp) => {
   return op.cells.some((c) => /^\s*[=+@-]|[$€£¥₫₩₹₽₱฿%]|^\s*\d{1,3}(,\d{3})+|^\s*\d{1,4}[-/]\d{1,2}[-/]\d{1,4}/.test(c.input) || local(c.input))
 }
 
-export function footprint(op: XOp): { sheet: string; range: Range } | null {
+export interface Foot {
+  sheet: string
+  range: Range
+}
+
+/**
+ * Everything an operation reads or writes, as one place per sheet it touches: two operations whose places do not meet
+ * give the same document in either order, and are not rebased over each other (see `conflictsX`). A place too small
+ * would let two that do not commute pass; one too large costs a rebase only.
+ */
+export function footprints(op: XOp): Foot[] {
   switch (op.t) {
     case 'set': {
       let r0 = Infinity
@@ -312,25 +344,60 @@ export function footprint(op: XOp): { sheet: string; range: Range } | null {
         c1 = Math.max(c1, c.c)
       }
       // text with line breaks grows its row
-      return { sheet: op.sheet, range: multiline(op) ? { ...ALL, r0, r1 } : { r0, c0, r1, c1 } }
+      return [{ sheet: op.sheet, range: multiline(op) ? { ...ALL, r0, r1 } : { r0, c0, r1, c1 } }]
     }
     case 'fmt':
-      return { sheet: op.sheet, range: op.range }
+      return [{ sheet: op.sheet, range: op.range }]
     case 'replace':
-      return { sheet: op.sheet, range: op.at ? { r0: op.at.r, c0: op.at.c, r1: op.at.r, c1: op.at.c } : ALL }
+      return [{ sheet: op.sheet, range: op.at ? { r0: op.at.r, c0: op.at.c, r1: op.at.r, c1: op.at.c } : ALL }]
     case 'sheet': {
       const o = op.op
+      if (o.op === 'paste') {
+        // the cells it writes are those it carries, wherever its `range` says (a host may give a corner only); a cut one
+        // also clears nothing itself, but its source is part of it, and the formulas it rewrites are told apart in `conflictsX`
+        const h = o.cells.length
+        const w = Math.max(0, ...o.cells.map((row) => row.length))
+        const dest: Range = { r0: o.range.r0, c0: o.range.c0, r1: Math.max(o.range.r1, o.range.r0 + h - 1), c1: Math.max(o.range.c1, o.range.c0 + w - 1) }
+        const out: Foot[] = [{ sheet: op.sheet, range: dest }]
+        if (o.moved && o.from) out.push({ sheet: o.from.sheet, range: { r0: o.from.r0, c0: o.from.c0, r1: o.from.r0 + Math.max(h, 1) - 1, c1: o.from.c0 + Math.max(w, 1) - 1 } })
+        return out
+      }
+      // (it reads its key column, which may lie outside the cells it moves)
+      if (o.op === 'sort') return [{ sheet: op.sheet, range: { ...o.range, c0: Math.min(o.range.c0, o.col), c1: Math.max(o.range.c1, o.col) } }]
       // (a filter operation shows and hides rows of the sheet's filter, wherever it is: the whole sheet)
-      if ('range' in o && o.range && o.op !== 'filter') return { sheet: op.sheet, range: o.range }
-      if (o.op === 'hideRows') return { sheet: op.sheet, range: { ...ALL, r0: o.a, r1: o.b } }
-      if (o.op === 'hideCols') return { sheet: op.sheet, range: { ...ALL, c0: o.a, c1: o.b } }
-      if (o.op === 'colWidth') return { sheet: op.sheet, range: { ...ALL, c0: o.c0, c1: o.c1 } }
-      if (o.op === 'rowHeight') return { sheet: op.sheet, range: { ...ALL, r0: o.r0, r1: o.r1 } }
-      return { sheet: op.sheet, range: ALL }
+      if ('range' in o && o.range && o.op !== 'filter') return [{ sheet: op.sheet, range: o.range }]
+      if (o.op === 'hideRows') return [{ sheet: op.sheet, range: { ...ALL, r0: o.a, r1: o.b } }]
+      if (o.op === 'hideCols') return [{ sheet: op.sheet, range: { ...ALL, c0: o.a, c1: o.b } }]
+      if (o.op === 'colWidth') return [{ sheet: op.sheet, range: { ...ALL, c0: o.c0, c1: o.c1 } }]
+      if (o.op === 'rowHeight') return [{ sheet: op.sheet, range: { ...ALL, r0: o.r0, r1: o.r1 } }]
+      return [{ sheet: op.sheet, range: ALL }]
     }
     default:
-      return null
+      return []
   }
+}
+
+/** the first place of `footprints` (null: the operation reads and writes no cells) */
+export function footprint(op: XOp): Foot | null {
+  return footprints(op)[0] ?? null
+}
+
+/** a cut and pasted block: every formula of the workbook that reads the cells cut is rewritten to read them where they went */
+const cut = (o: XOp) => o.t === 'sheet' && o.op.op === 'paste' && !!o.op.moved
+
+/**
+ * An operation that writes formulas, or moves them, wherever they are read: what a cut and paste rewrites in them
+ * goes before or after, with another result (the formula typed while the cells were cut reads them where they were
+ * or where they went).
+ */
+const formulas = (o: XOp) => (o.t === 'set' && o.cells.some((c) => c.input.length > 1 && c.input[0] === '=')) || o.t === 'replace' || (o.t === 'sheet' && (o.op.op === 'paste' || o.op.op === 'fill' || o.op.op === 'sort'))
+
+/** a comment set on a cell that a sort of the pending / remote ops moves */
+const commentMoved = (o: XOp, p: XOp) => {
+  if (o.t !== 'comment' || p.t !== 'sheet' || p.op.op !== 'sort') return false
+  const at = o.c?.at
+  const g = p.op.range
+  return !!at && 'sheet' in at && at.sheet === p.sheet && at.r >= g.r0 && at.r <= g.r1 && at.c >= g.c0 && at.c <= g.c1
 }
 
 const overlap = (a: Range, b: Range) => a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1
@@ -350,12 +417,21 @@ export function conflictsX(pending: XOp[], remote: XOp[]): boolean {
   const cids = new Set(pending.flatMap((o) => (o.t === 'comment' ? [o.cid] : [])))
   if (remote.some((o) => o.t === 'comment' && cids.has(o.cid))) return true
   if (pending.some((o) => o.t === 'revert' || isStructural(o))) return true
-  // derived styles are appended to one table: keep its order identical everywhere
-  const styles = (o: XOp) => (o.t === 'fmt' && o.patch.xf === undefined && !o.patch.clear) || multiline(o) || formats(o)
+  // derived styles are appended to one table: keep its order identical everywhere (a paint format that carries its
+  // format as content may append it too: it is adopted into each table)
+  const styles = (o: XOp) =>
+    (o.t === 'fmt' && !o.patch.clear && (o.patch.xf === undefined || o.patch.style !== undefined)) || (o.t === 'sheet' && o.op.op === 'paste' && !!o.op.styles) || multiline(o) || formats(o)
   if (pending.some(styles) && remote.some(styles)) return true
-  const fp = remote.map(footprint)
-  return pending.some((p) => {
-    const a = footprint(p)
-    return !!a && fp.some((b) => !!b && b.sheet === a.sheet && overlap(a.range, b.range))
-  })
+  // The rules of a sheet (data validations) are one list, in order (a cell takes the first rule that has it), and a
+  // rule some of whose cells a change takes is cut in pieces: two changes of the rules of one sheet give the same list
+  // only in one order, even on cells apart (a rule put on B1 and one on B3, the rule A1:C3 had there cut in other
+  // pieces). The one the hub sequenced first is applied first everywhere.
+  const rules = new Set(pending.flatMap((o) => (o.t === 'sheet' && o.op.op === 'validate' ? [o.sheet] : [])))
+  if (rules.size && remote.some((o) => o.t === 'sheet' && o.op.op === 'validate' && rules.has(o.sheet))) return true
+  // a cut and paste rewrites formulas outside its cells: whatever writes formulas on the other side meets it
+  if ((pending.some(cut) && remote.some((o) => cut(o) || formulas(o))) || (remote.some(cut) && pending.some((o) => cut(o) || formulas(o)))) return true
+  // a sort moves the threads of comments with their rows: a comment set on one of them is placed where the sort found it
+  if (pending.some((p) => remote.some((r) => commentMoved(r, p)))) return true
+  const fp = remote.flatMap(footprints)
+  return pending.some((p) => footprints(p).some((a) => fp.some((b) => b.sheet === a.sheet && overlap(a.range, b.range))))
 }

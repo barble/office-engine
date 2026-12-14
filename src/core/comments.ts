@@ -43,8 +43,16 @@ export interface CommentThread {
   replies: DocComment[]
 }
 
-/** the threads of a comment list (replies whose root is gone are left out), roots in list order */
-export function threadsOf(list: Iterable<DocComment>): CommentThread[] {
+const cmp = (a: string | number, b: string | number) => (a < b ? -1 : a > b ? 1 : 0)
+
+/**
+ * The threads of a comment list (replies whose root is gone are left out): roots in list order, or, given `rank` (the
+ * place of a comment in the file it was read from, none for a new one), those read in the file's order and the new
+ * ones after them by time; replies by time. Ties go to the file's order, then to the id: the order is the comments'
+ * own, never the order in which they were added (two replicas that took the same comments in another order list
+ * them alike, and so does a comment deleted and brought back).
+ */
+export function threadsOf(list: Iterable<DocComment>, rank?: (id: string) => number): CommentThread[] {
   const out: CommentThread[] = []
   const byId = new Map<string, CommentThread>()
   const replies: DocComment[] = []
@@ -56,8 +64,10 @@ export function threadsOf(list: Iterable<DocComment>): CommentThread[] {
       out.push(t)
     }
   }
+  const at = rank ?? (() => Infinity)
   for (const r of replies) byId.get(r.parent!)?.replies.push(r)
-  for (const t of out) t.replies.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0))
+  for (const t of out) t.replies.sort((a, b) => cmp(a.time, b.time) || cmp(at(a.id), at(b.id)) || cmp(a.id, b.id))
+  if (rank) out.sort((a, b) => cmp(at(a.root.id), at(b.root.id)) || cmp(a.root.time, b.root.time) || cmp(a.root.id, b.root.id))
   return out
 }
 
@@ -99,6 +109,49 @@ export function newGuid(): string {
   // version 4, variant 10xx
   const v = h.slice(0, 12) + '4' + h.slice(13, 16) + ((parseInt(h[16], 16) & 3) | 8).toString(16).toUpperCase() + h.slice(17)
   return `{${v.slice(0, 8)}-${v.slice(8, 12)}-${v.slice(12, 16)}-${v.slice(16, 20)}-${v.slice(20, 32)}}`
+}
+
+/** a 128-bit hash of `s` (cyrb128): to name things, not to authenticate them */
+function hash128(s: string): number[] {
+  let h1 = 1779033703
+  let h2 = 3144134277
+  let h3 = 1013904242
+  let h4 = 2773480762
+  for (let i = 0; i < s.length; i++) {
+    const k = s.charCodeAt(i)
+    h1 = h2 ^ Math.imul(h1 ^ k, 597399067)
+    h2 = h3 ^ Math.imul(h2 ^ k, 2869860233)
+    h3 = h4 ^ Math.imul(h3 ^ k, 951274213)
+    h4 = h1 ^ Math.imul(h4 ^ k, 2716044179)
+  }
+  h1 = Math.imul(h3 ^ (h1 >>> 18), 597399067)
+  h2 = Math.imul(h4 ^ (h2 >>> 22), 2869860233)
+  h3 = Math.imul(h1 ^ (h3 >>> 17), 951274213)
+  h4 = Math.imul(h2 ^ (h4 >>> 19), 2716044179)
+  h1 ^= h2 ^ h3 ^ h4
+  h2 ^= h1
+  h3 ^= h1
+  h4 ^= h1
+  return [h1 >>> 0, h2 >>> 0, h3 >>> 0, h4 >>> 0]
+}
+
+/**
+ * A GUID made from `seed`, in Office's form: the same seed gives the same GUID on every replica and at every save. For
+ * what a writer must name and the document does not (a new person, a mention): a random one would make two replicas
+ * that hold the same comments write two different files, and the same replica a new file at each save.
+ */
+export function guidFrom(seed: string): string {
+  const h = hash128(seed)
+    .map((x) => x.toString(16).padStart(8, '0'))
+    .join('')
+    .toUpperCase()
+  const v = h.slice(0, 12) + '4' + h.slice(13, 16) + ((parseInt(h[16], 16) & 3) | 8).toString(16).toUpperCase() + h.slice(17)
+  return `{${v.slice(0, 8)}-${v.slice(8, 12)}-${v.slice(12, 16)}-${v.slice(16, 20)}-${v.slice(20, 32)}}`
+}
+
+/** a DOCX paraId made from `seed` (8 hex digits, nonzero, below 0x80000000 as Word requires): see `guidFrom` */
+export function paraIdFrom(seed: string): string {
+  return ((hash128(seed)[0] % 0x7ffffffe) + 1).toString(16).toUpperCase().padStart(8, '0')
 }
 
 /** a DOCX durable id: 8 hex digits, below 0x7FFFFFFF as Word requires */
@@ -194,8 +247,16 @@ export class CommentStore<Orig = unknown> {
     return !this.touched.has(id) && this.orig.has(id)
   }
 
-  /** the thread roots, and the replies of each root that is there, in time order */
+  /** the place of each comment read in the file's order (`orig` is filled once, as the file is read) */
+  private ranks?: Map<string, number>
+
+  /**
+   * The thread roots, and the replies of each root that is there, in one order whatever the order of the edits that
+   * made them (see `threadsOf`): what a format writes from it is the same on every replica.
+   */
   threads(): CommentThread[] {
-    return threadsOf(this.map.values())
+    if (this.ranks?.size !== this.orig.size) this.ranks = new Map([...this.orig.keys()].map((k, i) => [k, i]))
+    const ranks = this.ranks
+    return threadsOf(this.map.values(), (id) => ranks.get(id) ?? Infinity)
   }
 }

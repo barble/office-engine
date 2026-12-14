@@ -14,7 +14,7 @@ import {
   border, borderCss, merge, mergePs, readMargins, readPPr, readRPr, readTableBorders, shading, StyleSheet, tabLeader, type NumPr,
 } from './styles'
 import type {
-  Block, CellBorders, DocxMeta, Float, ShapeGeo, HeaderFooters, HFKind, Inline, ListMarker, PageBorders, PageSet, PageSetup, Paragraph, ParaStyle, PTab, RunSet, RunStyle, SectExtra, SrcRef, Table, TrackMark, TableCell, TableRow, WordArt,
+  Block, CellBorders, DocxMeta, Float, ShapeGeo, HeaderFooters, HFKind, Inline, ListMarker, PageBorders, PageSet, PageSetup, Paragraph, ParaStyle, PTab, RunSet, RunStyle, SectExtra, SrcRef, SymChar, Table, TrackMark, TableCell, TableRow, WordArt,
 } from './types'
 import { DEFAULT_PAGE, RUN_OBJECTS, RUN_TEXT } from './types'
 import { PAGE_FIELD } from './spec'
@@ -387,8 +387,10 @@ const pick = (o: { src?: SrcRef }, _k: 'src'): { src?: SrcRef } => (o.src ? { sr
 const RUN_KNOWN = new Set([
   'rPr', 'fldChar', 'instrText', 't', 'delText', 'tab', 'ptab', 'br', 'cr', 'noBreakHyphen', 'softHyphen', 'sym', 'drawing', 'commentReference',
   'pict', 'object', 'footnoteReference', 'endnoteReference', 'lastRenderedPageBreak', 'annotationRef', 'footnoteRef', 'endnoteRef', 'separator',
-  'continuationSeparator', 'pgNum', 'dayShort', 'dayLong', 'monthShort', 'monthLong', 'yearShort', 'yearLong', 'contentPart', 'ruby',
+  'continuationSeparator', 'contentPart', 'ruby',
 ])
+// (not w:pgNum, w:dayShort, w:monthLong…: the current page number and date of the legacy header fields are shown by Word and
+// carry no text here, so a run of one is kept as it is, or an edit of the paragraph would drop it)
 
 /** Paragraphs of a body item (root included) in preorder. */
 export function collectParas(roots: XEl[], into = new Map<XEl, number>()): Map<XEl, number> {
@@ -429,6 +431,8 @@ export class Converter {
   /** the wrapper elements (content control, smart tag…) the runs being read lie in, by number */
   private wraps: number[] = []
   private wrapSeq = 0
+  /** points (bookmarks, ranges…) met so far: the text either side of one is not one run (see `rp`) */
+  private pointSeq = 0
   private tableDepth = 0
   private cur?: { pid?: number; runs: Map<XEl, number>; forced?: ConvHooks['forced'] }
   /** inlines made so far (a run that makes none is kept as an opaque one) */
@@ -644,7 +648,10 @@ export class Converter {
           const id = c.a['r:id']
           const target = id ? this.rels.get(id)?.target : c.a.anchor ? '#' + c.a.anchor : undefined
           const link = id ? 'r:' + id : c.a.anchor ? 'a:' + c.a.anchor : undefined
+          // (each w:hyperlink is its own: two of one target can differ in tooltip, frame…, and the writer carries those along)
+          this.wraps.push(++this.wrapSeq)
           this.inlines(c.c, base, target ?? href, link ?? lk, sink)
+          this.wraps.pop()
           break
         }
         case 'fldSimple': {
@@ -686,6 +693,19 @@ export class Converter {
         case 'commentRangeStart':
         case 'commentRangeEnd':
           this.rangeMark(c)
+          break
+        // a bookmark, a permission range, a move range: a point between two runs. The text on its two sides must not join
+        // into one run (see `rp`), or the point would have no place left: the writer puts it back between the source runs
+        // it stood between ("Pre <bookmarkStart/>marked<bookmarkEnd/> post" is not "Pre marked post")
+        case 'bookmarkStart':
+        case 'bookmarkEnd':
+        case 'permStart':
+        case 'permEnd':
+        case 'moveFromRangeStart':
+        case 'moveFromRangeEnd':
+        case 'moveToRangeStart':
+        case 'moveToRangeEnd':
+          this.pointSeq++
           break
         case 'oMath':
         case 'oMathPara': {
@@ -732,7 +752,7 @@ export class Converter {
       sink.push({ t: 'ref', text: textOfRuns(r), s, src, ...(tc ? { tc } : {}), ...(ptab ? { ptab } : {}) })
       return
     }
-    const rp = (rprExtra(rPr) ?? '') + (this.wraps.length ? '|w' + this.wraps.join('.') : '') || undefined
+    const rp = (rprExtra(rPr) ?? '') + (this.wraps.length ? '|w' + this.wraps.join('.') : '') + (this.pointSeq ? '|m' + this.pointSeq : '') || undefined
     const text = (t: string, style = s, link = href, fld?: string, fn?: number) =>
       sink.push({ t: 'text', text: t, s: style, href: link, lk: link === href ? lk : undefined, src, d, cm, ...(tc ? { tc } : {}), ...(rp ? { rp } : {}), ...(fld ? { fld, fn } : {}) })
     for (const c of r.c) {
@@ -797,8 +817,15 @@ export class Converter {
           text('\u00AD')
           break
         case 'sym': {
+          // a symbol is an object of its own: shown as its glyph in its font, but kept as the code and font the file has
+          // (as text it was written back as the letter the code reads as in a normal font: Wingdings F0E0, an arrow, became "à")
+          if (hidden) break
           const code = parseInt(c.a.char ?? '', 16)
-          if (code) text(String.fromCharCode(code >= 0xf000 ? code - 0xf000 : code), { ...s, font: c.a.font ? `"${c.a.font}", ${s.font ?? 'serif'}` : s.font })
+          if (!code) break
+          const font = c.a.font
+          const sy: SymChar = { ...(font ? { font } : {}), char: c.a.char!.toUpperCase() }
+          const style = { ...s, font: font ? `"${font}", ${s.font ?? 'serif'}` : s.font }
+          sink.push({ t: 'ref', text: String.fromCharCode(code >= 0xf000 ? code - 0xf000 : code), s: style, sym: sy, ...pick({ src: objSrc(c) }, 'src'), ...(tc ? { tc } : {}) })
           break
         }
         case 'drawing':

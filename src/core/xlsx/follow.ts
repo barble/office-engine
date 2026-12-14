@@ -1,11 +1,19 @@
 /**
  * What else in a workbook points at the cells of a sheet, besides formulas: filters, links, validations, conditional
- * formats and page breaks of the sheet itself; defined names (named ranges, print areas), tables, the anchors of
- * pictures and charts, and the cells a chart draws. All of it follows the cells when rows / columns are inserted or
+ * formats and page breaks of the sheet itself (and, on the other sheets, the formulas of their conditional formats and
+ * validations and the locations of their links, which may name it); the ones Excel 2010 and later keep in a sheet's
+ * extension list (x14 validations, conditional formats, sparklines); defined names (named ranges, print areas),
+ * tables, pivot tables and the source of their cache, the anchors of pictures and charts, the cells a chart draws, the
+ * cells form controls and shapes are linked to. All of it follows the cells when rows / columns are inserted or
  * deleted, and names the sheet as it is called when it is renamed.
+ *
+ * Left as the file has it, on purpose: the references of other workbooks (`xl/externalLinks`: they name cells of
+ * files we do not hold), scenarios' `inputCells` and consolidation `dataRef`s (rare, and a deleted cell cannot be
+ * told from a moved one without the scenario's own sheet), and a reference to this sheet written in a form control
+ * or a shape of ANOTHER sheet (it names the sheet; only the references a sheet's own controls make are followed).
  */
 import type { OpcPackage } from '../opc'
-import { escText, getAttr, isNode, kidOf, kidsOf, local, parseRaw, prefixOf, rootEl, serialize, setAttr, textContent, el, type RChild, type RNode } from '../raw'
+import { escAttr, escText, getAttr, isNode, kidOf, kidsOf, local, parseRaw, prefixOf, rootEl, serialize, setAttr, textContent, el, type RChild, type RNode } from '../raw'
 import { renameSheetInFormula, shiftFormula } from './formula'
 import { colName, MAX_COL, MAX_ROWS, parseRef } from './workbook'
 
@@ -70,19 +78,35 @@ export function shiftSqref(text: string, shifts: Shift[]): string | null {
 /** elements naming the cells they apply to, by the attribute that does */
 const REF_ATTR: Record<string, string> = {
   autoFilter: 'ref', sortState: 'ref', sortCondition: 'ref', hyperlink: 'ref', dataValidation: 'sqref', conditionalFormatting: 'sqref', protectedRange: 'sqref',
-  ignoredError: 'sqref',
+  ignoredError: 'sqref', cellWatch: 'r',
 }
-/** lists that go when their last entry does (a list without one is not valid), and the attribute counting the entries */
-const LISTS: Record<string, string | undefined> = { hyperlinks: undefined, dataValidations: 'count', protectedRanges: undefined, ignoredErrors: undefined, rowBreaks: 'count', colBreaks: 'count' }
-/** elements whose text is a formula */
+/**
+ * lists that go when their last entry does (a list without one is not valid), and the attribute counting the entries.
+ * (`conditionalFormattings`, `sparklines` and `sparklineGroups` are those of the extension list: x14.)
+ */
+const LISTS: Record<string, string | undefined> = {
+  hyperlinks: undefined, dataValidations: 'count', protectedRanges: undefined, ignoredErrors: undefined, rowBreaks: 'count', colBreaks: 'count',
+  cellWatches: undefined, conditionalFormattings: undefined, sparklines: undefined, sparklineGroups: undefined,
+}
+/**
+ * elements whose text is a formula. In the extension list (x14) a formula is `<xm:f>`, also inside `<x14:formula1>` and
+ * `<x14:cfvo>`: an element that holds elements is not the formula, its `<xm:f>` is.
+ */
 const FORMULAS = new Set(['formula', 'formula1', 'formula2', 'f'])
+
+/** a sheet whose rows / columns moved, named as the sheet that holds the part is NOT it (see `followNodes`) */
+export interface ForeignShift {
+  /** the sheet whose rows / columns moved (as it is called when the part is written) */
+  sheet: string
+  shift: Shift
+}
 
 /**
  * What follows `</sheetData>` in a sheet (up to and without `</worksheet>`), after rows / columns moved (`shifts`,
  * in the order they were made) and sheets were renamed (`renames`: [old, new]).
  */
-export function followSheetTail(xml: string, shifts: Shift[], renames: [string, string][], sheetName: string): string {
-  if (!shifts.length && !renames.length) return xml
+export function followSheetTail(xml: string, shifts: Shift[], renames: [string, string][], sheetName: string, foreign: ForeignShift[] = []): string {
+  if (!shifts.length && !renames.length && !foreign.length) return xml
   // the tail ends with the tag that closes the sheet: not part of what is parsed
   const end = xml.lastIndexOf('</')
   if (end < 0) return xml
@@ -92,14 +116,19 @@ export function followSheetTail(xml: string, shifts: Shift[], renames: [string, 
   } catch {
     return xml
   }
-  return serialize(followNodes(nodes, shifts, renames, sheetName)) + xml.slice(end)
+  return serialize(followNodes(nodes, shifts, renames, sheetName, foreign)) + xml.slice(end)
 }
 
-/** Elements of a sheet's tail, with the rows / columns that moved and the sheets that were renamed: see `followSheetTail`. */
-export function followNodes(nodes: RChild[], shifts: Shift[], renames: [string, string][], sheetName: string): RChild[] {
+/**
+ * Elements of a sheet's tail, with the rows / columns that moved and the sheets that were renamed: see `followSheetTail`.
+ * `foreign`: rows / columns that moved in the OTHER sheets; what this sheet's formulas read of them follows (the
+ * ranges the elements apply to are this sheet's own: only `shifts` move those).
+ */
+export function followNodes(nodes: RChild[], shifts: Shift[], renames: [string, string][], sheetName: string, foreign: ForeignShift[] = []): RChild[] {
   const formula = (text: string) => {
     for (const [from, to] of renames) text = renameSheetInFormula(text, from, to)
     for (const s of shifts) text = shiftFormula(text, { sheet: sheetName, formulaSheet: sheetName, ...s })
+    for (const f of foreign) text = shiftFormula(text, { sheet: f.sheet, formulaSheet: sheetName, ...f.shift })
     return text
   }
   const walk = (list: RChild[]): RChild[] => {
@@ -111,6 +140,14 @@ export function followNodes(nodes: RChild[], shifts: Shift[], renames: [string, 
       }
       const name = local(n.q)
       const attr = REF_ATTR[name]
+      // x14 (extension list): the cells are an element, `<xm:sqref>`, not an attribute; with its cells gone the element is
+      const sq = shifts.length ? n.c.find((k): k is RNode => isNode(k) && local(k.q) === 'sqref') : undefined
+      if (sq) {
+        const ref = textContent(sq)
+        const next = shiftSqref(ref, shifts)
+        if (next === null) continue
+        if (next !== ref) sq.c = [escText(next)]
+      }
       if (attr && shifts.length) {
         const ref = getAttr(n, attr)
         if (ref !== undefined) {
@@ -126,11 +163,24 @@ export function followNodes(nodes: RChild[], shifts: Shift[], renames: [string, 
         const next = to === undefined ? undefined : formula(to)
         if (next !== undefined && next !== to) setAttr(n, 'location', next)
       }
-      if (FORMULAS.has(name) && n.c.length) {
+      // a value of a conditional format that is a formula (`<cfvo type="formula" val="$A$1"/>`)
+      if (name === 'cfvo' && getAttr(n, 'type') === 'formula') {
+        const val = getAttr(n, 'val')
+        const next = val === undefined ? undefined : formula(val)
+        if (next !== undefined && next !== val) setAttr(n, 'val', next)
+      }
+      if (FORMULAS.has(name) && n.c.length && !n.c.some(isNode)) {
         const text = textContent(n)
         const next = formula(text)
         if (next !== text) n.c = [escText(next)]
-      } else n.c = walk(n.c)
+      } else {
+        const held = n.c.some(isNode)
+        n.c = walk(n.c)
+        // an extension (or the list of them) whose content all went with its cells
+        if (held && (name === 'ext' || name === 'extLst') && !n.c.some(isNode)) continue
+        // a group of sparklines without one
+        if (name === 'sparklineGroup' && !kidOf(n, 'sparklines')) continue
+      }
       if (name === 'rowBreaks' || name === 'colBreaks') {
         // a page break is above a row / left of a column (`id`, 0-based): it goes with it, or to the one that takes its place
         const axis = name === 'rowBreaks' ? 'row' : 'col'
@@ -164,6 +214,53 @@ const chartFormulas = (xml: string, fn: (f: string) => string) =>
   })
 
 const isChart = (path: string) => /^xl\/charts\/[^/]+\.xml$/i.test(path)
+const isPivotCache = (path: string) => /^xl\/pivotCache\/pivotCacheDefinition[^/]*\.xml$/i.test(path)
+const isCtrlProp = (path: string) => /^xl\/ctrlProps\/[^/]+\.xml$/i.test(path)
+const isDrawing = (path: string) => /^xl\/drawings\/[^/]+\.xml$/i.test(path)
+
+/** the attributes of a form control (`<formControlPr>`) that name the cells it is linked to */
+const CONTROL_LINKS = ['fmlaLink', 'fmlaRange', 'fmlaGroup', 'fmlaTxbx']
+
+/** the attributes `attrs` of the elements `tag` (a regular expression source, without prefix) of `xml`, their values passed through `fn` */
+function mapAttrs(xml: string, tag: string, attrs: string[], fn: (value: string) => string): string {
+  const open = new RegExp(`<(?:[\\w.-]+:)?${tag}\\b(?:[^>"']|"[^"]*"|'[^']*')*>`, 'g')
+  return xml.replace(open, (el) =>
+    el.replace(new RegExp(`(\\s(?:${attrs.join('|')})=)(?:"([^"]*)"|'([^']*)')`, 'g'), (all, pre: string, a: string | undefined, b: string | undefined) => {
+      const v = textContent(a ?? b ?? '')
+      const w = fn(v)
+      return w === v ? all : `${pre}"${escAttr(w)}"`
+    }),
+  )
+}
+
+/** A sheet was renamed in the cells a form control or a shape of a drawing is linked to. */
+const renameLinks = (from: string, to: string) => (xml: string, path: string) =>
+  isCtrlProp(path) ? mapAttrs(xml, 'formControlPr', CONTROL_LINKS, (f) => renameSheetInFormula(f, from, to)) : mapAttrs(xml, '(?:sp|graphicFrame|cxnSp)', ['textlink'], (f) => renameSheetInFormula(f, from, to))
+
+/** A pivot cache whose data is cells of a sheet: `<worksheetSource ref sheet>`, by `fn` (text of `ref`, called for the ones of `sheet`). */
+function cacheSources(xml: string, sheet: string, fn: (ref: string) => string | null): string {
+  if (!xml.includes('worksheetSource')) return xml
+  const nodes = parseRaw(xml)
+  let changed = false
+  const walk = (list: RChild[]) => {
+    for (const n of list) {
+      if (!isNode(n)) continue
+      if (local(n.q) === 'worksheetSource') {
+        const ref = getAttr(n, 'ref')
+        const on = getAttr(n, 'sheet')
+        if (ref !== undefined && on !== undefined && on.toLowerCase() === sheet.toLowerCase()) {
+          const next = fn(ref)
+          if (next !== null && next !== ref) {
+            setAttr(n, 'ref', next)
+            changed = true
+          }
+        }
+      } else walk(n.c)
+    }
+  }
+  walk(nodes)
+  return changed ? serialize(nodes) : xml
+}
 
 /** `fn` over the text of each part of `paths` that the package has: the parts it changed */
 async function editParts(pkg: OpcPackage, paths: Iterable<string>, fn: (xml: string, path: string) => string): Promise<PartEdit[]> {
@@ -200,11 +297,34 @@ function definedNames(xml: string, fn: (f: string) => string): string {
 }
 
 /**
- * A sheet was renamed: the defined names are done with the list of sheets; here the charts that draw its cells.
+ * A sheet was renamed: the defined names are done with the list of sheets; here the charts that draw its cells, the
+ * pivot caches that read them, and the form controls and shapes linked to them.
  * (The validations and conditional formats of the sheets follow when they are written: `followSheetTail`.)
  */
-export function renameInCharts(pkg: OpcPackage, from: string, to: string): Promise<PartEdit[]> {
-  return editParts(pkg, pkg.paths().filter(isChart), (xml) => chartFormulas(xml, (f) => renameSheetInFormula(f, from, to)))
+export async function renameInCharts(pkg: OpcPackage, from: string, to: string): Promise<PartEdit[]> {
+  const parts = await editParts(pkg, pkg.paths().filter(isChart), (xml) => chartFormulas(xml, (f) => renameSheetInFormula(f, from, to)))
+  // (the name of the sheet a pivot cache reads: `sheet`, not a formula)
+  parts.push(...(await editParts(pkg, pkg.paths().filter(isPivotCache), (xml) => renameCacheSheet(xml, from, to))))
+  parts.push(...(await editParts(pkg, pkg.paths().filter((p) => isCtrlProp(p) || isDrawing(p)), renameLinks(from, to))))
+  return parts
+}
+
+/** the pivot cache of `xml` reads `to` where it read the sheet `from` */
+function renameCacheSheet(xml: string, from: string, to: string): string {
+  if (!xml.includes('worksheetSource')) return xml
+  const nodes = parseRaw(xml)
+  let changed = false
+  const walk = (list: RChild[]) => {
+    for (const n of list) {
+      if (!isNode(n)) continue
+      if (local(n.q) === 'worksheetSource' && getAttr(n, 'sheet')?.toLowerCase() === from.toLowerCase()) {
+        setAttr(n, 'sheet', to)
+        changed = true
+      } else walk(n.c)
+    }
+  }
+  walk(nodes)
+  return changed ? serialize(nodes) : xml
 }
 
 /** a header cell to write: a table got a column */
@@ -229,6 +349,13 @@ export async function followParts(pkg: OpcPackage, mainPath: string, sheetPath: 
   const of = (type: string) => [...(rels?.values() ?? [])].filter((r) => r.type.endsWith('/' + type) && !r.external).map((r) => r.target)
   parts.push(...(await editParts(pkg, of('table'), (xml) => followTable(xml, s, headers))))
   parts.push(...(await editParts(pkg, of('drawing'), (xml) => followDrawing(xml, s))))
+  // the pivot tables of the sheet (where they are) and the pivot caches that read it (what they read)
+  parts.push(...(await editParts(pkg, of('pivotTable'), (xml) => followPivotLocation(xml, s))))
+  parts.push(...(await editParts(pkg, pkg.paths().filter(isPivotCache), (xml) => cacheSources(xml, sheetName, (ref) => shiftSqref(ref, [s])))))
+  // the cells the sheet's own form controls and shapes are linked to
+  const own = (f: string) => shiftFormula(f, { sheet: sheetName, formulaSheet: sheetName, ...s })
+  parts.push(...(await editParts(pkg, of('ctrlProp'), (xml) => mapAttrs(xml, 'formControlPr', CONTROL_LINKS, own))))
+  parts.push(...(await editParts(pkg, of('drawing'), (xml) => mapAttrs(xml, '(?:sp|graphicFrame|cxnSp)', ['textlink'], own))))
   return { parts, headers }
 }
 
@@ -281,6 +408,20 @@ function followTable(xml: string, s: Shift, headers: NewHeader[]): string {
       if (moved) setAttr(st, 'ref', moved)
     }
   }
+  return serialize(nodes)
+}
+
+/** A pivot table after the shift: the cells it fills (`<location ref>`; the offsets of its header and data are relative to it). */
+function followPivotLocation(xml: string, s: Shift): string {
+  if (!xml.includes('location')) return xml
+  const nodes = parseRaw(xml)
+  const loc = kidOf(rootEl(nodes), 'location')
+  const ref = loc && getAttr(loc, 'ref')
+  if (!loc || !ref) return xml
+  const next = shiftSqref(ref, [s])
+  // all its cells deleted: left as it is (taking a pivot table out of a workbook is more than its part)
+  if (next === null || next === ref) return xml
+  setAttr(loc, 'ref', next)
   return serialize(nodes)
 }
 

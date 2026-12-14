@@ -1,4 +1,4 @@
-import { el, getAttr, isNode, kidsOf, parseRaw, rootEl, serialize } from './raw'
+import { el, getAttr, isNode, kidsOf, parseRaw, rootEl, serialize, setAttr } from './raw'
 import { normalize, ZipArchive } from './zip'
 import { rebuildZip, type PartData } from './zipwrite'
 import { decodeXml, kids, parseXml, utf8Declaration, type XEl } from './xml'
@@ -14,6 +14,14 @@ export interface Rel {
 }
 
 export type Rels = Map<string, Rel>
+
+/** what removing parts takes with it (see `OpcPackage.planRemoval`) */
+export interface RemovalPlan {
+  /** the parts that go: the ones asked for and the ones only they held up */
+  dropped: string[]
+  /** the parts that stay and had relationships to a removed part: the ids of those relationships, now gone */
+  referrers: { part: string; ids: string[] }[]
+}
 
 const MIME: Record<string, string> = dict({
   png: 'image/png',
@@ -200,6 +208,28 @@ export class OpcPackage {
     return id
   }
 
+  /** removes the relationships of `part` with the ids `ids` */
+  async removeRels(part: string, ids: Iterable<string>): Promise<void> {
+    const rp = relsPathFor(part)
+    const gone = new Set(ids)
+    if (!gone.size || !this.has(rp)) return
+    const nodes = parseRaw(await this.text(rp))
+    const root = rootEl(nodes)!
+    root.c = root.c.filter((c) => !(isNode(c) && gone.has(getAttr(c, 'Id') ?? '')))
+    this.setPart(rp, serialize(nodes))
+  }
+
+  /** whether a relationship of some part (or of the package) still leads to `part` */
+  async referenced(part: string): Promise<boolean> {
+    const key = normalize(part)
+    for (const p of this.paths()) {
+      const owner = this.ownerOf(p)
+      if (owner === undefined || (owner && !this.has(owner))) continue
+      for (const r of (await this.rels(owner)).values()) if (!r.external && normalize(r.target) === key) return true
+    }
+    return false
+  }
+
   async removeRelsTo(part: string, target: string): Promise<void> {
     const rp = relsPathFor(part)
     if (!this.has(rp)) return
@@ -208,6 +238,146 @@ export class OpcPackage {
     const base = dirOf(part)
     root.c = root.c.filter((c) => !(isNode(c) && resolvePath(base, getAttr(c, 'Target') ?? '').toLowerCase() === target.toLowerCase()))
     this.setPart(rp, serialize(nodes))
+  }
+
+  /** the part a relationships part belongs to (`ppt/slides/_rels/slide1.xml.rels` -> `ppt/slides/slide1.xml`; `_rels/.rels` -> '', the package itself), undefined for any other part */
+  private ownerOf(rels: string): string | undefined {
+    const m = /^(?:(.*)\/)?_rels\/(.*)\.rels$/i.exec(rels)
+    if (!m) return undefined
+    return (m[1] ? m[1] + '/' : '') + m[2]
+  }
+
+  /** the internal targets of the relationships of `part` ('' is the package itself) that are parts of the package */
+  private async linksOf(part: string): Promise<string[]> {
+    const out: string[] = []
+    for (const r of (await this.rels(part)).values()) if (!r.external && this.has(r.target)) out.push(r.target)
+    return out
+  }
+
+  /** every part reachable by relationships from `seeds`, never entering `skip` (normalized names); keyed by normalized name */
+  private async reach(seeds: string[], skip: Set<string>): Promise<Set<string>> {
+    const seen = new Set<string>()
+    const queue = [...seeds]
+    while (queue.length) {
+      const part = queue.pop()!
+      for (const t of await this.linksOf(part)) {
+        const k = normalize(t)
+        if (seen.has(k) || skip.has(k)) continue
+        seen.add(k)
+        queue.push(t)
+      }
+    }
+    return seen
+  }
+
+  /**
+   * What removing `roots` (part names) takes with it, without doing it: the parts that go (the roots, and the parts that
+   * only the roots held up: reachable from the package root before, not after), and the parts whose relationships
+   * point at a root, with the ids of those relationships (the XML that uses them has to let go of them: they
+   * would name a part that is not there).
+   *
+   * Parts that were out of reach before (a file a tool left in the package with nothing pointing at it, and what it
+   * points at) are not ours: they stay. So does a part another part still leads to: a picture two slides show.
+   */
+  async planRemoval(roots: string[]): Promise<RemovalPlan> {
+    const rootKeys = new Set(roots.map(normalize))
+    const byKey = new Map(this.paths().map((p) => [normalize(p), p]))
+    // what the package reaches now; the rest was out of reach already, and stays with what it points at
+    const before = await this.reach([''], new Set())
+    const seeds = ['']
+    for (const [k, p] of byKey) if (!before.has(k) && !rootKeys.has(k) && !/(^|\/)_rels\/.*\.rels$/i.test(k) && k !== '[content_types].xml') seeds.push(p)
+    const after = await this.reach(seeds, rootKeys)
+    for (const s of seeds) after.add(normalize(s))
+    const dropped = new Map<string, string>()
+    for (const r of roots) if (this.has(r)) dropped.set(normalize(r), byKey.get(normalize(r)) ?? r)
+    // below the roots: what they lead to, and nothing that stays leads to
+    const queue = [...dropped.values()]
+    while (queue.length) {
+      for (const t of await this.linksOf(queue.pop()!)) {
+        const k = normalize(t)
+        if (dropped.has(k) || after.has(k)) continue
+        dropped.set(k, byKey.get(k) ?? t)
+        queue.push(t)
+      }
+    }
+    const referrers: RemovalPlan['referrers'] = []
+    for (const p of byKey.values()) {
+      const owner = this.ownerOf(p)
+      if (owner === undefined || dropped.has(normalize(owner))) continue
+      const ids = [...(await this.rels(owner)).values()].filter((r) => !r.external && rootKeys.has(normalize(r.target))).map((r) => r.id)
+      if (ids.length) referrers.push({ part: owner, ids })
+    }
+    return { dropped: [...dropped.values()], referrers }
+  }
+
+  /**
+   * Removes `roots` from the package, with the parts that only they held up (their relationships parts, their
+   * content types) and every relationship that pointed at a root. The package stays closed under its relationships:
+   * a deleted slide leaves no chart or embedded workbook behind, and no relationship to nothing.
+   * Returns the plan, for the caller to take the ids out of the XML that used them (`referrers`).
+   */
+  async removeParts(roots: string[]): Promise<RemovalPlan> {
+    const plan = await this.planRemoval(roots)
+    const rootKeys = new Set(roots.map(normalize))
+    for (const { part, ids } of plan.referrers) {
+      const rp = relsPathFor(part)
+      const nodes = parseRaw(await this.text(rp))
+      const root = rootEl(nodes)!
+      const gone = new Set(ids)
+      root.c = root.c.filter((c) => !(isNode(c) && gone.has(getAttr(c, 'Id') ?? '') && rootKeys.has(normalize(resolvePath(dirOf(part), getAttr(c, 'Target') ?? '')))))
+      this.setPart(rp, serialize(nodes))
+    }
+    const goneKeys = new Set(plan.dropped.map(normalize))
+    for (const p of plan.dropped) {
+      this.setPart(p, null)
+      if (this.has(relsPathFor(p))) this.setPart(relsPathFor(p), null)
+    }
+    if (goneKeys.size && this.has('[Content_Types].xml')) {
+      const ct = '[Content_Types].xml'
+      const nodes = parseRaw(await this.text(ct))
+      const root = rootEl(nodes)!
+      root.c = root.c.filter((c) => !(isNode(c) && goneKeys.has(normalize(getAttr(c, 'PartName') ?? ''))))
+      this.setPart(ct, serialize(nodes))
+    }
+    return plan
+  }
+
+  /**
+   * Copies `part` under a new name (next to the original), and with it the parts below it that `own` says belong to
+   * their holder (`own(type)` of the relationship); the others stay shared, pointed at by the copy as by the original.
+   * A duplicated slide's chart is the case: the copy has a chart, a style, colors and an embedded workbook of its own,
+   * where editing the chart of one slide would otherwise change the other. Returns the name of the copy.
+   */
+  async clonePart(part: string, own: (relType: string) => boolean, made = new Map<string, string>()): Promise<string> {
+    const key = normalize(part)
+    const have = made.get(key)
+    if (have) return have
+    const file = part.slice(part.lastIndexOf('/') + 1)
+    const m = /^(.*?)\d*(\.[^./]+)?$/.exec(file)!
+    const dir = dirOf(part)
+    let name = ''
+    for (let i = 1; ; i++) {
+      name = `${dir ? dir + '/' : ''}${m[1]}${i}${m[2] ?? ''}`
+      if (!this.has(name) && ![...made.values()].some((v) => normalize(v) === normalize(name))) break
+    }
+    made.set(key, name)
+    this.setPart(name, new Uint8Array(await (await this.blob(part)).arrayBuffer()))
+    const ct = await this.contentType(part)
+    // an Override only where the extension alone does not give the type
+    if (ct && (await this.contentType('x' + (m[2] ?? ''))) !== ct) await this.setContentType(name, ct)
+    const rp = relsPathFor(part)
+    if (this.has(rp)) {
+      const nodes = parseRaw(await this.text(rp))
+      const root = rootEl(nodes)!
+      for (const c of root.c) {
+        if (!isNode(c) || getAttr(c, 'TargetMode') === 'External') continue
+        const abs = resolvePath(dirOf(part), getAttr(c, 'Target') ?? '')
+        if (!own(getAttr(c, 'Type') ?? '') || !this.has(abs)) continue
+        setAttr(c, 'Target', relativeTarget(dirOf(name), await this.clonePart(abs, own, made)))
+      }
+      this.setPart(relsPathFor(name), serialize(nodes))
+    }
+    return name
   }
 
   /**

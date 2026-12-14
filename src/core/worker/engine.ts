@@ -20,9 +20,10 @@ import { isIworkZip, isLegacyIwork, openIwork } from '../iwork'
 import { isVisioZip, openVisio } from '../visio'
 import { isMsg, mailTextFormat, openMail, type OpenedMail } from '../mail'
 import { convertBiff, convertCfb, convertFlatOdf, convertOdfZip, convertRtf, legacyFormatOf, type Converted } from '../legacy'
-import { XlsxCollabWorker } from '../../collab/xlsx-worker'
+import { XlsxCollabWorker, xlsxDigest } from '../../collab/xlsx-worker'
 import type { XOp } from '../../collab/xlsx-ops'
-import { PptxCollabWorker } from '../../collab/pptx-worker'
+import type { ApplyKind } from '../../collab/session'
+import { PptxCollabWorker, pptxDigest } from '../../collab/pptx-worker'
 import type { POp } from '../../collab/pptx-ops'
 import type { Events, FileKind, MeasuredText, Methods, OpenParams, OpenResult, PdfExport } from './protocol'
 import type { FontSource } from '../fonts'
@@ -44,8 +45,10 @@ const WRITES = new Set<string>([
   'comments.set',
   // `docx.convert` only reads, but what it reads (styles, lists) is what the writes before it set
   'docx.edit', 'docx.table', 'docx.image', 'docx.link', 'docx.style', 'docx.styleSet', 'docx.page', 'docx.hf', 'docx.convert', 'save',
-  'xlsx.set', 'xlsx.format', 'xlsx.sheetOp', 'xlsx.bookOp', 'xlsx.import', 'xlsx.replace', 'xlsx.undo', 'xlsx.redo', 'collab.xlsx.apply', 'collab.xlsx.revert',
+  'xlsx.set', 'xlsx.format', 'xlsx.sheetOp', 'xlsx.bookOp', 'xlsx.import', 'xlsx.replace', 'xlsx.undo', 'xlsx.redo', 'collab.xlsx.apply', 'collab.xlsx.revert', 'collab.xlsx.sequenced',
   'pptx.setText', 'pptx.shapes', 'pptx.slides', 'pptx.image', 'pptx.undo', 'collab.pptx.apply', 'collab.pptx.revert',
+  // (a fingerprint of the document between two writes, never half-way through one)
+  'collab.digest',
 ])
 
 type Emit = <K extends keyof Events>(event: K, data: Events[K]) => void
@@ -281,7 +284,9 @@ export class Engine {
       case 'xlsx.redo':
         return this.withHistory(this.xed().redo())
       case 'collab.xlsx.apply':
-        return this.xc().apply(args[0] as XOp)
+        return this.xc().apply(args[0] as XOp, args[1] as ApplyKind | undefined)
+      case 'collab.xlsx.sequenced':
+        return this.xc().sequenced(args[0] as number[])
       case 'fonts.set':
         this.fonts = new FontBook(args[0] as FontSource[], { shaper: this.shaper, ...(this.readFont ? { fetch: this.readFont } : {}), onError: (e, src) => this.emit('font:error', { family: src.family, message: e.message }) })
         return
@@ -305,6 +310,8 @@ export class Engine {
         return (this.pcollab ??= new PptxCollabWorker(this.need(this.pptx))).apply(args[0] as POp)
       case 'collab.pptx.revert':
         return (this.pcollab ??= new PptxCollabWorker(this.need(this.pptx))).revert(args[0] as number)
+      case 'collab.digest':
+        return this.xlsx ? xlsxDigest(this.xed()) : this.pptx ? pptxDigest(this.pptx) : null
       case 'xlsx.block':
         return this.need(this.xlsx).block(args[0] as number, args[1] as number, args[2] as number)
       case 'xlsx.cell':

@@ -243,11 +243,11 @@ function autoNum(type: string, n: number): string {
   return core
 }
 
-/** what a part was (null: absent) before and after an edit */
+/** what a part was (null: absent) before and after an edit: the text of an XML part, the bytes of any other (a picture, an embedded workbook) */
 export interface PartPatch {
   path: string
-  before: string | null
-  after: string | null
+  before: string | Uint8Array | null
+  after: string | Uint8Array | null
 }
 
 /**

@@ -171,7 +171,7 @@ export function withinRange(list: DataValidation[], range: Range): DataValidatio
 }
 
 /** (a line break in an attribute is kept only as a character reference: Excel writes the lines of a message so) */
-const attr = (s: string) => escAttr(s).replace(/\t/g, '&#9;').replace(/\n/g, '&#10;').replace(/\r/g, '&#13;')
+const attr = escAttr
 
 /** the attributes a `<dataValidation>` has in the schema (`sqref` apart): what else the file gave it stays on its own element only */
 const KNOWN = new Set(['type', 'errorStyle', 'imeMode', 'operator', 'allowBlank', 'showDropDown', 'showInputMessage', 'showErrorMessage', 'errorTitle', 'error', 'promptTitle', 'prompt'])

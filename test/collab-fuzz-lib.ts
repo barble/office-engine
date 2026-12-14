@@ -1,0 +1,1278 @@
+/**
+ * Seeded convergence fuzzer for the real-time collaboration of the XLSX and PPTX adapters.
+ *
+ * One seed fixes everything: the number of replicas (2-3), the actions each replica performs, and the schedule (which
+ * message the hub / a client receives next, when a connection drops and when it comes back). Messages do not travel on
+ * timers: every replica has a manual transport (`Wire`) with one FIFO queue per direction, and the scheduler decides
+ * which queue delivers next. So a run is reproducible bit for bit (no wall clock, no Math.random in the generator), and
+ * a failing run is a list of events (`Ev[]`) that can be replayed and shrunk (`shrink`).
+ *
+ * Differences from `MemoryTransport` (src/collab/transport.ts), on purpose: the same contract (FIFO per direction, a drop
+ * loses the messages in flight, the session says `hello` with `have` on reconnect) but the delay of a message is "how
+ * many other events happen before it is delivered", chosen by the seeded scheduler, instead of a timer. Per-client
+ * `speed` makes some replicas slow (long rebases, many concurrent batches) and others fast. The hub's order is untouched.
+ *
+ * Invariants (see `check`), in the order of importance:
+ *   1. CONVERGENCE  after quiescence every replica saves the same document (parts compared after `normalize`).
+ *   2. LOG REPLAY   a fresh replica that joins the hub and replays its whole log, and `compact` of the log from the
+ *                   base file, reach that document too.
+ *   3. NO SILENT LOSS  what one user did in a place nobody else touches, and did not undo, is in the final document
+ *                   ("sentinels": unique values / layout in regions no other generator family writes to).
+ *
+ * Known bugs: the generator families that trigger them are off unless `known: true` (env FUZZ_KNOWN=1); see
+ * `KNOWN_BROKEN` (empty today: every family is on in the default runs). A bug found later that cannot be fixed at once
+ * gets an entry there and a gate in its generator, removed again with its fix.
+ */
+import { DocumentClient } from '../src/core/worker/client'
+import { CollabHub, type HubConnection } from '../src/collab/hub'
+import { startCollab, type Collab } from '../src/collab'
+import { compact } from '../src/collab/compact'
+import { decode, encode } from '../src/collab/codec'
+import type { ClientMsg, HubMsg } from '../src/collab/protocol'
+import type { Transport } from '../src/collab/transport'
+import type { DocComment } from '../src/core/comments'
+import type { SlideModel } from '../src/core/pptx/types'
+import type { Range, SheetOp } from '../src/core/xlsx/types'
+import { ZipArchive } from '../src/core/zip'
+import { openSource } from '../src/core/source'
+import { book, rows } from './xlsx-builder'
+
+export type Format = 'xlsx' | 'pptx'
+
+// ------------------------------------------------------------------------------------------------ known bugs
+
+/**
+ * Generator families / schedules that hit bugs known today (audit). They are generated only with `known: true`.
+ * Remove a key from here when its fix lands: the default run then covers it.
+ */
+export const KNOWN_BROKEN = {
+  // None today. Each of these was a family of runs that diverged; fixed, and generated in every run since:
+  //   xlsx-layout-rollback           rollback or undo of a layout or validation op put back the whole sheet's state
+  //   xlsx-cut-footprint             the footprint of a cut and paste was too small to meet the ops it conflicts with
+  //   xlsx-typed-during-insert       ops typed while a row insert waited for the hub landed on the wrong row
+  //   xlsx-undo-insert-after-delete  undoing one's own row insert after a later delete above deleted the wrong rows
+  //   xlsx-filter-extent             a filter's range was clipped to a data extent that a rollback did not lower
+  //   xlsx-comment-sort              a comment set in a sorted range ended in different rows on different replicas
+  //   xlsx-comment-order             the comments of one cell were saved in an order that depended on the replica
+  //   xlsx-undo-sort                 undoing a sort after a concurrent edit in its range diverged
+  //   pptx-shape-id                  shape ids counted up on each replica (the largest + 1) collided
+  //   pptx-undo-slide                shared undo put back the whole slide
+} as const
+export type KnownBug = keyof typeof KNOWN_BROKEN | (string & {})
+
+// ------------------------------------------------------------------------------------------------ prng
+
+/** mulberry32: a small seeded generator, the only source of randomness of the fuzzer */
+export class Rng {
+  private s: number
+  constructor(seed: number) {
+    this.s = (seed >>> 0) ^ 0x9e3779b9
+    this.next()
+    this.next()
+  }
+  /** [0, 1) */
+  next(): number {
+    let t = (this.s = (this.s + 0x6d2b79f5) >>> 0)
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  int(n: number): number {
+    return Math.floor(this.next() * n)
+  }
+  range(a: number, b: number): number {
+    return a + this.int(b - a + 1)
+  }
+  chance(p: number): boolean {
+    return this.next() < p
+  }
+  pick<T>(xs: readonly T[]): T {
+    return xs[this.int(xs.length)]
+  }
+  /** index by weights */
+  weighted(ws: readonly number[]): number {
+    const sum = ws.reduce((a, b) => a + b, 0)
+    let x = this.next() * sum
+    for (let i = 0; i < ws.length; i++) if ((x -= ws[i]) < 0) return i
+    return ws.length - 1
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ wire
+
+/**
+ * A transport whose messages wait in two FIFO queues until the scheduler delivers them. `drop` loses what is in flight
+ * (like `MemoryTransport.drop`), `reconnect` connects again (the session then says `hello` with `have`).
+ */
+export class Wire implements Transport {
+  onMessage?: (m: HubMsg) => void
+  onStatus?: (s: 'connecting' | 'open' | 'closed') => void
+  up: string[] = []
+  down: string[] = []
+  private conn?: HubConnection
+  constructor(private hub: CollabHub) {}
+  get connected() {
+    return !!this.conn
+  }
+  connect() {
+    if (this.conn) return
+    this.onStatus?.('connecting')
+    const conn = (this.conn = this.hub.connect((m) => {
+      if (this.conn === conn) this.down.push(encode(m))
+    }))
+    queueMicrotask(() => this.onStatus?.('open'))
+  }
+  send(msg: ClientMsg) {
+    if (this.conn) this.up.push(encode(msg))
+  }
+  close() {
+    this.drop()
+  }
+  drop() {
+    const c = this.conn
+    this.conn = undefined
+    this.up = []
+    this.down = []
+    c?.close()
+    this.onStatus?.('closed')
+  }
+  deliverUp(): boolean {
+    const m = this.up.shift()
+    if (m === undefined || !this.conn) return false
+    this.conn.receive(decode<ClientMsg>(m))
+    return true
+  }
+  deliverDown(): boolean {
+    const m = this.down.shift()
+    if (m === undefined) return false
+    this.onMessage?.(decode<HubMsg>(m))
+    return true
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ events and actions
+
+/** one concrete user action: plain data (so a trace replays and shrinks); `fam` names its generator family */
+export interface Action {
+  fam: string
+  [k: string]: unknown
+}
+
+export type Ev =
+  | { k: 'act'; who: number; a: Action }
+  | { k: 'deliver'; who: number; dir: 'up' | 'down' }
+  | { k: 'drop'; who: number }
+  | { k: 'join'; who: number }
+
+export interface Replica {
+  who: number
+  client: DocumentClient
+  collab: Collab
+  wire: Wire
+  /** actions that wait for the hub (structural ones) and have not finished */
+  busy: number
+  /** every action promise (for the drain) */
+  running: Promise<unknown>[]
+  /** engine calls started and in flight (see `pump`) */
+  engine: { calls: number; inflight: number }
+}
+
+export interface Ctx {
+  format: Format
+  hub: CollabHub
+  reps: Replica[]
+  /** the log lines of the run */
+  notes: string[]
+  /** console.error messages of the collab layer */
+  errors: string[]
+  /** per-format data of the run (sentinels…) */
+  data: Record<string, unknown>
+}
+
+/** per-format part of the fuzzer */
+export interface Driver {
+  base(): Promise<Blob>
+  /** after DocumentClient.open, before the session starts */
+  prepare(client: DocumentClient): Promise<void>
+  /** the next action of replica `who` (pure function of `rng` and the generator state `g`) */
+  gen(rng: Rng, g: GenState): Action | null
+  /** executes it; returns the text for the trace (what it resolved to) */
+  run(ctx: Ctx, rep: Replica, a: Action): Promise<string>
+  /** parts of the saved file whose differences are not divergences, and how to make them comparable */
+  normalize(part: string, text: string): string
+  /** the checks of invariant 3 */
+  loss(ctx: Ctx, rep: Replica, g: GenLog): Promise<string[]>
+  /** is `a` a structural action (it waits for the hub) */
+  structural(a: Action): boolean
+  /** the actions of the log that make the final document hard to predict, per family */
+  describe(a: Action): string
+}
+
+/** what the generator knows about the run so far (state of the generator, not of the documents) */
+export interface GenState {
+  known: ReadonlySet<KnownBug>
+  who: number
+  /** actions generated so far per replica */
+  n: number[]
+  /** global counter for unique values */
+  uid: number
+  /** sentinels made so far (by replica) */
+  sentinels: Sentinel[]
+  /** a slide was deleted (it may have held a sentinel shape): the sentinels of shapes are not checkable */
+  slideStructure: boolean
+  seed: number
+  /** sentinel shapes generated per replica (PPTX) */
+  sentMade: number[]
+  /** sentinels generated (XLSX: their number places them) */
+  sentN: number
+}
+
+export interface Sentinel {
+  id: number
+  who: number
+  kind: string
+  /** how many undo / redo this author did after it (≠ 0: not checkable) */
+  undoneAfter: boolean
+  /** free data */
+  d: Record<string, unknown>
+}
+
+/** what `loss` sees of the generator */
+export type GenLog = Pick<GenState, 'sentinels' | 'slideStructure'>
+
+// ------------------------------------------------------------------------------------------------ XLSX driver
+
+const SHEETS = ['Sales', 'Lists']
+const R_MAX = 11
+const C_MAX = 5
+
+/**
+ * A minimal styles part. Without one the engine creates `xl/styles.xml` when the first format derives a style and a
+ * rolled-back op does not remove it again (a harmless leftover part, no real workbook lacks one): the base has one so
+ * that the fuzzer does not report it.
+ */
+const STYLES =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>' +
+  '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+  '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>' +
+  '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'
+
+const xBase = () =>
+  book({
+    styles: STYLES,
+    sheets: [
+      {
+        name: SHEETS[0],
+        rows: rows([
+          ['Item', 'Qty', 'Price', 'Total', 'Note', 'Flag'],
+          ['apple', 3, 1.5, { f: 'B2*C2', v: 4.5 }, 'a', 1],
+          ['pear', 2, 2.25, { f: 'B3*C3', v: 4.5 }, 'b', 2],
+          ['plum', 7, 0.5, { f: 'B4*C4', v: 3.5 }, 'c', 3],
+          ['fig', 1, 9, { f: 'B5*C5', v: 9 }, 'd', 1],
+          ['kiwi', 5, 1, { f: 'B6*C6', v: 5 }, 'e', 2],
+          ['lime', 4, 0.75, { f: 'B7*C7', v: 3 }, 'f', 3],
+          ['date', 9, 2, { f: 'B8*C8', v: 18 }, 'g', 1],
+          ['pea', 6, 0.25, { f: 'B9*C9', v: 1.5 }, 'h', 2],
+        ]),
+      },
+      { name: SHEETS[1], rows: rows([['x', 1, 'p'], ['y', 2, 'q'], ['z', 3, 'r'], ['w', 4, 's']]) },
+    ],
+  })
+
+const cellName = (r: number, c: number) => String.fromCharCode(65 + c) + (r + 1)
+const quote = (n: string) => `'${n.replace(/'/g, "''")}'`
+const rect = (r0: number, c0: number, r1: number, c1: number): Range => ({ r0, c0, r1, c1 })
+
+/** a random range inside the working area (rows 0..R_MAX, cols 0..C_MAX) */
+function area(rng: Rng, maxH = 4, maxW = 3): Range {
+  const r0 = rng.int(R_MAX + 1)
+  const c0 = rng.int(C_MAX + 1)
+  return rect(r0, c0, Math.min(R_MAX, r0 + rng.int(maxH)), Math.min(C_MAX, c0 + rng.int(maxW)))
+}
+
+const COLORS = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff']
+const NUMFMTS = ['0.00', '0%', '#,##0', 'yyyy-mm-dd', '"$"#,##0.00']
+const WORDS = ['red', 'green', 'blue', 'x', 'y', 'z', 'q1', 'q2']
+
+/** the worksheet parts: sheet index → saved path (the sheets are never added, removed or moved) */
+const sheetPath = (i: number) => `xl/worksheets/sheet${i + 1}.xml`
+
+function xlsxGen(rng: Rng, g: GenState): Action | null {
+  const who = g.who
+  const sheet = rng.int(2)
+  // weights: [family name, weight]
+  const fams: [string, number][] = [
+    ['cell', 22],
+    ['formula', 8],
+    ['fmt', 8],
+    ['sentCell', 3],
+    ['merge', 4],
+    ['unmerge', 2],
+    ['colw', 3],
+    ['rowh', 2],
+    ['hide', 4],
+    ['freeze', 2],
+    ['valid', 4],
+    ['insRows', 3],
+    ['delRows', 3],
+    ['insCols', 2],
+    ['delCols', 2],
+    ['rename', 2],
+    ['sort', 3],
+    ['filter', 2],
+    ['filterBy', 2],
+    ['copy', 4],
+    ['cut', 3],
+    ['undo', 6],
+    ['redo', 3],
+    ['comment', 4],
+    ['sentLayout', 3],
+  ]
+  const allowed = fams
+  const fam = allowed[rng.weighted(allowed.map(([, w]) => w))][0]
+  switch (fam) {
+    case 'cell': {
+      const r = rng.int(R_MAX + 1)
+      const c = rng.int(C_MAX + 1)
+      const kind = rng.int(5)
+      const input = kind === 0 ? String(rng.range(-5, 99)) : kind === 1 ? rng.pick(WORDS) : kind === 2 ? String(rng.int(1000) / 8) : kind === 3 ? '' : `${rng.pick(WORDS)}${rng.int(50)}`
+      return { fam, sheet, r, c, input }
+    }
+    case 'formula': {
+      const r = rng.int(R_MAX + 1)
+      const c = rng.int(C_MAX + 1)
+      const kind = rng.int(5)
+      // `other` is the index of the other sheet: its name is read when the action runs (it may be renamed by then)
+      return { fam, sheet, r, c, kind, a: area(rng, 3, 2), b: area(rng, 1, 1), other: 1 - sheet }
+    }
+    case 'fmt': {
+      const kind = rng.int(4)
+      const patch = kind === 0 ? { b: true } : kind === 1 ? { fill: rng.pick(COLORS) } : kind === 2 ? { numFmt: rng.pick(NUMFMTS) } : { i: rng.chance(0.5) }
+      return { fam, sheet, range: area(rng), patch }
+    }
+    case 'sentCell':
+      // (rows 500 apart: rows inserted / deleted elsewhere shift a sentinel, never into the place of another)
+      const sn = ++g.sentN
+      return { fam, sheet, sid: sn, row: 200 + 500 * sn, col: 12 }
+    case 'merge':
+      return { fam, sheet, range: area(rng, 3, 3), mode: rng.pick(['all', 'across', 'down'] as const) }
+    case 'unmerge':
+      return { fam, sheet, range: area(rng, 4, 4) }
+    case 'colw':
+      return { fam, sheet, c0: rng.int(C_MAX + 1), w: rng.range(1, 3), px: rng.range(40, 240) }
+    case 'rowh':
+      return { fam, sheet, r0: rng.int(R_MAX + 1), h: rng.range(1, 2), px: rng.range(18, 80) }
+    case 'hide': {
+      const rowsAxis = rng.chance(0.5)
+      const a = rng.int((rowsAxis ? R_MAX : C_MAX) + 1)
+      return { fam, sheet, rowsAxis, a, b: a + rng.int(2), hidden: rng.chance(0.7) }
+    }
+    case 'freeze':
+      return { fam, sheet, rows: rng.int(3), cols: rng.int(3) }
+    case 'valid':
+      return { fam, sheet, range: area(rng, 3, 1), rule: rng.chance(0.3) ? null : { values: [rng.pick(WORDS), rng.pick(WORDS), 'ok'] } }
+    case 'insRows':
+    case 'delRows':
+      return { fam, sheet, at: rng.int(R_MAX), n: rng.range(1, 2) }
+    case 'insCols':
+    case 'delCols':
+      return { fam, sheet, at: rng.int(C_MAX), n: rng.range(1, 2) }
+    case 'rename':
+      return { fam, sheet, name: `${SHEETS[sheet]}${rng.pick(['', '_', '2', '3'])}${rng.chance(0.3) ? who : ''}` }
+    case 'sort':
+      return { fam, sheet, range: rect(1, 0, rng.range(4, 8), rng.range(1, C_MAX)), col: rng.int(2), desc: rng.chance(0.5) }
+    case 'filter':
+      return { fam, sheet, range: rng.chance(0.3) ? null : rect(0, 0, rng.range(5, 9), rng.range(1, 3)) }
+    case 'filterBy':
+      return { fam, sheet, col: rng.int(4), shown: rng.chance(0.2) ? null : [String(rng.range(1, 3)), rng.pick(['a', 'b', 'c'])] }
+    case 'copy':
+    case 'cut': {
+      const src = area(rng, 3, 2)
+      return { fam, sheet, src, dstSheet: rng.chance(0.3) ? 1 - sheet : sheet, r: rng.int(R_MAX + 1), c: rng.int(C_MAX + 1) }
+    }
+    case 'undo':
+    case 'redo':
+      return { fam }
+    case 'comment': {
+      const k = rng.int(4)
+      const cid = `cm${k}`
+      // (two comments may be on one cell: they are saved in one order on every replica)
+      return { fam, sheet, cid, r: rng.int(R_MAX + 1), c: rng.int(C_MAX + 1), text: rng.chance(0.3) ? null : `note ${rng.int(100)} by ${who}`, done: rng.chance(0.2) }
+    }
+    case 'sentLayout': {
+      const kind = rng.pick(['merge', 'hide', 'width', 'valid'] as const)
+      return { fam, sheet, sid: ++g.sentN, kind }
+    }
+  }
+  return null
+}
+
+/** the XML of one worksheet part of a saved file */
+async function xmlOf(client: DocumentClient, part: string): Promise<string> {
+  const zip = await ZipArchive.open(await openSource(await client.call('save')))
+  return new TextDecoder().decode(await zip.bytes(part))
+}
+
+async function xlsxRun(ctx: Ctx, rep: Replica, a: Action): Promise<string> {
+  const c = rep.client
+  const gx = ctx.data as { sent?: Sentinel[] }
+  const s = a.sheet as number
+  const meta = () => c.info.xlsx!.sheets
+  const op = (o: SheetOp, sh = s) => c.call('xlsx.sheetOp', sh, o)
+  switch (a.fam) {
+    case 'cell':
+      await c.call('xlsx.set', s, [{ r: a.r as number, c: a.c as number, input: a.input as string }])
+      return `${meta()[s].name}!${cellName(a.r as number, a.c as number)} = ${JSON.stringify(a.input)}`
+    case 'formula': {
+      const o = meta()[a.other as number].name
+      const A = a.a as Range
+      const B = a.b as Range
+      const rangeA = `${cellName(A.r0, A.c0)}:${cellName(A.r1, A.c1)}`
+      const f = ['SUM(' + rangeA + ')', `${cellName(B.r0, B.c0)}+1`, `${quote(o)}!${cellName(B.r0, B.c0)}`, `SUM(${quote(o)}!A1:B4)+${cellName(B.r0, B.c0)}`, `COUNTA(${rangeA})`][a.kind as number]
+      await c.call('xlsx.set', s, [{ r: a.r as number, c: a.c as number, input: '=' + f }])
+      return `${meta()[s].name}!${cellName(a.r as number, a.c as number)} = =${f}`
+    }
+    case 'fmt':
+      await c.call('xlsx.format', s, a.range as Range, a.patch as never)
+      return `format ${meta()[s].name} ${JSON.stringify(a.range)} ${JSON.stringify(a.patch)}`
+    case 'sentCell': {
+      const id = `S${a.sid}w${rep.who}`
+      await c.call('xlsx.set', s, [{ r: a.row as number, c: a.col as number, input: id }])
+      gx.sent!.push({ id: a.sid as number, who: rep.who, kind: 'cell', undoneAfter: false, d: { sheet: s, value: id } })
+      return `sentinel cell ${meta()[s].name}!${cellName(a.row as number, a.col as number)} = ${id}`
+    }
+    case 'merge':
+      await op({ op: 'merge', range: a.range as Range, mode: a.mode as 'all' })
+      return `merge ${meta()[s].name} ${JSON.stringify(a.range)} ${a.mode}`
+    case 'unmerge':
+      await op({ op: 'unmerge', range: a.range as Range })
+      return `unmerge ${JSON.stringify(a.range)}`
+    case 'colw':
+      await op({ op: 'colWidth', c0: a.c0 as number, c1: (a.c0 as number) + (a.w as number) - 1, px: a.px as number })
+      return `colWidth ${a.c0}+${a.w} = ${a.px}`
+    case 'rowh':
+      await op({ op: 'rowHeight', r0: a.r0 as number, r1: (a.r0 as number) + (a.h as number) - 1, px: a.px as number })
+      return `rowHeight ${a.r0}+${a.h} = ${a.px}`
+    case 'hide':
+      await op({ op: a.rowsAxis ? 'hideRows' : 'hideCols', a: a.a as number, b: a.b as number, hidden: a.hidden as boolean })
+      return `${a.rowsAxis ? 'hideRows' : 'hideCols'} ${a.a}..${a.b} hidden=${a.hidden}`
+    case 'freeze':
+      await op({ op: 'freeze', rows: a.rows as number, cols: a.cols as number })
+      return `freeze ${a.rows} rows ${a.cols} cols`
+    case 'valid':
+      await op({ op: 'validate', range: a.range as Range, rule: a.rule as never })
+      return `validate ${JSON.stringify(a.range)} ${JSON.stringify(a.rule)}`
+    case 'insRows':
+    case 'delRows':
+    case 'insCols':
+    case 'delCols': {
+      const o = { insRows: 'insertRows', delRows: 'deleteRows', insCols: 'insertCols', delCols: 'deleteCols' }[a.fam] as 'insertRows'
+      await op({ op: o, at: a.at as number, n: a.n as number })
+      return `${o} at ${a.at} n ${a.n} (${meta()[s].name})`
+    }
+    case 'rename': {
+      await c.call('xlsx.bookOp', { op: 'rename', index: s, name: a.name as string })
+      return `rename sheet ${s} -> ${a.name}`
+    }
+    case 'sort':
+      await op({ op: 'sort', range: a.range as Range, col: a.col as number, desc: a.desc as boolean })
+      return `sort ${meta()[s].name} ${JSON.stringify(a.range)} col ${a.col} desc=${a.desc}`
+    case 'filter':
+      await op({ op: 'filter', range: a.range as Range | null })
+      return `filter ${meta()[s].name} ${JSON.stringify(a.range)}`
+    case 'filterBy':
+      await op({ op: 'filterBy', col: a.col as number, shown: a.shown as string[] | null })
+      return `filterBy ${meta()[s].name} col ${a.col} ${JSON.stringify(a.shown)}`
+    case 'copy':
+    case 'cut': {
+      const src = a.src as Range
+      const clip = await c.call('xlsx.copy', s, src)
+      const d = a.dstSheet as number
+      const dst = rect(a.r as number, a.c as number, (a.r as number) + src.r1 - src.r0, (a.c as number) + src.c1 - src.c0)
+      await c.call('xlsx.sheetOp', d, { op: 'paste', range: dst, cells: clip.cells, from: { sheet: clip.sheet, r0: src.r0, c0: src.c0 }, ...(a.fam === 'cut' ? { moved: true } : {}) })
+      return `${a.fam} ${meta()[s].name}${JSON.stringify(src)} -> ${meta()[d].name}${JSON.stringify(dst)}`
+    }
+    case 'undo':
+      await c.call('xlsx.undo')
+      return 'undo'
+    case 'redo':
+      await c.call('xlsx.redo')
+      return 'redo'
+    case 'comment': {
+      const path = sheetPath(s)
+      const cm: DocComment | null =
+        a.text === null
+          ? null
+          : { id: a.cid as string, author: { name: `u${rep.who}` }, time: '2026-01-01T00:00:00.000Z', text: a.text as string, ...(a.done ? { done: true } : {}), at: { sheet: path, r: a.r as number, c: a.c as number } }
+      await c.call('comments.set', a.cid as string, cm)
+      return `comment ${a.cid} ${cm ? JSON.stringify(cm.text) : 'delete'} @${cellName(a.r as number, a.c as number)}`
+    }
+    case 'sentLayout': {
+      const k = a.kind as string
+      const id = a.sid as number
+      const sent = { id, who: rep.who, kind: 'layout-' + k, undoneAfter: false, d: { sheet: s } as Record<string, unknown> }
+      if (k === 'merge') await op({ op: 'merge', range: rect(2000 + 500 * id, 14, 2001 + 500 * id, 15) })
+      else if (k === 'hide') await op({ op: 'hideRows', a: 10000 + 500 * id, b: 10000 + 500 * id, hidden: true })
+      else if (k === 'width') await op({ op: 'colWidth', c0: 100 + 5 * id, c1: 100 + 5 * id, px: 100 + id })
+      else await op({ op: 'validate', range: rect(20000 + 500 * id, 13, 20000 + 500 * id, 13), rule: { values: [`s${id}`, 'ok'] } })
+      gx.sent!.push(sent)
+      return `sentinel ${k} #${id} on ${meta()[s].name}`
+    }
+  }
+  throw new Error('unknown xlsx action ' + a.fam)
+}
+
+/** every `<tag ...>` start of a worksheet, as attribute maps */
+const attrsOf = (xml: string, tag: string): Record<string, string>[] =>
+  [...xml.matchAll(new RegExp(`<${tag}\\b([^>]*?)/?>`, 'g'))].map((m) => Object.fromEntries([...m[1].matchAll(/([\w:]+)="([^"]*)"/g)].map((x) => [x[1], x[2]])))
+
+const refRow = (ref: string) => Number(/\d+/.exec(ref)![0]) - 1
+
+async function xlsxLoss(ctx: Ctx, rep: Replica, g: GenLog): Promise<string[]> {
+  const out: string[] = []
+  const ok = g.sentinels.filter((s) => !s.undoneAfter)
+  const sheetXml = [await xmlOf(rep.client, sheetPath(0)), await xmlOf(rep.client, sheetPath(1))]
+  // a sentinel whose author undid something afterwards may or may not be there (the undo may have taken it back): only the
+  // others have to be; `count` is their number
+  const count = (kind: string, sheet: number) => ok.filter((s) => s.kind === kind && s.d.sheet === sheet).length
+  const total = (kind: string, sheet: number) => g.sentinels.filter((s) => s.kind === kind && s.d.sheet === sheet).length
+  for (const s of ok.filter((x) => x.kind === 'cell')) {
+    const sh = s.d.sheet as number
+    const found = await rep.client.call('xlsx.find', sh, s.d.value as string, { whole: true })
+    if (!found.length) out.push(`cell sentinel ${s.d.value} (set by replica ${s.who} on sheet ${sh}) is gone`)
+    else if (found.length > 1) out.push(`cell sentinel ${s.d.value} is in ${found.length} cells`)
+  }
+  for (const sh of [0, 1]) {
+    const xml = sheetXml[sh]
+    // (told apart by their rows, which no other family reaches and columns inserted or deleted do not move: a sentinel made
+    // while its author's delete of columns waits for the hub is placed as its author saw the sheet, and goes left with it)
+    const merges = attrsOf(xml, 'mergeCell').filter((m) => refRow(m.ref.split(':')[0]) >= 1500)
+    if (merges.length < count('layout-merge', sh) || merges.length > total('layout-merge', sh)) out.push(`merge sentinels on sheet ${sh}: expected ${count('layout-merge', sh)}..${total('layout-merge', sh)}, found ${merges.length}`)
+    const hidden = attrsOf(xml, 'row').filter((r) => r.hidden === '1' && Number(r.r) > 9000)
+    if (hidden.length < count('layout-hide', sh) || hidden.length > total('layout-hide', sh)) out.push(`hidden-row sentinels on sheet ${sh}: expected ${count('layout-hide', sh)}..${total('layout-hide', sh)}, found ${hidden.length}`)
+    // (the widths of the other families are on the first columns, moved right by the columns inserted before them; the
+    // sentinels from column 105 on, moved left by those deleted: dozens of either in one run to meet)
+    const widths = attrsOf(xml, 'col').filter((x) => Number(x.min) >= 60 && x.customWidth !== '0')
+    const nCols = widths.reduce((n, x) => n + (Number(x.max) - Number(x.min) + 1), 0)
+    if (nCols < count('layout-width', sh)) out.push(`column-width sentinels on sheet ${sh}: expected ${count('layout-width', sh)} columns, found ${nCols}`)
+    const dv = attrsOf(xml, 'dataValidation').filter((x) => refRow((x.sqref ?? 'A1').split(/[ :]/)[0]) >= 15000)
+    if (dv.length < count('layout-valid', sh)) out.push(`validation sentinels on sheet ${sh}: expected ${count('layout-valid', sh)}, found ${dv.length}`)
+  }
+  void ctx
+  return out
+}
+
+/**
+ * What may differ between replicas without being a divergence, per part. Each normalization is a decision:
+ *  - docProps/*.xml: `dcterms:modified` / `dcterms:created` / `cp:lastModifiedBy` are stamped when the file is written
+ *    (wall clock, and the engine's save of each replica) — not document state.
+ *  Anything else is compared byte for byte: worksheets, styles, shared strings, workbook.xml, slides, relationships,
+ *  and the comment parts with their persons, authors, GUIDs, legacy copies and note shapes (a writer names what it
+ *  makes from what it names, and lists comments in their own order: two replicas that hold the same comments write
+ *  the same bytes). There used to be more here (comment parts compared as sets with their GUIDs masked, merges
+ *  sorted, an empty <numFmts>): each hid a way in which the bytes depended on the order of the edits, not on the
+ *  document, and one of them (two threads started on one cell at once) was a real difference in what Excel shows.
+ */
+export function normalizeCommon(part: string, text: string): string {
+  if (part.startsWith('docProps/')) return text.replace(/<dcterms:(modified|created)\b[^>]*>[^<]*<\/dcterms:\1>/g, '').replace(/<cp:lastModifiedBy>[^<]*<\/cp:lastModifiedBy>/g, '').replace(/<TotalTime>[^<]*<\/TotalTime>/g, '')
+  return text
+}
+
+const xlsxDriver: Driver = {
+  base: xBase,
+  async prepare(client) {
+    for (const s of client.info.xlsx!.sheets) {
+      await client.call('xlsx.load', s.index)
+    }
+    // (loading a sheet is asynchronous in the engine: wait until its cells can be read)
+    for (const s of client.info.xlsx!.sheets) await client.call('xlsx.block', s.index, 0, 1)
+  },
+  gen: xlsxGen,
+  run: xlsxRun,
+  normalize: (part, text) => normalizeCommon(part, text),
+  loss: xlsxLoss,
+  structural: (a) => ['insRows', 'delRows', 'insCols', 'delCols', 'rename'].includes(a.fam),
+  describe: (a) => JSON.stringify(a),
+}
+
+// ------------------------------------------------------------------------------------------------ PPTX driver
+
+async function pBase(): Promise<Blob> {
+  return Bun.file(`${import.meta.dir}/../playground/public/samples/sample.pptx`) as unknown as Blob
+}
+
+function pptxGen(rng: Rng, g: GenState): Action | null {
+  const fams: [string, number][] = [
+    ['text', 14],
+    ['move', 8],
+    ['fill', 5],
+    ['burst', 8],
+    ['sentShape', g.sentMade[g.who] < 2 ? 12 : 3],
+    ['sentEdit', g.sentMade[g.who] ? 10 : 0],
+    ['delete', 4],
+    ['duplicate', 4],
+    ['slideAdd', 3],
+    ['slideMove', 2],
+    ['slideDelete', 1],
+    ['undo', 6],
+    ['redo', 3],
+    ['comment', 4],
+  ]
+  const allowed = fams
+  const fam = allowed[rng.weighted(allowed.map(([, w]) => w))][0]
+  const slide = rng.int(3)
+  const pick = rng.int(1000)
+  const n = ++g.uid
+  switch (fam) {
+    case 'text':
+      return { fam, slide, pick, text: `t${n} ${rng.pick(WORDS)}` }
+    case 'move':
+      return { fam, slide, pick, dx: rng.range(-60, 80), dy: rng.range(-40, 60), dw: rng.range(-20, 30), resize: rng.chance(0.4) }
+    case 'fill':
+      return { fam, slide, pick, color: rng.chance(0.15) ? null : rng.pick(COLORS) }
+    case 'burst': {
+      // insert a shape, then act on it before anything from the hub is delivered
+      const steps = rng.pick([['move'], ['text'], ['delete'], ['text', 'move'], ['move', 'text', 'delete'], ['fill', 'text']])
+      return { fam, slide, x: rng.int(900), y: rng.int(500), steps, text: `b${n}` }
+    }
+    case 'sentShape':
+      return { fam, slide, sid: n, x: 20 + rng.int(1000), y: 20 + rng.int(600) }
+    case 'sentEdit':
+      return { fam, pick, n }
+    case 'delete':
+      return { fam, slide, pick }
+    case 'duplicate':
+      return { fam, slide, pick, dx: rng.range(5, 40) }
+    case 'slideAdd':
+      return { fam, after: rng.range(-1, 2), layout: rng.pick(['title', 'content', 'blank'] as const) }
+    case 'slideMove':
+      return { fam, from: rng.int(4), to: rng.int(4) }
+    case 'slideDelete':
+      return { fam, index: rng.int(4) }
+    case 'undo':
+    case 'redo':
+      return { fam }
+    case 'comment': {
+      const cid = `cm${rng.int(4)}`
+      return { fam, slide, cid, text: rng.chance(0.3) ? null : `note ${rng.int(100)}`, x: rng.int(900), y: rng.int(500) }
+    }
+  }
+  return null
+}
+
+/** the shapes of a slide a generated action may touch: sentinel shapes (text "SENT…") are left alone */
+const touchable = (m: SlideModel) => m.els.filter((e) => e.top !== undefined && e.t !== 'pic' && !(e.t === 'shape' && e.text?.paras.some((p) => p.runs.some((r) => (r.text ?? '').startsWith('SENT'))))) as (SlideModel['els'][number] & { top: number })[]
+
+const para = (text: string) => [{ runs: [{ text }] }] as never
+
+async function pptxRun(ctx: Ctx, rep: Replica, a: Action): Promise<string> {
+  const c = rep.client
+  const gx = ctx.data as { sent?: Sentinel[] }
+  const count = () => c.info.pptx!.slides.length
+  const slide = Math.min(a.slide as number | undefined ?? 0, count() - 1)
+  const model = () => c.call('pptx.slide', slide)
+  const pickEl = async () => {
+    const els = touchable(await model())
+    return els.length ? els[(a.pick as number) % els.length] : undefined
+  }
+  switch (a.fam) {
+    case 'text': {
+      const e = await pickEl()
+      if (!e || e.t !== 'shape' || e.sid === undefined || !e.text) return `text: no shape on slide ${slide}`
+      await c.call('pptx.setText', slide, e.sid, para(a.text as string))
+      return `slide ${slide} shape ${e.top} text = ${a.text}`
+    }
+    case 'move': {
+      const e = await pickEl()
+      if (!e) return `move: no shape on slide ${slide}`
+      const b = e.box
+      const box = a.resize ? { ...b, w: Math.max(10, b.w + (a.dw as number)) } : { ...b, x: b.x + (a.dx as number), y: b.y + (a.dy as number) }
+      await c.call('pptx.shapes', slide, [{ op: 'xfrm', top: e.top, box }])
+      return `slide ${slide} shape ${e.top} ${a.resize ? 'resize' : 'move'}`
+    }
+    case 'fill': {
+      const e = await pickEl()
+      if (!e) return `fill: no shape on slide ${slide}`
+      await c.call('pptx.shapes', slide, [{ op: 'fill', top: e.top, color: a.color as string | null }])
+      return `slide ${slide} shape ${e.top} fill ${a.color}`
+    }
+    case 'burst': {
+      const m = await c.call('pptx.shapes', slide, [{ op: 'insert', kind: 'rect', box: { x: a.x as number, y: a.y as number, w: 120, h: 60 }, text: a.text as string }])
+      const top = m.els[m.els.length - 1].top
+      const log = [`insert -> id ${top}`]
+      if (top === undefined) return 'burst: no id'
+      for (const s of a.steps as string[]) {
+        if (s === 'move') await c.call('pptx.shapes', slide, [{ op: 'xfrm', top, box: { x: (a.x as number) + 30, y: (a.y as number) + 20, w: 140, h: 70 } }])
+        else if (s === 'fill') await c.call('pptx.shapes', slide, [{ op: 'fill', top, color: '#ff8800' }])
+        else if (s === 'delete') await c.call('pptx.shapes', slide, [{ op: 'delete', top }])
+        else {
+          const cur = (await model()).els.find((e) => e.top === top)
+          if (cur?.t === 'shape' && cur.sid !== undefined) await c.call('pptx.setText', slide, cur.sid, para(`${a.text} edited`))
+        }
+        log.push(s)
+      }
+      return `slide ${slide} burst ${log.join(', ')}`
+    }
+    case 'sentShape': {
+      const id = `SENT${a.sid}w${rep.who}`
+      await c.call('pptx.shapes', slide, [{ op: 'insert', kind: 'rect', box: { x: a.x as number, y: a.y as number, w: 100, h: 40 }, text: id }])
+      gx.sent!.push({ id: a.sid as number, who: rep.who, kind: 'shape', undoneAfter: false, d: { text: id } })
+      return `slide ${slide} sentinel shape ${id}`
+    }
+    case 'sentEdit': {
+      // the author edits the text of one of its own sentinel shapes (nobody else touches those): the last text must survive
+      const mine = (gx.sent ?? []).filter((x) => x.kind === 'shape' && x.who === rep.who)
+      if (!mine.length) return 'sentEdit: no sentinel yet'
+      const s = mine[(a.pick as number) % mine.length]
+      for (let i = 0; i < count(); i++) {
+        const m = await c.call('pptx.slide', i)
+        const e = m.els.find((x) => x.t === 'shape' && x.sid !== undefined && x.text?.paras.some((p) => p.runs.map((r) => r.text ?? '').join('') === s.d.text))
+        if (e && e.t === 'shape' && e.sid !== undefined) {
+          const next = `SENT${s.id}w${rep.who}v${a.n}`
+          await c.call('pptx.setText', i, e.sid, para(next))
+          s.d.text = next
+          return `slide ${i} sentinel shape ${e.top} text = ${next}`
+        }
+      }
+      return `sentEdit: sentinel ${s.d.text} not found in this replica's view`
+    }
+    case 'delete': {
+      const e = await pickEl()
+      if (!e) return `delete: no shape on slide ${slide}`
+      await c.call('pptx.shapes', slide, [{ op: 'delete', top: e.top }])
+      return `slide ${slide} delete shape ${e.top}`
+    }
+    case 'duplicate': {
+      const e = await pickEl()
+      if (!e) return `duplicate: no shape on slide ${slide}`
+      await c.call('pptx.shapes', slide, [{ op: 'duplicate', top: e.top, dx: a.dx as number, dy: a.dx as number }])
+      return `slide ${slide} duplicate shape ${e.top}`
+    }
+    case 'slideAdd':
+      await c.call('pptx.slides', { op: 'add', after: Math.min(a.after as number, count() - 1), layout: a.layout as 'blank' })
+      return `slide add after ${a.after}`
+    case 'slideMove': {
+      const n = count()
+      await c.call('pptx.slides', { op: 'move', from: (a.from as number) % n, to: (a.to as number) % n })
+      return `slide move ${(a.from as number) % n} -> ${(a.to as number) % n}`
+    }
+    case 'slideDelete': {
+      if (count() < 2) return 'slideDelete: only one slide'
+      const i = (a.index as number) % count()
+      await c.call('pptx.slides', { op: 'delete', index: i })
+      return `slide delete ${i}`
+    }
+    case 'undo':
+      await c.call('pptx.undo', false)
+      return 'undo'
+    case 'redo':
+      await c.call('pptx.undo', true)
+      return 'redo'
+    case 'comment': {
+      const path = c.info.pptx!.slides[slide].path
+      const cm: DocComment | null =
+        a.text === null ? null : { id: a.cid as string, author: { name: `u${rep.who}` }, time: '2026-01-01T00:00:00.000Z', text: a.text as string, at: { slide: path, x: a.x as number, y: a.y as number } }
+      await c.call('comments.set', a.cid as string, cm)
+      return `comment ${a.cid} on slide ${slide} ${cm ? JSON.stringify(cm.text) : 'delete'}`
+    }
+  }
+  throw new Error('unknown pptx action ' + a.fam)
+}
+
+async function pptxLoss(ctx: Ctx, rep: Replica, g: GenLog): Promise<string[]> {
+  const out: string[] = []
+  // a deleted slide may legitimately take the sentinel with it
+  if (g.slideStructure) return out
+  const c = rep.client
+  const texts: string[] = []
+  for (let i = 0; i < c.info.pptx!.slides.length; i++) {
+    const m = await c.call('pptx.slide', i)
+    for (const e of m.els) if (e.t === 'shape') for (const p of e.text?.paras ?? []) texts.push(p.runs.map((r) => r.text ?? '').join(''))
+  }
+  for (const s of g.sentinels.filter((x) => x.kind === 'shape' && !x.undoneAfter)) {
+    const hits = texts.filter((t) => t === s.d.text).length
+    if (hits !== 1) out.push(`shape sentinel ${s.d.text} (replica ${s.who}) found ${hits} times, expected 1; shape texts now: ${JSON.stringify(texts.filter(Boolean)).slice(0, 300)}`)
+  }
+  void ctx
+  return out
+}
+
+const pptxDriver: Driver = {
+  base: pBase,
+  async prepare() {},
+  gen: pptxGen,
+  run: pptxRun,
+  normalize: (part, text) => normalizeCommon(part, text),
+  loss: pptxLoss,
+  structural: (a) => ['slideAdd', 'slideMove', 'slideDelete'].includes(a.fam),
+  describe: (a) => JSON.stringify(a),
+}
+
+const drivers: Record<Format, Driver> = { xlsx: xlsxDriver, pptx: pptxDriver }
+
+// ------------------------------------------------------------------------------------------------ run
+
+export interface FuzzOptions {
+  /** user actions per run (all replicas together; default 30) */
+  ops?: number
+  /** enable the generator families of these known bugs (all of them: `true`) */
+  known?: boolean | readonly KnownBug[]
+  /** replicas (default: 2 or 3 by seed) */
+  clients?: number
+  /** log every event as it is executed (the actions as generated; the resolved lines are in the failure's trace) */
+  verbose?: boolean
+  /** called with the full trace of a run, pass or fail (statistics, debugging) */
+  onTrace?: (trace: string[]) => void
+}
+
+export interface Failure {
+  seed: number
+  format: Format
+  /** first broken invariant */
+  kind: 'convergence' | 'replay' | 'compact' | 'loss' | 'stuck' | 'session' | 'crash'
+  message: string
+  /** first part that differs */
+  part?: string
+  diff?: string
+  /** other invariants broken too */
+  also: string[]
+  /** the events that led here, one line each, with what the actions resolved to */
+  trace: string[]
+  events: Ev[]
+  clients: number
+  /** the hub's log, one line per batch (what each op carried; long values cut) */
+  hubLog: string[]
+  /** the known-bug families that were on */
+  known: KnownBug[]
+}
+
+const tick = () => new Promise<void>((r) => setImmediate(r))
+
+/**
+ * Lets every promise chain of the sessions and the engines run to its end. Engine calls may wait for real I/O
+ * (streams, decompression): a fixed number of turns is not enough, so the calls in flight are counted (`Replica.engine`)
+ * and the loop ends once none is in flight and none started during two turns in a row.
+ */
+async function pump(ctx: Ctx, minRounds = 2) {
+  let last = ''
+  let stable = 0
+  for (let i = 0; i < 100_000 && (stable < 2 || i < minRounds); i++) {
+    await Promise.all(ctx.reps.map((r) => r.collab.session.idle()))
+    await tick()
+    const sig = ctx.reps.map((r) => `${r.engine.calls}:${r.engine.inflight}`).join(',')
+    stable = sig === last && ctx.reps.every((r) => r.engine.inflight === 0) ? stable + 1 : 0
+    last = sig
+  }
+}
+
+async function openReplica(d: Driver, who: number, base: Blob, hub: CollabHub, room: string): Promise<Replica> {
+  const client = await DocumentClient.open(base, { worker: false })
+  await d.prepare(client)
+  const engine = { calls: 0, inflight: 0 }
+  const direct = client.direct.bind(client) as (...a: unknown[]) => Promise<unknown>
+  client.direct = ((...a: unknown[]) => {
+    engine.calls++
+    engine.inflight++
+    return direct(...a).finally(() => engine.inflight--)
+  }) as typeof client.direct
+  const wire = new Wire(hub)
+  const collab = startCollab(client, { transport: wire, room, user: { name: `u${who}` } })
+  const rep: Replica = { who, client, collab, wire, busy: 0, running: [], engine }
+  return rep
+}
+
+/** delivers until the replica is live (the welcome) */
+async function bringLive(ctx: Ctx, reps: Replica[]) {
+  for (let i = 0; i < 200; i++) {
+    await pump(ctx, 2)
+    if (reps.every((r) => r.collab.status === 'live')) return
+    for (const r of reps) {
+      r.wire.deliverUp()
+      r.wire.deliverDown()
+    }
+  }
+  throw new Error('replicas did not join: ' + reps.map((r) => r.collab.status).join(','))
+}
+
+const evLine = (e: Ev, note?: string) =>
+  e.k === 'act' ? `u${e.who}: ${note ?? JSON.stringify(e.a)}` : e.k === 'deliver' ? `  ${e.dir === 'up' ? `u${e.who} -> hub` : `hub -> u${e.who}`}` : e.k === 'drop' ? `  u${e.who} connection DROPS` : `  u${e.who} reconnects`
+
+async function exec(ctx: Ctx, d: Driver, e: Ev, trace: string[], g?: GenState) {
+  const rep = ctx.reps[e.who]
+  if (!rep) return
+  if (e.k === 'deliver') {
+    if (e.dir === 'up') rep.wire.deliverUp()
+    else rep.wire.deliverDown()
+    trace.push(evLine(e))
+  } else if (e.k === 'drop') {
+    rep.wire.drop()
+    trace.push(evLine(e))
+  } else if (e.k === 'join') {
+    rep.wire.connect()
+    trace.push(evLine(e))
+  } else {
+    const idx = trace.length
+    trace.push(evLine(e))
+    const structural = d.structural(e.a)
+    if (structural) rep.busy++
+    const p = d
+      .run(ctx, rep, e.a)
+      .then((note) => {
+        trace[idx] = evLine(e, note)
+      })
+      .catch((err: Error) => {
+        trace[idx] = evLine(e, `${JSON.stringify(e.a)} -> ERROR ${String(err.message).slice(0, 100)}`)
+      })
+      .finally(() => {
+        if (structural) rep.busy--
+      })
+    rep.running.push(p)
+    // undo / redo by the author of a sentinel makes it uncheckable
+    if (g && (e.a.fam === 'undo' || e.a.fam === 'redo')) for (const s of g.sentinels) if (s.who === e.who) s.undoneAfter = true
+  }
+  await pump(ctx)
+}
+
+/** delivers everything, reconnects everyone, in a fixed order, until nothing moves */
+async function drain(ctx: Ctx, trace: string[]): Promise<boolean> {
+  for (const r of ctx.reps) if (!r.wire.connected) r.wire.connect()
+  for (let i = 0; i < 2000; i++) {
+    await pump(ctx, 3)
+    let moved = false
+    for (const r of ctx.reps) {
+      if (r.wire.up.length) moved = r.wire.deliverUp() || moved
+    }
+    await pump(ctx, 2)
+    for (const r of ctx.reps) {
+      if (r.wire.down.length) moved = r.wire.deliverDown() || moved
+    }
+    if (!moved) {
+      await pump(ctx, 4)
+      const seq = ctx.hub.rooms.get('room')?.seq ?? 0
+      const done = ctx.reps.every((r) => r.collab.status === 'live' && r.collab.pending === 0 && r.collab.session.rev === seq && !r.wire.up.length && !r.wire.down.length)
+      if (done) return true
+      if (ctx.reps.some((r) => r.collab.status === 'error')) return false
+      // not done and nothing to deliver: give the engines a few more turns, then give up
+      if (i > 1990) break
+    }
+  }
+  trace.push('  (did not reach quiescence)')
+  return false
+}
+
+export async function saveParts(client: DocumentClient, d: Driver): Promise<Map<string, string>> {
+  const zip = await ZipArchive.open(await openSource(await client.call('save')))
+  const out = new Map<string, string>()
+  for (const e of zip.list()) {
+    if (e.name.endsWith('/')) continue
+    const bytes = await zip.bytes(e.name)
+    // binary parts (images…) are compared by content, as latin1 text
+    const text = /\.(xml|rels|vml)$/.test(e.name) || e.name === '[Content_Types].xml' ? new TextDecoder().decode(bytes) : 'bin:' + Buffer.from(bytes).toString('base64')
+    out.set(e.name, d.normalize(e.name, text))
+  }
+  return out
+}
+
+/** the first difference of two documents (null: equal); `diff` shows the context of the first three differing parts */
+export function firstDiff(a: Map<string, string>, b: Map<string, string>): { part: string; diff: string } | null {
+  const names = [...new Set([...a.keys(), ...b.keys()])].sort()
+  const differing = names.filter((n) => a.get(n) !== b.get(n))
+  if (!differing.length) return null
+  const one = (n: string) => {
+    const x = a.get(n)
+    const y = b.get(n)
+    if (x === undefined || y === undefined) return `${n}: part only in ${x === undefined ? 'the second' : 'the first'} document`
+    let i = 0
+    while (i < x.length && i < y.length && x[i] === y[i]) i++
+    const cut = (s: string) => JSON.stringify(s.slice(Math.max(0, i - 70), i + 70))
+    return `${n} at char ${i} of ${x.length}/${y.length}:\n      first : ${cut(x)}\n      second: ${cut(y)}`
+  }
+  const more = differing.length > 3 ? `\n    (… and ${differing.length - 3} more differing parts)` : ''
+  return { part: differing[0], diff: differing.slice(0, 3).map(one).join('\n    ') + more }
+}
+
+interface Checked {
+  kind: Failure['kind']
+  message: string
+  part?: string
+  diff?: string
+}
+
+async function check(ctx: Ctx, d: Driver, base: Blob, g: GenLog, quiet: boolean): Promise<Checked[]> {
+  const found: Checked[] = []
+  // 0. sessions that stopped
+  for (const r of ctx.reps) if (r.collab.status === 'error') found.push({ kind: 'session', message: `replica ${r.who} stopped: ${r.collab.session.error}` })
+  const docs: Map<string, string>[] = []
+  for (const r of ctx.reps) docs.push(await saveParts(r.client, d))
+  // 1. convergence
+  for (let i = 1; i < docs.length; i++) {
+    const df = firstDiff(docs[0], docs[i])
+    if (df) {
+      found.push({ kind: 'convergence', message: `replica 0 and replica ${i} differ in ${df.part}`, ...df })
+      break
+    }
+  }
+  // 2. log replay: a fresh replica from the hub, and `compact` from the base file
+  const room = ctx.hub.rooms.get('room')
+  if (room && !quiet) {
+    const fresh = await openReplica(d, 99, base, ctx.hub, 'room')
+    const all = [...ctx.reps, fresh]
+    const saved = ctx.reps
+    ctx.reps = all
+    try {
+      for (let i = 0; i < 400 && fresh.collab.status !== 'live'; i++) {
+        await pump(ctx, 2)
+        fresh.wire.deliverUp()
+        fresh.wire.deliverDown()
+      }
+      await pump(ctx)
+      if (fresh.collab.status !== 'live' || fresh.collab.session.rev !== room.seq) found.push({ kind: 'replay', message: `a fresh replica stopped at ${fresh.collab.session.rev}/${room.seq} (${fresh.collab.status}: ${fresh.collab.session.error ?? ''})` })
+      else {
+        const df = firstDiff(docs[0], await saveParts(fresh.client, d))
+        if (df) found.push({ kind: 'replay', message: `a fresh replica replaying the hub log differs from replica 0 in ${df.part}`, ...df })
+      }
+    } finally {
+      ctx.reps = saved
+      fresh.collab.close()
+      fresh.client.destroy()
+    }
+    const c = await DocumentClient.open(base, { worker: false })
+    try {
+      await d.prepare(c)
+      await compact(c, { batches: room.log })
+      const df = firstDiff(docs[0], await saveParts(c, d))
+      if (df) found.push({ kind: 'compact', message: `compact of the log from the base differs from replica 0 in ${df.part}`, ...df })
+    } catch (e) {
+      found.push({ kind: 'compact', message: `compact failed: ${(e as Error).message}` })
+    } finally {
+      c.destroy()
+    }
+  }
+  // 3. silent loss (on replica 0; the replicas agree when 1 holds)
+  const lost = await d.loss(ctx, ctx.reps[0], g)
+  for (const m of lost) found.push({ kind: 'loss', message: m })
+  return found
+}
+
+const ROOM = 'room'
+
+function mkState(known: ReadonlySet<KnownBug>, n: number, seed: number): GenState {
+  return { known, who: 0, n: Array(n).fill(0), uid: 0, sentinels: [], slideStructure: false, seed, sentMade: Array(n).fill(0), sentN: 0 }
+}
+
+/** keeps the generator state in step with an action that was generated */
+function track(g: GenState, who: number, a: Action) {
+  g.n[who]++
+  if (a.fam === 'slideDelete') g.slideStructure = true
+  if (a.fam === 'sentShape') g.sentMade[who]++
+}
+
+/** the collab layer reports failures it survives with console.error; they are kept in `ctx.errors` */
+function captureErrors(ctx: Ctx): () => void {
+  const orig = console.error
+  console.error = (...args: unknown[]) => {
+    ctx.errors.push(args.map((a) => (a instanceof Error ? a.message : typeof a === 'string' ? a : JSON.stringify(a)?.slice(0, 200))).join(' ').slice(0, 300))
+  }
+  return () => {
+    console.error = orig
+  }
+}
+
+async function setup(format: Format, nClients: number, known: ReadonlySet<KnownBug>, seed: number) {
+  const d = drivers[format]
+  const hub = new CollabHub()
+  const base = await d.base()
+  const g = mkState(known, nClients, seed)
+  const ctx: Ctx = { format, hub, reps: [], notes: [], errors: [], data: { sent: g.sentinels } }
+  for (let i = 0; i < nClients; i++) ctx.reps.push(await openReplica(d, i, base, hub, ROOM))
+  await bringLive(ctx, ctx.reps)
+  await pump(ctx)
+  return { d, hub, base, ctx, g }
+}
+
+function teardown(ctx: Ctx) {
+  for (const r of ctx.reps) {
+    r.collab.close()
+    r.client.destroy()
+  }
+}
+
+const knownSet = (k: FuzzOptions['known']): Set<KnownBug> => new Set(k === true ? (Object.keys(KNOWN_BROKEN) as KnownBug[]) : k || [])
+
+function finish(seed: number, format: Format, nClients: number, checked: Checked[], trace: string[], events: Ev[], known: ReadonlySet<KnownBug> = new Set(), hub?: CollabHub): Failure | null {
+  if (!checked.length) return null
+  const [first, ...rest] = checked
+  const hubLog = (hub?.rooms.get(ROOM)?.log ?? []).map((b) => `#${b.seq} site ${b.site} base ${b.base}: ${JSON.stringify(b.ops).slice(0, 400)}`)
+  return { seed, format, ...first, also: rest.map((r) => `${r.kind}: ${r.message}`), trace, events, clients: nClients, known: [...known], hubLog }
+}
+
+/** runs one seed: generates the events, executes them, drains, checks the invariants */
+export async function runSeed(format: Format, seed: number, opts: FuzzOptions = {}): Promise<Failure | null> {
+  const known = knownSet(opts.known)
+  const sched = new Rng(seed * 7919 + 1)
+  const nClients = opts.clients ?? 2 + (seed % 3 === 2 ? 1 : 0)
+  const ops = opts.ops ?? 30
+  const { d, base, ctx, g } = await setup(format, nClients, known, seed)
+  const restore = captureErrors(ctx)
+  const events: Ev[] = []
+  const trace: string[] = []
+  try {
+    // one generator stream per replica: the actions of a replica do not depend on what the others did
+    const gens = ctx.reps.map((_, i) => new Rng(seed * 104729 + i * 31 + 7))
+    // some replicas are slow: their queues are served less often
+    const speed = ctx.reps.map(() => [0.15, 0.4, 1, 1][sched.int(4)])
+    let acts = 0
+    for (let step = 0; step < ops * 40 && acts < ops; step++) {
+      const waiting = ctx.reps.flatMap((r, i) => [r.wire.up.length ? { who: i, dir: 'up' as const } : null, r.wire.down.length ? { who: i, dir: 'down' as const } : null]).filter((x) => x !== null)
+      const kind = sched.weighted([waiting.length ? 5 : 0, 4, 0.25, 0.5])
+      let ev: Ev | null = null
+      if (kind === 0) {
+        const w = sched.weighted(waiting.map((x) => speed[x!.who]))
+        ev = { k: 'deliver', who: waiting[w]!.who, dir: waiting[w]!.dir }
+      } else if (kind === 1) {
+        // an action of a replica (one waiting for the hub on its own row / column insert types too, shapes are made at once)
+        const who = ctx.reps[sched.weighted(ctx.reps.map((r) => speed[r.who] + 0.3))].who
+        g.who = who
+        const a = d.gen(gens[who], g)
+        if (!a) continue
+        track(g, who, a)
+        ev = { k: 'act', who, a }
+        acts++
+      } else if (kind === 2) {
+        const up = ctx.reps.filter((r) => r.wire.connected)
+        if (up.length) ev = { k: 'drop', who: sched.pick(up).who }
+      } else {
+        const down = ctx.reps.filter((r) => !r.wire.connected)
+        if (down.length) ev = { k: 'join', who: sched.pick(down).who }
+      }
+      if (!ev) continue
+      events.push(ev)
+      await exec(ctx, d, ev, trace, g)
+      if (opts.verbose) console.log(trace[trace.length - 1])
+    }
+    const drained = await drain(ctx, trace)
+    await Promise.race([Promise.all(ctx.reps.flatMap((r) => r.running)), tick().then(tick)])
+    const checked: Checked[] = []
+    if (!drained) checked.push({ kind: 'stuck', message: 'no quiescence: ' + ctx.reps.map((r) => `u${r.who}:${r.collab.status} rev ${r.collab.session.rev} pending ${r.collab.pending}`).join(', ') + ` hub seq ${ctx.hub.rooms.get(ROOM)?.seq}` })
+    checked.push(...(await check(ctx, d, base, g, !drained)))
+    opts.onTrace?.(trace)
+    const f = finish(seed, format, nClients, checked, trace, events, known, ctx.hub)
+    if (f && ctx.errors.length) f.also.push(...ctx.errors.slice(0, 3).map((e) => `console.error: ${e}`))
+    return f
+  } catch (e) {
+    return { seed, format, kind: 'crash', message: (e as Error).stack ?? String(e), also: [], trace, events, clients: nClients, known: [...known], hubLog: [] }
+  } finally {
+    restore()
+    teardown(ctx)
+  }
+}
+
+/** runs a recorded list of events (what `shrink` calls), then drains and checks */
+export async function runTrace(format: Format, events: Ev[], nClients: number, seed = 0, onTrace?: (trace: string[]) => void, known: ReadonlySet<KnownBug> = new Set()): Promise<Failure | null> {
+  const { d, base, ctx, g } = await setup(format, nClients, known, seed)
+  const restore = captureErrors(ctx)
+  const trace: string[] = []
+  try {
+    for (const ev of events) {
+      if (ev.k === 'act') {
+        if (!ctx.reps[ev.who]) return null
+        track(g, ev.who, ev.a)
+      }
+      await exec(ctx, d, ev, trace, g)
+    }
+    const drained = await drain(ctx, trace)
+    await Promise.race([Promise.all(ctx.reps.flatMap((r) => r.running)), tick().then(tick)])
+    const checked: Checked[] = []
+    if (!drained) checked.push({ kind: 'stuck', message: 'no quiescence' })
+    checked.push(...(await check(ctx, d, base, g, !drained)))
+    onTrace?.(trace)
+    return finish(seed, format, nClients, checked, trace, events, known, ctx.hub)
+  } catch (e) {
+    return { seed, format, kind: 'crash', message: (e as Error).stack ?? String(e), also: [], trace, events, clients: nClients, known: [...known], hubLog: [] }
+  } finally {
+    restore()
+    teardown(ctx)
+  }
+}
+
+/**
+ * Runs a scripted list of events and returns the document of replica 0 after the drain, as parts (for scenarios whose
+ * expected result is another script: "A, then B, then undo of A" must give what "B" alone gives).
+ */
+export async function replayDoc(format: Format, events: Ev[], nClients: number): Promise<{ doc: Map<string, string>; failure: Failure | null }> {
+  const { d, base, ctx, g } = await setup(format, nClients, new Set(), 0)
+  const restore = captureErrors(ctx)
+  const trace: string[] = []
+  try {
+    for (const ev of events) {
+      if (ev.k === 'act') track(g, ev.who, ev.a)
+      await exec(ctx, d, ev, trace, g)
+    }
+    await drain(ctx, trace)
+    await Promise.race([Promise.all(ctx.reps.flatMap((r) => r.running)), tick().then(tick)])
+    const failure = finish(0, format, nClients, await check(ctx, d, base, g, false), trace, events)
+    return { doc: await saveParts(ctx.reps[0].client, d), failure }
+  } finally {
+    restore()
+    teardown(ctx)
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ shrinking
+
+/**
+ * Delta debugging (ddmin) over the events of a failing run: removes chunks while a run still breaks the same invariant
+ * (`kind`). Deliveries and drops are events too, so the schedule shrinks along with the actions. A run takes a few
+ * hundred ms: `budget` bounds the reruns.
+ */
+export async function shrink(f: Failure, budget = 120): Promise<Failure> {
+  let best = f
+  let events = f.events
+  let runs = 0
+  const still = async (evs: Ev[]) => {
+    if (runs++ >= budget) return null
+    const r = await runTrace(f.format, evs, f.clients, f.seed, undefined, new Set(f.known))
+    return r && r.kind === f.kind ? r : null
+  }
+  let n = 2
+  while (events.length >= 2 && runs < budget) {
+    const size = Math.ceil(events.length / n)
+    let reduced = false
+    for (let i = 0; i < events.length; i += size) {
+      const cand = [...events.slice(0, i), ...events.slice(i + size)]
+      const r = cand.length ? await still(cand) : null
+      if (r) {
+        best = r
+        events = cand
+        n = Math.max(n - 1, 2)
+        reduced = true
+        break
+      }
+    }
+    if (!reduced) {
+      if (size <= 1) break
+      n = Math.min(events.length, n * 2)
+    }
+  }
+  return best
+}
+
+/** a readable report of a failure */
+export function formatFailure(f: Failure): string {
+  const lines = [`FUZZ FAILURE  format=${f.format} seed=${f.seed} clients=${f.clients} invariant=${f.kind}`, `  ${f.message}`]
+  if (f.part) lines.push(`  first differing part: ${f.part}`, `    ${f.diff}`)
+  for (const a of f.also) lines.push(`  also: ${a}`)
+  lines.push(`  trace (${f.events.length} events):`, ...f.trace.map((l) => '    ' + l))
+  if (process.env.FUZZ_HUBLOG && f.hubLog.length) lines.push('  hub log:', ...f.hubLog.map((l) => '    ' + l))
+  lines.push(`  rerun: FUZZ_FORMAT=${f.format} FUZZ_SEED=${f.seed} bun test test/collab-fuzz-xlsx-pptx.test.ts`)
+  return lines.join('\n')
+}
+
+/** FUZZ_KNOWN: "1" / "all" -> every known bug on; "a,b" -> those; empty / "0" -> none */
+export function parseKnown(v: string | undefined): boolean | KnownBug[] {
+  if (!v || v === '0') return false
+  if (v === '1' || v === 'all') return true
+  return v.split(',').map((x) => x.trim() as KnownBug).filter((x) => x in KNOWN_BROKEN)
+}
+
+export const formats: Format[] = ['xlsx', 'pptx']

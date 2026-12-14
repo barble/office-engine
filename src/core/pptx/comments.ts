@@ -6,7 +6,7 @@
  *
  * A thread points at a point of its slide, in slide pixels (96 per inch, as the slide model).
  */
-import { CommentStore, mentionsIn, type DocComment } from '../comments'
+import { CommentStore, guidFrom, mentionsIn, type DocComment } from '../comments'
 import { relsOfType, type OpcPackage, type Rels } from '../opc'
 import { escAttr, escText } from '../raw'
 import { EMU_PER_PX } from '../units'
@@ -165,19 +165,17 @@ export async function readPptxComments(pkg: OpcPackage, presRels: Rels, slides: 
 
 // ---------------------------------------------------------------- writing
 
-const randGuid = () => {
-  const a = new Uint8Array(16)
-  crypto.getRandomValues(a)
-  const h = [...a].map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase()
-  return `{${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}}`
-}
-
-function authorOf(store: PptxComments, u: DocComment['author']): string {
+/**
+ * The author (GUID) of a comment, added to `authors` (this save's list) when new, with a GUID made from who they are:
+ * the same on every replica and at every save.
+ */
+function authorOf(authors: Map<string, Author>, u: DocComment['author']): string {
   const uid = u.id ?? u.name
-  for (const a of store.authors.values()) if (a.name === u.name && (a.userId ?? a.name) === uid) return a.id
-  if (!u.id) for (const a of store.authors.values()) if (a.name === u.name) return a.id
-  const id = randGuid()
-  store.authors.set(id, { id, name: u.name, initials: u.initials, userId: uid, providerId: 'None' })
+  for (const a of authors.values()) if (a.name === u.name && (a.userId ?? a.name) === uid) return a.id
+  if (!u.id) for (const a of authors.values()) if (a.name === u.name) return a.id
+  let id = guidFrom(`pptx author\n${u.name}\n${uid}`)
+  for (let k = 1; authors.has(id); k++) id = guidFrom(`pptx author\n${u.name}\n${uid}\n${k}`)
+  authors.set(id, { id, name: u.name, initials: u.initials, userId: uid, providerId: 'None' })
   return id
 }
 
@@ -226,6 +224,8 @@ function linkSlide(xml: string, rid: string | null): string {
 /** writes the comments of every slide that has (or had) some, as modern comments */
 export async function writePptxComments(pkg: OpcPackage, presPath: string, store: PptxComments, slides: { path: string }[]): Promise<void> {
   const threads = store.threads()
+  // the authors as read, and those this save names (made again at every save: the list is what the comments are)
+  const authors = new Map(store.authors)
   for (const s of slides) {
     const list = threads.filter((t) => t.root.at && 'slide' in t.root.at && t.root.at.slide === s.path)
     const rels = [...(await pkg.rels(s.path)).values()].filter((r) => !r.external)
@@ -254,11 +254,11 @@ export async function writePptxComments(pkg: OpcPackage, presPath: string, store
         ? o!.anchor! + (o!.pos ?? '')
         : `<pc:sldMkLst xmlns:pc="${PC}"><pc:docMk/><pc:sldMk cId="${cId}" sldId="${sldId}"/></pc:sldMkLst><p188:pos x="${Math.round(at.x * EMU_PER_PX)}" y="${Math.round(at.y * EMU_PER_PX)}"/>`
       const replies = t.replies.length
-        ? `<p188:replyLst>${t.replies.map((r) => `<p188:reply id="${r.id}" authorId="${authorOf(store, r.author)}" created="${escAttr(writeTime(r.time))}">${txBody(r.text)}</p188:reply>`).join('')}</p188:replyLst>`
+        ? `<p188:replyLst>${t.replies.map((r) => `<p188:reply id="${r.id}" authorId="${authorOf(authors, r.author)}" created="${escAttr(writeTime(r.time))}">${txBody(r.text)}</p188:reply>`).join('')}</p188:replyLst>`
         : ''
       // people mentioned join the authors (their mentions are found again in the text when the file is read)
-      for (const c of [root, ...t.replies]) for (const u of c.mentions ?? []) authorOf(store, u)
-      body += `<p188:cm id="${root.id}" authorId="${authorOf(store, root.author)}"${root.done ? ' status="resolved"' : ''} created="${escAttr(writeTime(root.time))}">${anchor}${replies}${txBody(root.text)}</p188:cm>`
+      for (const c of [root, ...t.replies]) for (const u of c.mentions ?? []) authorOf(authors, u)
+      body += `<p188:cm id="${root.id}" authorId="${authorOf(authors, root.author)}"${root.done ? ' status="resolved"' : ''} created="${escAttr(writeTime(root.time))}">${anchor}${replies}${txBody(root.text)}</p188:cm>`
     }
     const xml = `${XML_HEAD}<p188:cmLst xmlns:a="${A}" xmlns:r="${R}" xmlns:p188="${P188}">${body}</p188:cmLst>`
     let path = modern[0]?.target
@@ -272,8 +272,8 @@ export async function writePptxComments(pkg: OpcPackage, presPath: string, store
     pkg.setPart(path, xml)
     pkg.setPart(s.path, linkSlide(await pkg.text(s.path), rid!))
   }
-  if (store.authors.size) {
-    const xml = `${XML_HEAD}<p188:authorLst xmlns:a="${A}" xmlns:r="${R}" xmlns:p188="${P188}">${[...store.authors.values()]
+  if (authors.size) {
+    const xml = `${XML_HEAD}<p188:authorLst xmlns:a="${A}" xmlns:r="${R}" xmlns:p188="${P188}">${[...authors.values()]
       .map(
         (a) =>
           `<p188:author id="${a.id}" name="${escAttr(a.name)}" initials="${escAttr(a.initials ?? '')}" userId="${escAttr(a.userId ?? a.name)}" providerId="${escAttr(a.providerId ?? 'None')}"/>`,

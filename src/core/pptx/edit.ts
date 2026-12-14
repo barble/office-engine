@@ -3,7 +3,7 @@
  * Works on the raw slide XML so everything not touched is preserved.
  */
 import { officeHex } from '../color'
-import { relOfType, relsPathFor, relsOfType } from '../opc'
+import { dirOf, relOfType, relativeTarget, relsPathFor, relsOfType, resolvePath } from '../opc'
 import {
   clone, el, getAttr, relIdAttrs, isNode, kidOf, kidsOf, local, parseRaw, prefixOf, removeKids, rootEl, serialize, setAttr, setOrdered, walkOoxml,
   escAttr, escText, type RChild, type RNode,
@@ -27,14 +27,14 @@ const FILLS = new Set(['noFill', 'solidFill', 'gradFill', 'blipFill', 'pattFill'
 
 const emu = (px: number) => String(Math.round(px * EMU_PER_PX))
 
-function spTreeOf(nodes: RChild[]): RNode {
+export function spTreeOf(nodes: RChild[]): RNode {
   const root = rootEl(nodes)!
   const tree = kidOf(kidOf(root, 'cSld'), 'spTree')
   if (!tree) throw new Error('Slide has no shape tree')
   return tree
 }
 
-function idOf(n: RNode): number | undefined {
+export function idOf(n: RNode): number | undefined {
   const nv = kidsOf(n).find((c) => /^nv.*Pr$/.test(local(c.q)))
   const id = nv ? getAttr(kidOf(nv, 'cNvPr') ?? nv, 'id') : undefined
   return id !== undefined ? Number(id) : undefined
@@ -50,6 +50,64 @@ function maxId(nodes: RChild[]): number {
   }
   return max
 }
+
+/** the ids (`cNvPr@id`) a slide uses */
+function usedIds(nodes: RChild[]): Set<number> {
+  const used = new Set<number>()
+  for (const n of nodes) {
+    if (!isNode(n)) continue
+    walkOoxml(n, (c) => {
+      if (local(c.q) === 'cNvPr') used.add(Number(getAttr(c, 'id') ?? 0))
+    })
+  }
+  return used
+}
+
+/**
+ * The largest shape id: `cNvPr@id` is an xsd:unsignedInt, but tools that read it as a signed 32-bit integer stop here.
+ * An inserted or duplicated shape gets the id its creator chose (`newShapeId`, `collab/pptx-ops`), not one counted up
+ * from the slide's largest: that was allocated per replica, so two people inserting at once both got 4, and the next
+ * edit of one of them ("move my new shape", sent with that 4) moved the other's shape after the merge.
+ */
+export const MAX_SHAPE_ID = 0x7fffffff
+
+const validShapeId = (id: unknown): id is number => typeof id === 'number' && Number.isInteger(id) && id >= 1 && id <= MAX_SHAPE_ID
+
+/** a shape id derived from `id` and a position (the ids of what a duplicated group holds), the same on every replica */
+function derivedId(id: number, k: number): number {
+  let h = (id ^ Math.imul(k + 1, 0x9e3779b9)) >>> 0
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b) >>> 0
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0
+  return ((h ^ (h >>> 16)) & MAX_SHAPE_ID) || 1
+}
+
+/**
+ * `n` ids for the shapes a slide gets. `want` (the id the operation carries) is used when it is valid and free; the
+ * rest of a duplicated group get ids derived from it. Without one (an operation from before ids travelled with it),
+ * or when it is taken (an id chosen at random twice, or an old operation), the ids count up from the largest on the
+ * slide: the same on every replica that has the same slide, which is what a rebase makes of them.
+ */
+function allocIds(nodes: RChild[], want: unknown, n: number): number[] {
+  const used = usedIds(nodes)
+  const out: number[] = []
+  if (validShapeId(want) && !used.has(want)) {
+    used.add(want)
+    out.push(want)
+    for (let k = 1; k < n; k++) {
+      let id = derivedId(want, k)
+      while (used.has(id)) id = (id % MAX_SHAPE_ID) + 1
+      used.add(id)
+      out.push(id)
+    }
+    return out
+  }
+  let id = maxId(nodes)
+  while (out.length < n) out.push(++id)
+  return out
+}
+
+/** a shape operation as shared in a room: an insert or a duplicate carries the id its creator chose (`newShapeId`) */
+export type ShapeOpId = ShapeOp & { id?: number }
 
 function aPrefix(nodes: RChild[]): string {
   let a = ''
@@ -190,16 +248,29 @@ export async function undoShapes(pres: PptxPresentation, redo = false): Promise<
 }
 
 export async function addSlideImage(pres: PptxPresentation, index: number, bytes: Uint8Array, ext: string): Promise<string> {
+  return slideImageRel(pres, pres.meta.slides[index].path, await addImagePart(pres, bytes, ext))
+}
+
+/** stores an image as a media part of its own; returns its path */
+export async function addImagePart(pres: PptxPresentation, bytes: Uint8Array, ext: string): Promise<string> {
   ext = ext.toLowerCase().replace('jpeg', 'jpg')
   if (!IMG_TYPES[ext]) throw new Error(`Unsupported image type .${ext}`)
-  const info = pres.meta.slides[index]
   const path = pres.pkg.freeName('ppt/media', 'image', ext)
   pres.pkg.setPart(path, bytes)
   await pres.pkg.ensureDefaultType(ext, IMG_TYPES[ext])
-  return pres.pkg.addRel(info.path, IMAGE_REL, path)
+  return path
 }
 
-export function shapeOps(pres: PptxPresentation, index: number, ops: ShapeOp[]): Promise<SlideModel> {
+/**
+ * The id of the slide's image relationship to the media part `media`: the one it has, or a new one. A relationship id
+ * names a relationship of one part: the same picture used on two slides has an id on each, not necessarily the same.
+ */
+export async function slideImageRel(pres: PptxPresentation, slide: string, media: string): Promise<string> {
+  for (const r of (await pres.pkg.rels(slide)).values()) if (!r.external && r.type === IMAGE_REL && r.target === media) return r.id
+  return pres.pkg.addRel(slide, IMAGE_REL, media)
+}
+
+export function shapeOps(pres: PptxPresentation, index: number, ops: ShapeOpId[]): Promise<SlideModel> {
   return editSlide(pres, index, (nodes, tree, A, P) => {
     const find = (top: number) => {
       const i = tree.c.findIndex((c) => isNode(c) && idOf(c) === top)
@@ -207,7 +278,7 @@ export function shapeOps(pres: PptxPresentation, index: number, ops: ShapeOp[]):
     }
     for (const op of ops) {
       if (op.op === 'insert') {
-        const id = maxId(nodes) + 1
+        const [id] = allocIds(nodes, op.id, 1)
         const xml = shapeXml(op.kind, id, op.box, A, P, op.text, op.rid)
         tree.c.push(parseRaw(xml)[0])
         continue
@@ -252,10 +323,13 @@ export function shapeOps(pres: PptxPresentation, index: number, ops: ShapeOp[]):
         }
         case 'duplicate': {
           const copy = clone(node)
-          let id = maxId(nodes)
+          // the copy and what it holds (a group's shapes) get new ids: the copy's is the one the operation carries
+          const pr: RNode[] = []
           walkOoxml(copy, (c) => {
-            if (local(c.q) === 'cNvPr') setAttr(c, 'id', String(++id))
+            if (local(c.q) === 'cNvPr') pr.push(c)
           })
+          const ids = allocIds(nodes, op.id, pr.length)
+          pr.forEach((c, k) => setAttr(c, 'id', String(ids[k])))
           const off = (() => {
             let o: RNode | undefined
             walkOoxml(copy, (c) => {
@@ -436,12 +510,154 @@ async function insertSlidePart(pres: PptxPresentation, after: number, xml: strin
   pres.pkg.setPart(pres.mainPath, serialize(nodes))
 }
 
-/** the text of a part, null when it is not there */
-const textOrNull = async (pres: PptxPresentation, path: string) => (pres.pkg.has(path) ? pres.pkg.text(path) : null)
+/** the relationship types of what belongs to one slide (or to one chart): a copy of the slide copies them (pictures, layouts, other slides stay shared) */
+const OWNED_REL = new Set([
+  'chart', 'chartUserShapes', 'chartStyle', 'chartColorStyle', 'themeOverride', 'package', 'oleObject', 'vmlDrawing', 'tags',
+  'diagramData', 'diagramLayout', 'diagramQuickStyle', 'diagramColors', 'diagramDrawing',
+])
+const isOwned = (type: string) => OWNED_REL.has(type.slice(type.lastIndexOf('/') + 1))
+
+/**
+ * Lets go of relationships that are gone: an element naming one by its id would name a part that is not there. A link
+ * (`a:hlinkClick r:id="rId7" action="ppaction://hlinksldjump"`, on a run or on a shape) to a deleted slide is removed,
+ * the text or the shape stays: a jump with no slide to go to is not a link PowerPoint opens, and the id of the removed
+ * relationship would have it ask to repair the file. (Not checked against PowerPoint, which is not at hand; it is what a
+ * file with no such link looks like.) Anything else holding the id loses the attribute.
+ */
+async function unlinkIds(pres: PptxPresentation, part: string, ids: string[], slideIds?: Set<string>): Promise<string[]> {
+  if (!/\.xml$/i.test(part) || !pres.pkg.has(part)) return []
+  const xml = await pres.pkg.text(part)
+  // (the prefix of the relationships' namespace is whatever the file declares: `r` in most)
+  const prefixes = relPrefixes(xml)
+  if (!prefixes.size) return []
+  const gone = new Set(ids)
+  const nodes = parseRaw(xml)
+  let changed = false
+  // a slide zoom to a slide that is gone goes, and with it what only it used (its thumbnail)
+  const loose: string[] = []
+  if (slideIds) {
+    const zooms = zoomsGone(rootEl(nodes)!, slideIds)
+    if (zooms.length) {
+      const used = new Set<string>()
+      for (const z of zooms) relIdsIn(z, prefixes, used)
+      removeNodes(rootEl(nodes)!, new Set(zooms))
+      const still = relIdsIn(rootEl(nodes)!, prefixes)
+      const orphan = [...used].filter((id) => !gone.has(id) && !still.has(id))
+      const rels = await pres.pkg.rels(part)
+      for (const id of orphan) {
+        const r = rels.get(id)
+        if (r && !r.external) loose.push(r.target)
+      }
+      await pres.pkg.removeRels(part, orphan)
+      changed = true
+    }
+  }
+  const visit = (n: RNode) => {
+    n.c = n.c.filter((c) => {
+      if (!isNode(c)) return true
+      for (const m of c.a.matchAll(/([\w.-]+):([\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        if (!prefixes.has(m[1]) || !gone.has(m[3] ?? m[4] ?? '')) continue
+        changed = true
+        if (/^(hlink\w+|sldId)$/.test(local(c.q))) return false
+        setAttr(c, `${m[1]}:${m[2]}`, undefined)
+      }
+      visit(c)
+      return true
+    })
+  }
+  const root = rootEl(nodes)!
+  visit(root)
+  if (changed) pres.pkg.setPart(part, serialize(nodes))
+  return loose
+}
+
+/** the prefixes `xml` declares for the relationships' namespace */
+const relPrefixes = (xml: string) =>
+  new Set([...xml.matchAll(/xmlns:([\w.-]+)\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/officeDocument\/2006\/relationships["']/g)].map((m) => m[1]))
+
+/** the relationship ids `n` and what is below it name (attributes in the relationships' namespace) */
+function relIdsIn(n: RNode, prefixes: Set<string>, out = new Set<string>()): Set<string> {
+  for (const m of n.a.matchAll(/([\w.-]+):([\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) if (prefixes.has(m[1])) out.add(m[3] ?? m[4] ?? '')
+  for (const c of n.c) if (isNode(c)) relIdsIn(c, prefixes, out)
+  return out
+}
+
+function removeNodes(n: RNode, gone: Set<RNode>) {
+  n.c = n.c.filter((c) => !(isNode(c) && gone.has(c)))
+  for (const c of n.c) if (isNode(c)) removeNodes(c, gone)
+}
+
+const findIn = (n: RNode, f: (x: RNode) => boolean): RNode | undefined => {
+  for (const c of n.c) {
+    if (!isNode(c)) continue
+    if (f(c)) return c
+    const hit = findIn(c, f)
+    if (hit) return hit
+  }
+  return undefined
+}
+
+/**
+ * The slide zooms of a slide whose slide is gone (`slideIds`: the ids of the slides there are): PowerPoint writes one as an
+ * `mc:AlternateContent`, the zoom (`sldZmObj sldId`) in its Choice and a picture that jumps to the slide in its Fallback.
+ * A zoom shows and opens that slide alone: with the slide gone it is nothing to keep, and left it would name a slide
+ * there is not. (A section or summary zoom names sections, which stay when their slides go: those keep showing; only
+ * the jump of their fallback picture goes, as any link to the slide.)
+ */
+function zoomsGone(root: RNode, slideIds: Set<string>): RNode[] {
+  const out: RNode[] = []
+  const walk = (n: RNode) => {
+    for (const c of n.c) {
+      if (!isNode(c)) continue
+      if (local(c.q) === 'AlternateContent') {
+        const z = findIn(c, (x) => local(x.q) === 'sldZmObj')
+        if (z && !slideIds.has(getAttr(z, 'sldId') ?? '')) {
+          out.push(c)
+          continue
+        }
+      }
+      walk(c)
+    }
+  }
+  walk(root)
+  return out
+}
+
+/** the parts the slide zooms of `part` show (their thumbnails): what deleting a slide they lead to may take along */
+async function zoomParts(pres: PptxPresentation, part: string): Promise<string[]> {
+  if (!/\.xml$/i.test(part) || !pres.pkg.has(part)) return []
+  const xml = await pres.pkg.text(part)
+  if (!xml.includes('sldZmObj')) return []
+  const root = rootEl(parseRaw(xml))!
+  const ids = new Set<string>()
+  for (const z of zoomsGone(root, new Set())) relIdsIn(z, relPrefixes(xml), ids)
+  const rels = await pres.pkg.rels(part)
+  return [...ids].flatMap((id) => {
+    const r = rels.get(id)
+    return r && !r.external ? [r.target] : []
+  })
+}
+
+/** the text of an XML part, the bytes of any other (a picture, an embedded workbook), null when it is not there */
+async function snap(pres: PptxPresentation, path: string): Promise<string | Uint8Array | null> {
+  if (!pres.pkg.has(path)) return null
+  if (/\.(xml|rels|vml)$/i.test(path)) return pres.pkg.text(path)
+  return new Uint8Array(await (await pres.pkg.blob(path)).arrayBuffer())
+}
+const sameSnap = (a: string | Uint8Array | null, b: string | Uint8Array | null) =>
+  a === b || (a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length && a.every((x, i) => x === b[i]))
+
+/** what deleting a slide removes by itself: the slide, its notes and its comments (the parts it alone held up go with them) */
+async function slideRoots(pres: PptxPresentation, slide: string): Promise<string[]> {
+  const rels = await pres.pkg.rels(slide)
+  const notes = relOfType(rels, 'notesSlide')?.target
+  const comments = [...rels.values()].filter((r) => !r.external && isCommentRel(r.type)).map((r) => r.target)
+  return [slide, notes, ...comments].filter(Boolean) as string[]
+}
 
 /**
  * A slide list edit, undoable: what it touched (the presentation, its relationships and content types, the slide's
- * part and the parts that go with it) is kept as before / after text, with the comments it removed.
+ * part and the parts that go with it) is kept as before / after, with the comments it removed.
  */
 export async function slideOp(pres: PptxPresentation, op: SlideOp): Promise<PresentationMeta> {
   const src = pres.meta.slides[op.op === 'add' ? -1 : op.op === 'move' ? op.from : op.index]
@@ -449,22 +665,27 @@ export async function slideOp(pres: PptxPresentation, op: SlideOp): Promise<Pres
   if (src) {
     watch.push(src.path, relsPathFor(src.path))
     if (op.op === 'delete') {
-      for (const r of (await pres.pkg.rels(src.path)).values()) {
-        if (!r.external && (r.type.endsWith('/notesSlide') || isCommentRel(r.type))) watch.push(r.target, relsPathFor(r.target))
+      // everything the deletion takes with it or rewrites: the notes, the comments, the charts and pictures only this slide used, the slides linking to it
+      const plan = await pres.pkg.planRemoval(await slideRoots(pres, src.path))
+      for (const p of plan.dropped) watch.push(p, relsPathFor(p))
+      for (const r of plan.referrers) {
+        watch.push(r.part, relsPathFor(r.part))
+        // (a slide zoom to it goes, and the thumbnail it alone showed)
+        for (const t of await zoomParts(pres, r.part)) watch.push(t, relsPathFor(t))
       }
     }
   }
   const known = new Set(pres.pkg.paths())
-  const before = new Map<string, string | null>()
-  for (const w of new Set(watch)) before.set(w, await textOrNull(pres, w))
+  const before = new Map<string, string | Uint8Array | null>()
+  for (const w of new Set(watch)) before.set(w, await snap(pres, w))
   const commentsBefore = pres.comments.list()
   const meta = await applySlideOp(pres, op)
   // parts the operation created had no text before
   for (const w of pres.pkg.paths()) if (!known.has(w) && !before.has(w)) before.set(w, null)
   const parts: PartPatch[] = []
   for (const [path, was] of before) {
-    const now = await textOrNull(pres, path)
-    if (now !== was) parts.push({ path, before: was, after: now })
+    const now = await snap(pres, path)
+    if (!sameSnap(now, was)) parts.push({ path, before: was, after: now })
   }
   if (parts.length) {
     const kept = new Set(pres.comments.list().map((c) => c.id))
@@ -508,6 +729,14 @@ async function applySlideOp(pres: PptxPresentation, op: SlideOp): Promise<Presen
       const rn = parseRaw(rels)
       const rroot = rootEl(rn)!
       rroot.c = rroot.c.filter((c) => !(isNode(c) && (/notesSlide$/.test(getAttr(c, 'Type') ?? '') || isCommentRel(getAttr(c, 'Type') ?? ''))))
+      // what only one slide can hold is copied with it: two slides pointing at one chart edit one chart, and PowerPoint repairs the file
+      // (pictures, layouts and the slides a link jumps to stay shared)
+      const made = new Map<string, string>()
+      for (const c of rroot.c) {
+        if (!isNode(c) || getAttr(c, 'TargetMode') === 'External' || !isOwned(getAttr(c, 'Type') ?? '')) continue
+        const target = resolvePath(dirOf(src.path), getAttr(c, 'Target') ?? '')
+        if (pres.pkg.has(target)) setAttr(c, 'Target', relativeTarget(dirOf(src.path), await pres.pkg.clonePart(target, isOwned, made)))
+      }
       rels = serialize(rn)
       await insertSlidePart(pres, op.index, xml, rels)
       break
@@ -526,22 +755,22 @@ async function applySlideOp(pres: PptxPresentation, op: SlideOp): Promise<Presen
         if (list) list.c = list.c.filter((c) => !(isNode(c) && rels.get(getAttr(c, 'r:id') ?? '')?.target === s.path))
       }
       pres.pkg.setPart(pres.mainPath, serialize(nodes))
-      const srels = await pres.pkg.rels(s.path)
-      const notes = relOfType(srels, 'notesSlide')?.target
       // its comments go with it
-      const comments = [...srels.values()].filter((r) => !r.external && isCommentRel(r.type)).map((r) => r.target)
+      const roots = await slideRoots(pres, s.path)
       for (const t of pres.comments.threads()) {
         const a = t.root.at
         if (!a || !('slide' in a) || a.slide !== s.path) continue
         for (const r of t.replies) pres.comments.set(r.id, null)
         pres.comments.set(t.root.id, null)
       }
-      await pres.pkg.removeRelsTo(pres.mainPath, s.path)
-      for (const part of [s.path, notes, ...comments].filter(Boolean) as string[]) {
-        pres.pkg.setPart(part, null)
-        if (pres.pkg.has(relsPathFor(part))) pres.pkg.setPart(relsPathFor(part), null)
-        await pres.pkg.setContentType(part, null)
-      }
+      // the slide and what only it held up (its notes and comments, the chart and its workbook, pictures no other slide shows) go, with
+      // every relationship that led to it: from the presentation, and from the slides that link to it
+      const plan = await pres.pkg.removeParts(roots)
+      const slideIds = new Set(kidsOf(lst, 'sldId').map((x) => getAttr(x, 'id') ?? ''))
+      const loose = new Set<string>()
+      for (const r of plan.referrers) for (const t of await unlinkIds(pres, r.part, r.ids, slideIds)) loose.add(t)
+      // what the zooms that went alone showed (a thumbnail another slide's zoom shows stays)
+      for (const t of loose) if (pres.pkg.has(t) && !(await pres.pkg.referenced(t))) await pres.pkg.removeParts([t])
       break
     }
     case 'move': {

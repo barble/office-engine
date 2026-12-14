@@ -27,6 +27,9 @@ Without React: `mount(el, { src, collab })`, `<office-viewer src="…" collab="w
 - The hub (`CollabHub`, runtime-agnostic) only orders batches of operations, keeps the log and relays presence. Plug it into any WebSocket server (`scripts/collab-server.ts` does it for Bun) or implement `Transport` for your own backend.
 - Clients apply their edits immediately. When a collaborator's batch was ordered first, a client rolls its pending edits back, applies that batch, then replays its own (transformed) — so every client ends up with the same document. Newcomers open the latest snapshot and replay the batches after it.
 - Structural changes (inserting / deleting rows or columns, the sheet list, the slide list) wait for the hub's order (one round trip).
+- Every copy saves the same bytes, not only the same content. An edit carries what it resolved where it was made (a sort its order, a filter its range, a format its style as content), so each copy applies the same thing. An edit rolled back leaves no trace in what is saved: the marks that tell the XLSX writer which rows and sections to write again go with it. Marks that a collaborator's edit set meanwhile stay. Edits whose outcome depends on their order (two changes of one sheet's validation lists, two that add styles) are applied in the hub's order everywhere. Where a file lists things the document holds as a set, the writer lists them in an order of their own, not in the order they were made: comments (as read, then by time), merged cells. What a writer must name and the document does not (a new comment author, a mention, a note's box) gets a name made from what it names, never a random one; the drawing of a sheet's notes is made at each save from the one the file had, not from the last save's. So two copies with different histories save the same file, and one copy saved twice writes it again as it was.
+- A batch reaches the other clients, and is acknowledged to its author, only once it is stored (when `onBatch` returns a promise, as `RoomStore.append` does): what any client holds as the room's history is on disk. A hub that crashes or restarts loses nothing a client has, since the author of a batch not yet stored still holds it and sends it again. A client that reconnects says which batch its state ends with; if the room's history no longer has that batch there (a restored backup, a log cut), it is told to reopen instead of carrying on with a history the room no longer has.
+- Every client reports a fingerprint of its document (`collab.digest`: 16 hex digits over content, not bytes) when it is quiet, and the hub compares the fingerprints of the same `seq`. If a copy differs from what a strict majority of the connected copies reported, it is told it went out of step (`diverged`) and stops, before what it saves or sends spreads the difference. When there is no majority (two copies, one each), the hub's `arbiter` decides by rebuilding the room from its log (the reference server does this). Without an arbiter, every copy in the split is told. XLSX and PPTX have fingerprints; DOCX has none yet. A client reports its fingerprint only to a hub whose `welcome` says it compares them, so a newer client still works with an older hub, without the check.
 
 | Format | Shared as                                                         | Same thing edited at once                                                                             |
 | ------ | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -83,10 +86,24 @@ import { DocumentClient } from '@p10node/office-engine/core'
 
 const store = new RoomStore(myBlobStore)              // e.g. S3: get / put / list / delete
 const hub = new CollabHub({
-  onBatch: (room, b) => store.append(room, b),
+  onBatch: (room, b) => store.append(room, b),         // a promise: sent to the clients once stored
   loadLog: (room) => store.load(room),                 // may return a promise
   onIdle: (room) => void takeSnapshot(room),
+  arbiter: (room, seq) => digestAt(room, seq),         // optional: settles copies that disagree with no majority
 })
+
+/** the fingerprint of the room's document at `seq`, rebuilt from the stored log (as `takeSnapshot`, then `collab.digest`) */
+async function digestAt(room: string, seq: number) {
+  const head = await store.head(room)
+  if (!head || head.seq > seq) return undefined          // (the nearest older snapshot works too: see scripts/collab-server.ts)
+  const client = await DocumentClient.open(new Blob([(await store.file(room, head.seq))!]), { worker: false })
+  try {
+    await compact(client, { from: (await store.snapshot(room, head.seq))!, batches: await store.batches(room, head.seq, seq) })
+    return (await client.direct('collab.digest')) ?? undefined
+  } finally {
+    client.destroy()
+  }
+}
 
 async function takeSnapshot(room: string) {
   const r = hub.rooms.get(room)
@@ -118,7 +135,12 @@ async function takeSnapshot(room: string) {
 - A filter hides the rows as it found them, for everyone: a cell typed at the same moment does not show or hide its row. A filter that hides more than 20,000 separate runs of rows is worked out again by each participant instead, from the cells as the room has them when the filter is sequenced (the same rows for all)
 - The cell you are typing in and your selection follow their rows and columns when someone else inserts, deletes or sorts them; when the row or column of the cell you type in is deleted, the typing is given up, with a message
 - Deleting rows / columns can't be undone while collaborating
-- One hub process per room; batches not yet flushed (up to 250 ms on S3) are lost if it crashes, and clients ahead of the stored log must reopen
+- Undoing your own row or column insert follows what happened since: rows that others inserted among yours, or that were deleted, are left as they are
+- Shared undo in a spreadsheet or a presentation puts back only what that change changed, and only where nobody changed it since. A column width, a merge, a row height, a shape or a slide background that someone else changed afterwards stays as they left it. A data validation change is not undone if someone changed the rules in its range since
+- Importing a delimited file (`xlsx.import`) is refused in a shared session: add a sheet and set its cells instead
+- In a spreadsheet, a comment follows its row through a sort. In a sort of more than 20,000 rows (one that every participant sorts again for themselves), a comment stays at its row number
+- One hub process per room. A batch is sent and acknowledged only once stored, so a crash loses nothing a client has, but an edit reaches the others only after its write (on S3, up to the 250 ms flush)
+- A session that stops (a reset room, a copy out of step, a batch too old to merge) leaves the document as it is. Your changes that are not in the shared copy are still in it, and the message says how many: save the copy before reopening, or they are lost. They are not merged back into the shared document
 - The reference server has no authentication — put it behind your own auth
 - A new session on the same opened document (the `collab` prop changed its user, its color or the hub's address) goes on from where the last one was. One for another `room` or `base` on that document stops with an error: open the document again for it
 - Clients merge concurrent batches the same way only when they run the same version: a room should not mix versions from before and after 0.21
