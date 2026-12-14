@@ -246,7 +246,7 @@ describe('xlsx comments', () => {
     await engine.call('comments.set', ['{22222222-2222-4222-8222-222222222222}', { id: '{22222222-2222-4222-8222-222222222222}', parent: '{11111111-1111-4111-8111-111111111111}', author: { name: 'Bob', id: 'u2' }, time: '2026-11-07T09:05:00Z', text: 'Ordered more' }])
     const out = (await engine.call('save', [])) as Blob
     const sheetXml = (await partText(out, 'xl/worksheets/sheet1.xml'))!
-    expect(sheetXml).toMatch(/<legacyDrawing r:id="rId\d+"\/><\/worksheet>/)
+    expect(sheetXml).toMatch(/<legacyDrawing r:id="R[0-9a-f]{16}"\/><\/worksheet>/)
     expect(await partText(out, 'xl/comments1.xml')).toContain('[Threaded comment]')
     expect(await partText(out, 'xl/drawings/vmlDrawing1.vml')).toContain('<x:Row>1</x:Row><x:Column>1</x:Column>')
     const re = await openXlsx(out)
@@ -258,7 +258,7 @@ describe('xlsx comments', () => {
     await re.engine.call('comments.set', [th[0].root.id, { ...th[0].root, done: true }])
     await re.engine.call('xlsx.set', [0, [{ r: 0, c: 0, input: 'Item' }]])
     const again = (await re.engine.call('save', [])) as Blob
-    expect(await partText(again, 'xl/worksheets/sheet1.xml')).toMatch(/<legacyDrawing r:id="rId\d+"\/>/)
+    expect(await partText(again, 'xl/worksheets/sheet1.xml')).toMatch(/<legacyDrawing r:id="R[0-9a-f]{16}"\/>/)
     expect((await openXlsx(again)).list.find((c) => !c.parent)?.done).toBe(true)
   })
 
@@ -333,7 +333,7 @@ describe('pptx comments', () => {
     const out = (await engine.call('save', [])) as Blob
     const slideXml = (await partText(out, slide))!
     expect(slideXml).toContain('uri="{6950BFC3-D8DA-4A85-94F7-54DA5524770B}"')
-    expect(slideXml).toMatch(/<p188:commentRel xmlns:p188="[^"]+" r:id="rId\d+"\/>/)
+    expect(slideXml).toMatch(/<p188:commentRel xmlns:p188="[^"]+" r:id="R[0-9a-f]{16}"\/>/)
     const re = await openPptx(out)
     expect(re.info.pptx.slides.length).toBe(2)
     const th = threadsOf(re.list)
