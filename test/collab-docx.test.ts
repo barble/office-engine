@@ -48,6 +48,30 @@ async function settle(cs: Collab[]) {
   throw new Error('did not settle')
 }
 
+/** every part of a saved file, by name, as text */
+async function partsOf(saved: Blob): Promise<Map<string, string>> {
+  const zip = await ZipArchive.open(new BlobSource(saved))
+  const out = new Map<string, string>()
+  for (const { name } of zip.list()) out.set(name, new TextDecoder().decode(await zip.bytes(name)))
+  return out
+}
+
+/** where two saved files differ first, said for a human (undefined: they hold the same parts, byte for byte) */
+async function savedDiff(a: Blob, b: Blob): Promise<string | undefined> {
+  const [pa, pb] = await Promise.all([partsOf(a), partsOf(b)])
+  const names = [...new Set([...pa.keys(), ...pb.keys()])].sort()
+  for (const n of names) {
+    const x = pa.get(n)
+    const y = pb.get(n)
+    if (x === y) continue
+    if (x === undefined || y === undefined) return `${n}: only in ${x === undefined ? 'the second' : 'the first'}`
+    let k = 0
+    while (k < x.length && x[k] === y[k]) k++
+    return `${n} @${k}\n  first:  ${x.slice(Math.max(0, k - 160), k + 200)}\n  second: ${y.slice(Math.max(0, k - 160), k + 200)}`
+  }
+  return undefined
+}
+
 const text = (blocks: Block[]): string[] =>
   blocks.flatMap((b) => (b.t === 'p' ? [`${b.pid}|${b.sid ?? ''}|${runsText(b.runs as RRun[])}`] : b.t === 'tbl' ? b.rows.flatMap((r) => r.cells.flatMap((c) => text(c.blocks))) : []))
 
@@ -972,5 +996,28 @@ describe('collab docx tracked changes', () => {
     expect(runsText((a.st.blocks[pi] as Paragraph).runs as RRun[])).toBe('Hir the platform team soon')
     expect(a.editor.changeCount()).toBe(0)
     for (const x of [a, b]) x.client.destroy()
+  })
+})
+
+describe('collab docx links', () => {
+  test('a link one editor made, given another address by the other: both have the new one, in the files too', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    const [p, bi] = editable(a.st).find(([x]) => runsText(x.runs as RRun[]).startsWith('This document shows'))!
+    const sel = { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 4 } }
+    const linkOf = (st: DocState) => (st.blocks.find((x) => x.t === 'p' && x.pid === p.pid) as Paragraph).runs.find((r) => r.t === 'text')!
+    await a.editor.setLink('example.com/one', sel)
+    await settle([a.collab, b.collab])
+    expect(linkOf(b.st)).toMatchObject({ text: 'This', href: 'https://example.com/one' })
+    // Bob gives the same text another address: his runs of it came with Ann's link
+    await b.editor.setLink('example.com/two', sel)
+    await settle([a.collab, b.collab])
+    for (const x of [a, b]) expect(linkOf(x.st)).toMatchObject({ text: 'This', href: 'https://example.com/two', lk: linkOf(a.st).lk })
+    const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
+    expect(await savedDiff(sa, sb)).toBeUndefined()
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
   })
 })

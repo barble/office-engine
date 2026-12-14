@@ -148,6 +148,14 @@ function matches(b: Block | undefined, k: BKey): boolean {
 
 const uniq = (xs: number[]) => [...new Set(xs)]
 
+/** `x` with its resource tag `prop` set to `key` (none: without one) */
+function keyed<T extends Inline>(x: T, prop: 'ck' | 'lck', key: string | undefined): T {
+  const has = (x as Record<string, unknown>)[prop]
+  if (has === key) return x
+  const { [prop]: _gone, ...rest } = x as Record<string, unknown>
+  return (key === undefined ? rest : { ...rest, [prop]: key }) as T
+}
+
 /** paragraph ids inside blocks (table cells included) */
 function pidsOf(blocks: Block[], out: number[] = []): number[] {
   for (const b of blocks) {
@@ -460,7 +468,11 @@ export class DocxCollab implements Adapter<DocxOp> {
     return null
   }
 
-  // ---------------------------------------------------------------- resources (ids differ per client)
+  // ---------------------------------------------------------------- resources
+  //
+  // A link's or a picture's relationship id is made from what it leads to (see `OpcPackage.addRel`): the same on every
+  // client. Ops still name the resource op that made it (`lck` / `ck`), for clients whose ids were counted (older ones,
+  // and rooms whose log they wrote): a run is mapped to the id this client has for that op.
 
   private remap<T extends Block | Inline>(x: T): T {
     if (x.t === 'img') {
@@ -478,10 +490,14 @@ export class DocxCollab implements Adapter<DocxOp> {
     return x
   }
 
-  /** tags runs referring to resources this client created, so others can map them */
+  /**
+   * Tags runs referring to resources made by resource ops, so others can map them: by the resource the run refers to
+   * now. (A run keeps the tag it came with when it is given another link: what it names is the link it had. Kept, the
+   * others mapped the run back to that link: the new address shown, the old one written in the file.)
+   */
   private tag<T extends Block | Inline>(x: T): T {
-    if (x.t === 'img' && x.rid && this.resKey.has(x.rid) && !(x as { ck?: string }).ck) return { ...x, ck: this.resKey.get(x.rid) }
-    if (x.t === 'text' && x.lk && this.resKey.has(x.lk) && !(x as { lck?: string }).lck) return { ...x, lck: this.resKey.get(x.lk) }
+    if (x.t === 'img') return keyed(x, 'ck', x.rid ? this.resKey.get(x.rid) : undefined) as T
+    if (x.t === 'text') return keyed(x, 'lck', x.lk ? this.resKey.get(x.lk) : undefined) as T
     if (x.t === 'p') return { ...x, runs: x.runs.map((r) => this.tag(r)), caret: undefined }
     if (x.t === 'tbl') return { ...x, rows: x.rows.map((r) => ({ ...r, cells: r.cells.map((c) => ({ ...c, blocks: c.blocks.map((b) => this.tag(b)) })) })) }
     return x
