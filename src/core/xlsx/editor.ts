@@ -3,7 +3,7 @@
  * edited sheet is streamed through a rewriter that only touches edited rows.
  */
 import { officeHex } from '../color'
-import { relOfType, relsPathFor } from '../opc'
+import { relOfType } from '../opc'
 import type { DocComment } from '../comments'
 import { writeXlsxComments } from './comments'
 import {
@@ -2181,10 +2181,9 @@ export class XlsxEditor {
           this.wb.comments.set(t.root.id, null)
         }
         sheetsEl.c.splice(sheetsEl.c.indexOf(node), 1)
-        pkg.setPart(s.path, null)
-        if (pkg.has(relsPathFor(s.path))) pkg.setPart(relsPathFor(s.path), null)
-        await pkg.removeRelsTo(this.wb.mainPath, s.path)
-        await pkg.setContentType(s.path, null)
+        // the sheet, with what only it held up (its drawings and charts, pictures, tables, comments, threaded comments, pivot tables) and the relationship to it
+        await pkg.removeParts([s.path])
+        await dropUnusedPivotCaches(pkg, this.wb.mainPath, root)
         this.wb.sheetsData.delete(op.index)
         remap(sheets.map((_, i) => i).filter((i) => i !== op.index))
         // what read the sheet reads #REF! from now on, as Excel has it: a reference to a sheet the workbook does not have is not a formula it opens
@@ -2525,6 +2524,34 @@ function tableAt(wb: XlsxWorkbook, d: SheetData, r: number, c: number): string |
   const index = [...wb.sheetsData].find(([, x]) => x === d)?.[0]
   const on = index === undefined ? undefined : wb.sheets[index]?.name
   return wb.tables.find((t) => t.sheet === on && r >= t.r0 && r <= t.r1 && c >= t.c0 && c <= t.c1)?.name
+}
+
+/**
+ * The pivot caches no pivot table uses any more (the tables went with a deleted sheet): out of the workbook's
+ * `<pivotCaches>` (gone when it is empty), with their relationship, definition and records. A cache a table of another
+ * sheet still uses stays, also when the sheet it was read from is gone: Excel keeps such a cache, and the table shows
+ * what it holds. (The relationship from the workbook holds a cache up: removing the sheet alone left it.)
+ */
+async function dropUnusedPivotCaches(pkg: XlsxWorkbook['pkg'], main: string, root: RNode): Promise<void> {
+  const list = kidOf(root, 'pivotCaches')
+  if (!list) return
+  const used = new Set<string>()
+  for (const p of pkg.paths()) {
+    if (p === main || /(^|\/)_rels\//.test(p) || !/\.xml$/i.test(p)) continue
+    for (const r of (await pkg.rels(p)).values()) if (!r.external && r.type.endsWith('/pivotCacheDefinition')) used.add(r.target.toLowerCase())
+  }
+  const rels = await pkg.rels(main)
+  const gone: string[] = []
+  list.c = list.c.filter((c) => {
+    if (!isNode(c) || local(c.q) !== 'pivotCache') return true
+    const target = rels.get(getAttr(c, 'id', true) ?? '')?.target
+    if (!target || used.has(target.toLowerCase())) return true
+    gone.push(target)
+    return false
+  })
+  if (!gone.length) return
+  if (!kidsOf(list, 'pivotCache').length) root.c = root.c.filter((c) => c !== list)
+  await pkg.removeParts(gone)
 }
 
 function cellXml(d: SheetData, r: number, c: number, P: string, wb: XlsxWorkbook): string {

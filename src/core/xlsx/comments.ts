@@ -34,6 +34,8 @@ interface Person {
 /** what a comment was read from: a note keeps its own element (rich text) and author */
 interface XlsxOrig {
   sheet: string
+  /** the cell it was on in the file (its note shape, in the sheet's VML, is there) */
+  ref?: string
   note?: { xml: string; author: string; text: string }
 }
 
@@ -122,7 +124,7 @@ export async function readXlsxComments(pkg: OpcPackage, wbPath: string, wbRels: 
           .map((p) => author(p.id))
         if (ms.length) dc.mentions = ms
         store.map.set(id, dc)
-        store.orig.set(id, { sheet: s.path })
+        store.orig.set(id, { sheet: s.path, ref: ref.toUpperCase() })
         refs.add(ref.toUpperCase())
       }
     }
@@ -143,7 +145,7 @@ export async function readXlsxComments(pkg: OpcPackage, wbPath: string, wbRels: 
         if (name && text.startsWith(name + ':')) text = text.slice(name.length + 1).replace(/^\r?\n/, '')
         store.map.set(id, { id, author: { name: name || 'Unknown' }, time: '', text, at: { sheet: s.path, r: row, c: col } })
         const xml = raw.get(ref.toUpperCase())
-        store.orig.set(id, xml ? { sheet: s.path, note: { xml, author: name, text } } : { sheet: s.path })
+        store.orig.set(id, xml ? { sheet: s.path, ref: ref.toUpperCase(), note: { xml, author: name, text } } : { sheet: s.path, ref: ref.toUpperCase() })
       }
     }
   }
@@ -177,6 +179,37 @@ function legacyBody(root: DocComment, replies: DocComment[]): string {
   let t = `[Threaded comment]\n\n${LEGACY_NOTE}\n\nComment:\n    ${root.text}`
   for (const r of replies) t += `\nReply:\n    ${r.text}`
   return t
+}
+
+/** the note shapes of a sheet's VML as the file has them, by the cell they are on (`row,column`, from 0) */
+function noteShapes(vml: string | undefined): Map<string, string> {
+  const out = new Map<string, string>()
+  if (!vml) return out
+  const re = /<v:shape\b(?:(?!<\/v:shape>)[\s\S])*?ObjectType="Note"[\s\S]*?<\/v:shape>/g
+  for (let m = re.exec(vml); m; m = re.exec(vml)) {
+    const row = /<x:Row>\s*(\d+)\s*<\/x:Row>/.exec(m[0])
+    const col = /<x:Column>\s*(\d+)\s*<\/x:Column>/.exec(m[0])
+    if (row && col) out.set(`${row[1]},${col[1]}`, m[0])
+  }
+  return out
+}
+
+/**
+ * A note shape the file had (its size, its place, whether it shows all the time, its colours: what a person set) at
+ * the cell it moved to: the same shape, on the new cell, its box moved by as much as the cell was.
+ */
+function moveShape(shape: string, dr: number, dc: number, r: number, c: number): string {
+  if (!dr && !dc) return shape
+  return shape
+    .replace(/<x:Row>\s*\d+\s*<\/x:Row>/, `<x:Row>${r}</x:Row>`)
+    .replace(/<x:Column>\s*\d+\s*<\/x:Column>/, `<x:Column>${c}</x:Column>`)
+    .replace(/<x:Anchor>([^<]*)<\/x:Anchor>/, (all, a: string) => {
+      // left column, offset, top row, offset, right column, offset, bottom row, offset
+      const p = a.split(',').map((x) => Number(x.trim()))
+      if (p.length !== 8 || p.some((x) => !Number.isFinite(x))) return all
+      const moved = [p[0] + dc, p[1], p[2] + dr, p[3], p[4] + dc, p[5], p[6] + dr, p[7]].map((x, i) => (i % 2 ? x : Math.max(0, x)))
+      return `<x:Anchor>${moved.join(', ')}</x:Anchor>`
+    })
 }
 
 function vmlShape(n: number, r: number, c: number): string {
@@ -296,7 +329,9 @@ function linkSheet(pkg: OpcPackage, path: string, rid: string | null) {
 
 /**
  * Writes the comments of every sheet that has (or had) some: threaded comments, persons, the legacy comments with their
- * VML. Sheets that keep no comment lose those parts.
+ * VML. Sheets that keep no comment lose those parts. A sheet none of whose comments changed is left as the file has it
+ * (its parts, its note shapes), and in a sheet that changed the shape of a note that was in the file stays the one it
+ * was (its size, its place, whether it shows): only the notes that are new get the default one.
  */
 export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: XlsxComments, sheets: SheetInfo[]): Promise<void> {
   const threads = store.threads()
@@ -308,9 +343,17 @@ export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: 
     if (!list) bySheet.set(at.sheet, (list = []))
     list.push(t)
   }
+  // the sheets with a comment that was added, changed, moved or deleted (the others have nothing to write)
+  const changed = new Set<string>()
+  for (const id of store.touched) {
+    const o = store.orig.get(id)
+    if (o) changed.add(o.sheet)
+  }
+  for (const [sheet, list] of bySheet) if (list.some((t) => [t.root, ...t.replies].some((c) => store.touched.has(c.id)))) changed.add(sheet)
   let block = 0
   for (const s of sheets) {
     block++
+    if (!changed.has(s.path)) continue
     const list = (bySheet.get(s.path) ?? []).sort((a, b) => {
       const x = a.root.at as { r: number; c: number }
       const y = b.root.at as { r: number; c: number }
@@ -324,12 +367,9 @@ export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: 
       const oldVml = parts.vml && pkg.has(parts.vml) ? await pkg.text(parts.vml) : undefined
       const rest = oldVml && vmlWith(oldVml, '', block)
       const keepVml = !!rest && /<v:shape\b/.test(rest)
-      for (const p of [parts.threaded, parts.legacy, keepVml ? undefined : parts.vml]) {
-        if (!p) continue
-        pkg.setPart(p, null)
-        await pkg.removeRelsTo(s.path, p)
-        await pkg.setContentType(p, null)
-      }
+      // (with what only they held up: the pictures of the drawing, their relationships, their content types)
+      const gone = [parts.threaded, parts.legacy, keepVml ? undefined : parts.vml].filter((p): p is string => !!p && pkg.has(p))
+      if (gone.length) await pkg.removeParts(gone)
       if (keepVml) {
         pkg.setPart(parts.vml!, rest)
         store.parts.set(s.path, { vml: parts.vml, vmlRid: parts.vmlRid })
@@ -352,10 +392,23 @@ export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: 
     let legacy = ''
     let vml = ''
     const authors: string[] = []
+    const oldVml = parts.vml && pkg.has(parts.vml) ? await pkg.text(parts.vml) : undefined
+    const had = noteShapes(oldVml)
+    // (the numbers of the shapes the drawing has: a new shape takes another)
+    const used = new Set([...(oldVml ?? '').matchAll(/_x0000_s(\d+)/g)].map((m) => Number(m[1])))
     let shape = block * 1024
+    const fresh = () => {
+      while (used.has(++shape));
+      return shape
+    }
     for (const [ref, { root, replies }] of cells) {
       const [r, c] = parseRef(ref)
-      vml += vmlShape(++shape, r, c)
+      // the shape the note had in the file, where it was (a note that moved takes its shape along)
+      const was = store.orig.get(root.id)?.ref
+      const [wr, wc] = was ? parseRef(was) : [-1, -1]
+      const kept = was ? had.get(`${wr},${wc}`) : undefined
+      if (kept) had.delete(`${wr},${wc}`)
+      vml += kept ? moveShape(kept, r - wr, c - wc, r, c) : vmlShape(fresh(), r, c)
       // a note nobody answered or changed stays a note, where it moved to as well (a moved one is "touched", its words are not)
       const orig = store.orig.get(root.id)?.note
       const same = !!orig && !root.parent && !root.done && !root.mentions?.length && root.text === orig.text && root.author.name === (orig.author || 'Unknown')
@@ -404,7 +457,6 @@ export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: 
       await pkg.setContentType(parts.legacy, CT_COMMENTS)
     }
     pkg.setPart(parts.legacy, legacyXml)
-    const oldVml = parts.vml && pkg.has(parts.vml) ? await pkg.text(parts.vml) : undefined
     if (!parts.vml) {
       parts.vml = pkg.freeName('xl/drawings', 'vmlDrawing', 'vml')
       parts.vmlRid = await pkg.addRel(s.path, REL_VML, parts.vml)
@@ -417,8 +469,14 @@ export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: 
     if (parts.linked && parts.vmlRid) linkSheet(pkg, s.path, parts.vmlRid)
     pkg.setPart(parts.vml, vmlWith(oldVml, vml, block))
   }
-  // persons: everyone who wrote or is mentioned
-  if (store.persons.size) {
+  // persons: everyone who wrote or is mentioned, while a sheet has threaded comments (with none left, the list of
+  // the people who wrote them goes too: nothing names them)
+  let threaded = false
+  for (const s of sheets) for (const r of (await pkg.rels(s.path)).values()) if (!r.external && r.type === REL_THREADED && pkg.has(r.target)) threaded = true
+  if (!threaded) {
+    if (store.personsPath && pkg.has(store.personsPath)) await pkg.removeParts([store.personsPath])
+    store.personsPath = undefined
+  } else if (store.persons.size) {
     const xml = `${XML_HEAD}<personList xmlns="${TC_NS}" xmlns:x="${MAIN_NS}">${[...store.persons.values()]
       .map((p) => `<person displayName="${escAttr(p.name)}" id="${p.id}"${p.userId ? ` userId="${escAttr(p.userId)}"` : ''}${p.providerId ? ` providerId="${escAttr(p.providerId)}"` : ''}/>`)
       .join('')}</personList>`
