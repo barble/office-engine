@@ -42,6 +42,11 @@ export interface Entry<Op = unknown> {
   seq: number
   site: number
   ops: Op[]
+  /**
+   * the batch's id: what a client that joined from a snapshot tells the hub it last applied (`hello.last`). Absent in
+   * the contexts of snapshots stored before it was kept.
+   */
+  id?: string
 }
 
 /**
@@ -56,15 +61,23 @@ export interface Snapshot<Op = unknown> {
 
 export type ClientMsg =
   /**
-   * join a room; `have`/`site` on reconnect. `base`: on the first join, the snapshot the client
-   * opened (default 0, the original upload)
+   * Joins a room. `base`: on the first join, the snapshot the client opened (default 0, the original upload). On a
+   * reconnect: `have`, the last batch it applied, and `last`, that batch's id (the hub checks it holds that batch at
+   * `have`: a hub that lost batches and numbered others in their place would otherwise be taken for the same history);
+   * `site` and `key`, the site it had and the key the hub gave with it, to have that site again.
    */
-  | { t: 'hello'; room: string; user: UserInfo; have?: number; site?: number; base?: number }
+  | { t: 'hello'; room: string; user: UserInfo; have?: number; last?: string; site?: number; key?: string; base?: number }
   | { t: 'ops'; id: string; base: number; ops: unknown[] }
   | { t: 'presence'; data: unknown }
+  /**
+   * A fingerprint of the document as the client holds it after batch `seq`, with no change of its own pending (see
+   * `Adapter.digest`): the hub compares those of the same `seq` and tells a client whose copy differs (`diverged`).
+   */
+  | { t: 'digest'; seq: number; d: string }
 
 const count = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0
 const optCount = (v: unknown): v is number | undefined => v === undefined || count(v)
+const optText = (v: unknown): v is string | undefined => v === undefined || (typeof v === 'string' && v.length > 0 && v.length <= 200)
 
 /**
  * A message as a client may send it, or null: what arrives on a connection is whatever its sender wrote. A hub reads
@@ -77,12 +90,20 @@ export function checkClientMsg(raw: unknown): ClientMsg | null {
   if (m.t === 'hello') {
     const u = m.user as Record<string, unknown> | null | undefined
     if (typeof m.room !== 'string' || !m.room || m.room.length > 1024 || !u || typeof u !== 'object') return null
-    if (!optCount(m.have) || !optCount(m.site) || !optCount(m.base)) return null
+    if (!optCount(m.have) || !optCount(m.site) || !optCount(m.base) || !optText(m.last) || !optText(m.key)) return null
     const user: UserInfo = { name: typeof u.name === 'string' ? u.name.slice(0, 200) : '' }
     if (typeof u.id === 'string') user.id = u.id.slice(0, 200)
     if (typeof u.color === 'string') user.color = u.color.slice(0, 64)
-    return { t: 'hello', room: m.room, user, ...(m.have !== undefined ? { have: m.have } : {}), ...(m.site !== undefined ? { site: m.site } : {}), ...(m.base !== undefined ? { base: m.base } : {}) }
+    return {
+      t: 'hello', room: m.room, user,
+      ...(m.have !== undefined ? { have: m.have } : {}),
+      ...(m.last !== undefined ? { last: m.last } : {}),
+      ...(m.site !== undefined ? { site: m.site } : {}),
+      ...(m.key !== undefined ? { key: m.key } : {}),
+      ...(m.base !== undefined ? { base: m.base } : {}),
+    }
   }
+  if (m.t === 'digest') return count(m.seq) && typeof m.d === 'string' && m.d && m.d.length <= 200 ? { t: 'digest', seq: m.seq, d: m.d } : null
   if (m.t === 'ops') return typeof m.id === 'string' && m.id && m.id.length <= 200 && count(m.base) && Array.isArray(m.ops) ? { t: 'ops', id: m.id, base: m.base, ops: m.ops } : null
   if (m.t === 'presence') return { t: 'presence', data: m.data }
   return null
@@ -91,10 +112,13 @@ export function checkClientMsg(raw: unknown): ClientMsg | null {
 export type HubMsg =
   /**
    * `log` holds every batch with seq > `from`; `ctx` the joined snapshot's context (first join from a
-   * snapshot); `reset` when the hub can't continue from the client's state (history lost or dropped)
+   * snapshot); `reset` when the hub can't continue from the client's state (history lost or dropped, or another
+   * history than the client's); `key`, what gives the client its `site` again when it reconnects
    */
-  | { t: 'welcome'; site: number; seq: number; from: number; log: Batch[]; peers: PeerInfo[]; reset?: boolean; ctx?: Entry[] }
+  | { t: 'welcome'; site: number; key?: string; seq: number; from: number; log: Batch[]; peers: PeerInfo[]; reset?: boolean; ctx?: Entry[] }
   | { t: 'batch'; b: Batch }
+  /** the client's copy of the document after `seq` is not the one the others hold (their `digest`s differ) */
+  | { t: 'diverged'; seq: number }
   | { t: 'presence'; site: number; data: unknown }
   | { t: 'join'; peer: PeerInfo }
   | { t: 'leave'; site: number }

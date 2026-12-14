@@ -79,9 +79,16 @@ const dec = new TextDecoder()
 const json = (v: unknown) => enc.encode(JSON.stringify(v))
 const parse = <T>(b: Uint8Array | null): T | null => (b ? (JSON.parse(dec.decode(b)) as T) : null)
 
+/** a buffered batch, and what its `append` waits for */
+interface Pending {
+  batch: Batch
+  stored: () => void
+  failed: (e: Error) => void
+}
+
 export class RoomStore {
   private heads = new Map<string, RoomHead | null>()
-  private buffers = new Map<string, { batches: Batch[]; timer?: ReturnType<typeof setTimeout>; retry: number }>()
+  private buffers = new Map<string, { batches: Pending[]; timer?: ReturnType<typeof setTimeout>; retry: number }>()
   private queues = new Map<string, Promise<unknown>>()
 
   constructor(
@@ -120,6 +127,8 @@ export class RoomStore {
     if (buf) {
       clearTimeout(buf.timer)
       this.buffers.delete(room)
+      // (batches of the history this upload ends: never to be stored)
+      for (const p of buf.batches) p.failed(new Error('The room got a new file'))
     }
     return this.run(room, async () => {
       const old = await this.readHead(room)
@@ -158,14 +167,17 @@ export class RoomStore {
 
   /** stored snapshots, oldest first */
   async versions(room: string, epoch?: string): Promise<Version[]> {
-    epoch ??= (await this.head(room))?.epoch
+    const head = await this.head(room)
+    epoch ??= head?.epoch
     if (!epoch) return []
     const d = `${this.epochDir(room, epoch)}snap/`
     const keys = (await this.blobs.list(d)).filter((k) => k.endsWith('.json')).sort()
     const out: Version[] = []
     for (const k of keys) {
       const m = parse<SnapMeta>(await this.blobs.get(k))
-      if (m) out.push({ seq: m.seq, size: m.size, time: m.time })
+      // past the head: a snapshot whose save stopped before the head moved (a crash), of batches that may not have
+      // been stored — not a version of this history
+      if (m && !(epoch === head?.epoch && m.seq > head.seq)) out.push({ seq: m.seq, size: m.size, time: m.time })
     }
     return out
   }
@@ -199,12 +211,18 @@ export class RoomStore {
 
   // ---------------------------------------------------------------- hub hooks
 
-  /** hub `onBatch`: buffers the batch, written with the next segment */
-  append(room: string, batch: Batch) {
+  /**
+   * hub `onBatch`: buffers the batch, written with the next segment. Resolves once it is stored (a write that fails is
+   * tried again: it waits meanwhile), so that the hub sends it to the clients only then; rejects when it never will
+   * be (a room with no file, a room given a new one).
+   */
+  append(room: string, batch: Batch): Promise<void> {
     let buf = this.buffers.get(room)
     if (!buf) this.buffers.set(room, (buf = { batches: [], retry: 0 }))
-    buf.batches.push(batch)
+    const b = buf
+    const stored = new Promise<void>((resolve, reject) => b.batches.push({ batch, stored: resolve, failed: reject }))
     if (!buf.timer) buf.timer = setTimeout(() => void this.flushRoom(room), this.opts.flushMs ?? 250)
+    return stored
   }
 
   /** writes buffered batches now (all rooms when `room` is omitted) */
@@ -222,18 +240,26 @@ export class RoomStore {
     return this.run(room, async () => {
       const b = this.buffers.get(room)
       if (!b?.batches.length) return
-      const batches = b.batches
+      const pending = b.batches
       b.batches = []
       const head = await this.readHead(room)
-      if (!head) return
+      if (!head) {
+        // nowhere to store them (no file was set for the room): said, rather than dropped as if stored
+        const e = new Error('The room has no file to store changes with')
+        this.opts.onError?.(e, room)
+        for (const p of pending) p.failed(e)
+        return
+      }
+      const batches = pending.map((p) => p.batch)
       const key = `${this.epochDir(room, head.epoch)}ops/${pad(batches[0].seq)}-${pad(batches[batches.length - 1].seq)}.jsonl`
       try {
         await this.blobs.put(key, enc.encode(batches.map((x) => encode(x)).join('\n') + '\n'))
         b.retry = 0
+        for (const p of pending) p.stored()
       } catch (e) {
         this.opts.onError?.(e as Error, room)
         if (this.buffers.get(room) !== b) return
-        b.batches.unshift(...batches)
+        b.batches.unshift(...pending)
         if (!b.timer) b.timer = setTimeout(() => void this.flushRoom(room), Math.min(30_000, 500 * 2 ** b.retry++))
       }
     })
@@ -263,16 +289,16 @@ export class RoomStore {
       if (!head || head.epoch !== base.epoch || snap.seq <= head.seq) return null
       const d = this.epochDir(room, head.epoch)
       const time = Date.now()
-      // head moves only once the snapshot is complete
-      await Promise.all([
-        this.blobs.put(`${d}snap/${pad(snap.seq)}.bin`, file),
-        this.blobs.put(`${d}snap/${pad(snap.seq)}.ctx`, enc.encode(encode(snap.ctx))),
-        this.blobs.put(`${d}snap/${pad(snap.seq)}.json`, json({ seq: snap.seq, size: file.length, time, sites: snap.sites } satisfies SnapMeta)),
-      ])
+      // In order, each only once what it names is stored: the file and its context, then its metadata (what lists it
+      // as a version), then the head (what makes it the latest). A save that stops between two leaves nothing that
+      // names what is missing.
+      await Promise.all([this.blobs.put(`${d}snap/${pad(snap.seq)}.bin`, file), this.blobs.put(`${d}snap/${pad(snap.seq)}.ctx`, enc.encode(encode(snap.ctx)))])
+      await this.blobs.put(`${d}snap/${pad(snap.seq)}.json`, json({ seq: snap.seq, size: file.length, time, sites: snap.sites } satisfies SnapMeta))
       const next: RoomHead = { ...head, seq: snap.seq, size: file.length, time }
       await this.blobs.put(this.dir(room) + 'head.json', json(next))
       this.heads.set(room, next)
-      if (this.opts.keep) await this.prune(room, next)
+      // (the snapshot is saved: old ones that could not be deleted are deleted with the next one)
+      if (this.opts.keep) await this.prune(room, next).catch((e) => this.opts.onError?.(e as Error, room))
       return next
     })
   }

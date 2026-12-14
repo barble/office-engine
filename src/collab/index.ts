@@ -29,6 +29,11 @@ export interface CollabOptions {
    * upload. The hub then only sends the batches after it.
    */
   base?: number
+  /**
+   * Quiet time (ms) after a change before this copy's fingerprint goes to the hub, which compares those of the copies
+   * at the same point and stops one that went out of step (`diverged`); default 1500.
+   */
+  digestDelay?: number
 }
 
 export interface Collab {
@@ -69,7 +74,7 @@ export function startCollab(client: DocumentClient, opts: CollabOptions): Collab
   const adapter = (docx ?? (client.kind === 'xlsx' ? new XlsxCollab(client) : new PptxCollab(client))) as unknown as AnyAdapter
   const resume = handed.get(client)
   handed.delete(client)
-  const session = new CollabSession<unknown>(transport, adapter, { room: opts.room, user: opts.user, base: opts.base, resume })
+  const session = new CollabSession<unknown>(transport, adapter, { room: opts.room, user: opts.user, base: opts.base, resume, digestDelay: opts.digestDelay })
   adapter.submit = (op) => session.submit(op)
   adapter.push = (op, undo) => session.push(op, undo)
   adapter.nextId = () => session.nextId()

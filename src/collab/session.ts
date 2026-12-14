@@ -44,12 +44,27 @@ export interface Adapter<Op> {
   apply(op: Op, kind: ApplyKind): Promise<ApplyResult> | ApplyResult
   /** exactly undoes a pending local op (given its `undo` token) */
   revert(undo: unknown): Promise<void> | void
+  /**
+   * These local ops (their `undo` tokens) were sequenced by the hub: they are in the room's history and are never
+   * reverted. What the adapter keeps only to revert them exactly may go (what an op marked to be saved becomes the
+   * document's for good).
+   */
+  sequenced?(undo: unknown[]): Promise<void> | void
   /** op must be sequenced by the hub before it is applied */
   pessimistic?(op: Op): boolean
   /** whether remote ops interact with pending local ones (default: true → rebase) */
   conflicts?(pending: Op[], remote: Op[]): boolean
   /** after a remote batch / rebase was applied (views refresh here) */
   settled?(): void
+  /**
+   * A fingerprint of the document (a short string), the same on every replica that holds the same document: called
+   * only when no local op is pending, so it is that of the room's document after batch `rev`. The hub compares the
+   * clients' fingerprints of one `rev`, and a client whose copy differs from the others' stops (`diverged`) instead
+   * of going on with a document that is no longer the room's. It must leave out what may differ between replicas
+   * without being a difference of the document (view state, ids allocated per replica…): a fingerprint that does not
+   * would stop clients whose documents are the same. Without it, nothing is compared.
+   */
+  digest?(): Promise<string | undefined> | string | undefined
 }
 
 export type CollabStatus = 'connecting' | 'syncing' | 'live' | 'offline' | 'error'
@@ -70,6 +85,8 @@ export interface SessionEvents {
   /** remote changes were applied */
   change: void
   error: Error
+  /** this copy of the document is not the one the other clients hold after batch `seq` (the session stops) */
+  diverged: number
 }
 
 export interface SessionOptions {
@@ -85,6 +102,8 @@ export interface SessionOptions {
    * applied again to a document that held it already.
    */
   resume?: Promise<SessionState<unknown>> | SessionState<unknown>
+  /** quiet time (ms) after a change before the document's fingerprint is reported (see `Adapter.digest`; default 1500) */
+  digestDelay?: number
 }
 
 /** what a session hands to the one that takes over its document */
@@ -93,6 +112,8 @@ export interface SessionState<Op = unknown> {
   base: number
   rev: number
   site: number
+  /** the key the hub gave with `site` */
+  key?: string
   joined: boolean
   counter: number
   log: Entry<Op>[]
@@ -133,6 +154,11 @@ export class CollabSession<Op = unknown> {
   private presenceTimer?: ReturnType<typeof setTimeout>
   private presenceAt = 0
   private closed = false
+  /** what the hub gave with `site`: the site is ours again when we reconnect */
+  private key?: string
+  private digestTimer?: ReturnType<typeof setTimeout>
+  /** the last `rev` whose fingerprint was reported */
+  private digested = -1
 
   constructor(
     private transport: Transport,
@@ -149,7 +175,7 @@ export class CollabSession<Op = unknown> {
         this.online = true
         transport.send(
           this.joined
-            ? { t: 'hello', room: opts.room, user: opts.user, have: this.rev, site: this.site }
+            ? { t: 'hello', room: opts.room, user: opts.user, have: this.rev, last: this.last(), site: this.site, key: this.key }
             : { t: 'hello', room: opts.room, user: opts.user, base: opts.base || undefined },
         )
       } else if (s === 'closed') {
@@ -177,6 +203,7 @@ export class CollabSession<Op = unknown> {
     }
     this.rev = st.rev
     this.site = st.site
+    this.key = st.key
     this.joined = st.joined
     this.counter = st.counter
     this.log = st.log
@@ -196,6 +223,7 @@ export class CollabSession<Op = unknown> {
       base: this.opts.base ?? 0,
       rev: this.rev,
       site: this.site,
+      key: this.key,
       joined: this.joined,
       counter: this.counter,
       log: [...this.log],
@@ -277,12 +305,42 @@ export class CollabSession<Op = unknown> {
   close() {
     this.closed = true
     clearTimeout(this.presenceTimer)
+    clearTimeout(this.digestTimer)
     this.transport.close()
     this.abandon('Collaboration closed')
     this.listeners.clear()
   }
 
   // ---------------------------------------------------------------- internals
+
+  /** the id of the batch at `rev`, when known (from the log, or the context of the snapshot joined from) */
+  private last(): string | undefined {
+    const e = this.log[this.log.length - 1]
+    return e && e.seq === this.rev ? e.id : undefined
+  }
+
+  /** after the document changed: its fingerprint is reported once things are quiet (see `Adapter.digest`) */
+  private scheduleDigest() {
+    if (!this.adapter.digest || this.closed) return
+    clearTimeout(this.digestTimer)
+    this.digestTimer = setTimeout(() => this.enqueue(() => this.reportDigest()), this.opts.digestDelay ?? 1500)
+  }
+
+  private async reportDigest() {
+    if (this.closed || this.status !== 'live' || !this.online || this.pending > 0 || this.rev === this.digested) return
+    const rev = this.rev
+    let d: string | undefined
+    try {
+      d = await this.adapter.digest!()
+    } catch (e) {
+      console.error('[office-engine collab] digest failed', e)
+      return
+    }
+    // (a local op registered meanwhile, `push`, is in the document: the fingerprint is not the room's)
+    if (!d || this.closed || this.rev !== rev || this.pending > 0) return
+    this.digested = rev
+    this.transport.send({ t: 'digest', seq: rev, d })
+  }
 
   private emit<K extends keyof SessionEvents>(event: K, data: SessionEvents[K]) {
     for (const fn of this.listeners.get(event) ?? []) (fn as (d: SessionEvents[K]) => void)(data)
@@ -299,11 +357,17 @@ export class CollabSession<Op = unknown> {
     this.emit('status', s)
   }
 
+  /**
+   * Stops the session. The document is left as it is: the local changes not in the room (`pending`) are still in it,
+   * and the message says so, since reopening (what it asks) starts from the room's copy without them: saving this one
+   * first keeps them (`save` is not a shared edit, it still works).
+   */
   private fail(message: string) {
-    this.error = message
+    const n = this.pending
+    this.error = n ? `${message}. ${n === 1 ? 'One change' : `${n} changes`} of yours ${n === 1 ? 'is' : 'are'} not in the shared copy: save this copy first to keep ${n === 1 ? 'it' : 'them'}` : message
     this.setStatus('error')
     this.abandon(message)
-    this.emit('error', new Error(message))
+    this.emit('error', new Error(this.error))
   }
 
   /**
@@ -335,6 +399,7 @@ export class CollabSession<Op = unknown> {
         if (m.reset) return this.fail('The shared document history was reset; reopen the document')
         const first = !this.joined
         this.site = m.site
+        this.key = m.key
         this.joined = true
         if (first) {
           this.log = (m.ctx ?? []) as Entry<Op>[]
@@ -358,6 +423,7 @@ export class CollabSession<Op = unknown> {
         this.flush()
         if (this.presence !== undefined) this.transport.send({ t: 'presence', data: this.presence })
         this.setStatus('live')
+        this.scheduleDigest()
         return
       }
       case 'batch':
@@ -380,6 +446,10 @@ export class CollabSession<Op = unknown> {
         return
       case 'error':
         return this.fail(m.message)
+      case 'diverged':
+        // edits made on it would be applied differently by the others: it stops here, to be opened again
+        this.emit('diverged', m.seq)
+        return this.fail('This copy of the shared document went out of step with the others; reopen the document')
     }
   }
 
@@ -391,7 +461,7 @@ export class CollabSession<Op = unknown> {
       const ops = this.canonical(b)
       if (ops === null) return
       await this.remote(ops)
-      this.log.push({ seq: b.seq, site: b.site, ops })
+      this.log.push({ seq: b.seq, site: b.site, ops, id: b.id })
     }
     this.rev = b.seq
     const max = this.opts.logWindow ?? 5000
@@ -399,6 +469,7 @@ export class CollabSession<Op = unknown> {
     this.flush()
     this.adapter.settled?.()
     this.emit('change', undefined)
+    this.scheduleDigest()
   }
 
   /** batch ops transformed against the concurrent batches sequenced before it */
@@ -521,26 +592,43 @@ export class CollabSession<Op = unknown> {
     const hole = items.findIndex((it) => it.op && !it.applied)
     const answers: (() => void)[] = []
     if (hole >= 0) {
-      await this.prepare(items.slice(hole).filter((it) => it.op && !it.applied).map((it) => it.op as Op))
+      // the ops of the batch that were waiting for the hub: the local ops made since were made on a document without
+      // them, and are moved past them before they are replayed and sent (a row typed in while a row insert above it
+      // waited went to the row below it: the one the insert had pushed down to where it was typed)
+      const waited = items.slice(hole).filter((it) => it.op && !it.applied).map((it) => it.op as Op)
+      await this.prepare(waited)
       // pessimistic ops run now, in order: later local ops are replayed after them (those made while `prepare` waited too)
       const tail = [...items.slice(hole), ...this.buffer]
       await this.revertAll(tail)
       for (const it of tail) {
-        const waiting = !items.includes(it) && it.op && this.adapter.pessimistic?.(it.op) && it.done
+        const unsent = !items.includes(it)
+        if (unsent) for (const w of waited) if (it.op) it.op = this.adapter.transform(it.op, w)
+        const waiting = unsent && it.op && this.adapter.pessimistic?.(it.op) && it.done
         if (!waiting) await this.replay(it, it.done ? 'local' : 'replay', answers)
+      }
+    }
+    const done = items.filter((it) => it.undo !== undefined && it.undo !== null).map((it) => it.undo)
+    if (done.length) {
+      try {
+        await this.adapter.sequenced?.(done)
+      } catch (e) {
+        console.error('[office-engine collab] sequenced failed', e)
       }
     }
     // their callers go on only now, with the local ops made meanwhile back in place: what a caller does next (apply
     // the style the op added…) is ordered after those ops, so it must not be built on the document without them
     for (const answer of answers) answer()
     for (const it of items) if (it.done) it.done(null)
-    this.log.push({ seq: b.seq, site: b.site, ops: items.map((i) => i.op).filter(notNull) })
+    this.log.push({ seq: b.seq, site: b.site, ops: items.map((i) => i.op).filter(notNull), id: b.id })
   }
 
   private flush() {
     if (this.inflight || !this.buffer.length || !this.online || !this.joined || this.status === 'error') return
-    const items = this.buffer
-    this.buffer = []
+    // a batch ends with its first op that waits for the hub: the ops after it are made on a document without it, and
+    // are moved past it (`ack`) before they are sent — sent in its batch, they went to the room as made, wrong
+    const cut = this.buffer.findIndex((it) => it.op !== null && !it.applied && this.adapter.pessimistic?.(it.op) === true)
+    const items = cut >= 0 ? this.buffer.slice(0, cut + 1) : this.buffer
+    this.buffer = cut >= 0 ? this.buffer.slice(cut + 1) : []
     const id = `${this.site}-${Date.now().toString(36)}-${++this.counter}`
     this.inflight = { id, base: this.rev, items }
     this.transport.send({ t: 'ops', id, base: this.rev, ops: items.map((i) => i.op).filter(notNull) })
