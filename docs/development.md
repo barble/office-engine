@@ -125,6 +125,8 @@ Docker containers started or stopped while the suite runs make Chromium drop the
 
 CI runs a test that fails once more (`--retry=1`, unit and browser tests). One that passes then is listed in the run's summary and as a warning (`scripts/retried.sh`): a flaky test, to fix.
 
+`test/collab-fuzz-docx.test.ts` is the seeded DOCX fuzzer on the harness XLSX and PPTX use (`test/collab-fuzz-lib.ts`, driver `test/collab-fuzz-docx.ts`): two or three replicas, connection drops and reconnects, log replay and `compact`, sentinels, and a failing seed replays bit for bit and shrinks to a few events. Its actions: typing, deleting, Enter, joins, formats, links, tables (cells, rows, columns), undo, redo, comments (replies, resolved, deleted), tracked changes (accepted, rejected), lists, styles, page, headers and footers, pastes, pictures. Beside the files it checks each replica's worker against its model, how the replicas show the document, and their fingerprints. `FUZZ_SEEDS=1000 FUZZ_FROM=1 bun test test/collab-fuzz-docx.test.ts` runs more seeds; `FUZZ_SEED=17` one, with every event logged. Seeds that once failed run every time (`REGRESSIONS`).
+
 The collaboration fuzz test for DOCX (`test/collab-docx.test.ts`, "concurrent typing … converge") lets two editors edit the same paragraphs with random delays, then compares them, their saved files byte for byte, and their fingerprints (`collab.digest`). A seed says what is tried, not how the timers interleave it, so the same seed does not fail twice in the same way: a rare difference is found by running thousands.
 
 - `FUZZ_SEEDS=3000 bun test test/collab-docx.test.ts -t converge` runs seeds 1 to 3000 instead of the few the suite has: about a third of a second each on a quiet machine. `FUZZ_FROM=5000` starts elsewhere.

@@ -441,3 +441,41 @@ describe('saving in between', () => {
     expect(await mainXml((await engine.call('save', [])) as Blob)).toBe(before)
   })
 })
+
+describe('text given to a paragraph that held none', () => {
+  test('typed after a picture in a heading, it looks as the heading’s text does', async () => {
+    if (!('Image' in globalThis)) {
+      ;(globalThis as Record<string, unknown>).Image = class {
+        naturalWidth = 1
+        naturalHeight = 1
+        onload?: () => void
+        set src(_: string) {
+          queueMicrotask(() => this.onload?.())
+        }
+      }
+    }
+    const { DocumentClient } = await import('../src/core/worker/client')
+    const { docxHost } = await import('../src/collab/docx-host')
+    const { opDelete, opInsert } = await import('../src/react/edit/input')
+    const client = await DocumentClient.open(Bun.file(`${import.meta.dir}/../playground/public/samples/sample.docx`) as unknown as Blob, { worker: false })
+    const { editor, st } = await docxHost(client)
+    const settle = async () => {
+      for (let i = 0; i < 200 && editor.busy; i++) await new Promise((r) => setTimeout(r, 5))
+    }
+    const hi = st.blocks.findIndex((b) => b.t === 'p' && b.sid === 'Heading1')
+    const heading = st.blocks[hi] as { runs: { t: string; s?: object; text?: string }[] }
+    const look = JSON.stringify(heading.runs.find((r) => r.t === 'text')!.s)
+    const n = heading.runs.reduce((k, r) => k + (r.text?.length ?? 1), 0)
+    opDelete(editor, { a: { pa: String(hi), o: 0 }, f: { pa: String(hi), o: n } })
+    await settle()
+    const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0))
+    await editor.insertImages([new File([png], 'p.png', { type: 'image/png' })], { a: { pa: String(hi), o: 0 }, f: { pa: String(hi), o: 0 } })
+    await settle()
+    opInsert(editor, { a: { pa: String(hi), o: 1 }, f: { pa: String(hi), o: 1 } }, 'abc')
+    await settle()
+    const typed = (st.blocks[hi] as { runs: { t: string; s?: object; text?: string }[] }).runs.find((r) => r.t === 'text')!
+    expect(typed.text).toBe('abc')
+    expect(JSON.stringify(typed.s)).toBe(look)
+    client.destroy()
+  })
+})

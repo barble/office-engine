@@ -37,7 +37,7 @@ import { ZipArchive } from '../src/core/zip'
 import { openSource } from '../src/core/source'
 import { book, rows } from './xlsx-builder'
 
-export type Format = 'xlsx' | 'pptx'
+export type Format = 'xlsx' | 'pptx' | 'docx'
 
 // ------------------------------------------------------------------------------------------------ known bugs
 
@@ -206,6 +206,11 @@ export interface Driver {
   structural(a: Action): boolean
   /** the actions of the log that make the final document hard to predict, per family */
   describe(a: Action): string
+  /**
+   * More checks after convergence, on the quiet replicas: what a format holds besides its saved file (DOCX: each copy's
+   * worker holds what its model writes, the copies show the document the same, their fingerprints agree)
+   */
+  extra?(ctx: Ctx): Promise<string[]>
 }
 
 /** what the generator knows about the run so far (state of the generator, not of the documents) */
@@ -808,7 +813,12 @@ const pptxDriver: Driver = {
   describe: (a) => JSON.stringify(a),
 }
 
-const drivers: Record<Format, Driver> = { xlsx: xlsxDriver, pptx: pptxDriver }
+const drivers: Partial<Record<Format, Driver>> = { xlsx: xlsxDriver, pptx: pptxDriver }
+
+/** a format's driver kept in a module of its own (DOCX: test/collab-fuzz-docx.ts) */
+export function registerDriver(format: Format, d: Driver) {
+  drivers[format] = d
+}
 
 // ------------------------------------------------------------------------------------------------ run
 
@@ -829,7 +839,7 @@ export interface Failure {
   seed: number
   format: Format
   /** first broken invariant */
-  kind: 'convergence' | 'replay' | 'compact' | 'loss' | 'stuck' | 'session' | 'crash'
+  kind: 'convergence' | 'model' | 'replay' | 'compact' | 'loss' | 'stuck' | 'session' | 'crash'
   message: string
   /** first part that differs */
   part?: string
@@ -1012,6 +1022,8 @@ async function check(ctx: Ctx, d: Driver, base: Blob, g: GenLog, quiet: boolean)
       break
     }
   }
+  // 1b. what the format holds besides the file
+  if (!quiet && d.extra) for (const m of await d.extra(ctx)) found.push({ kind: 'model', message: m })
   // 2. log replay: a fresh replica from the hub, and `compact` from the base file
   const room = ctx.hub.rooms.get('room')
   if (room && !quiet) {
@@ -1063,7 +1075,8 @@ function mkState(known: ReadonlySet<KnownBug>, n: number, seed: number): GenStat
 /** keeps the generator state in step with an action that was generated */
 function track(g: GenState, who: number, a: Action) {
   g.n[who]++
-  if (a.fam === 'slideDelete') g.slideStructure = true
+  // (sentinels that may be gone by right: a slide deleted with one on it; changes rejected, a DOCX sentinel typed as one)
+  if (a.fam === 'slideDelete' || (a.fam === 'review' && !a.accept)) g.slideStructure = true
   if (a.fam === 'sentShape') g.sentMade[who]++
 }
 
@@ -1080,6 +1093,7 @@ function captureErrors(ctx: Ctx): () => void {
 
 async function setup(format: Format, nClients: number, known: ReadonlySet<KnownBug>, seed: number) {
   const d = drivers[format]
+  if (!d) throw new Error(`no fuzz driver for ${format} (import its module)`)
   const hub = new CollabHub()
   const base = await d.base()
   const g = mkState(known, nClients, seed)
@@ -1264,7 +1278,7 @@ export function formatFailure(f: Failure): string {
   for (const a of f.also) lines.push(`  also: ${a}`)
   lines.push(`  trace (${f.events.length} events):`, ...f.trace.map((l) => '    ' + l))
   if (process.env.FUZZ_HUBLOG && f.hubLog.length) lines.push('  hub log:', ...f.hubLog.map((l) => '    ' + l))
-  lines.push(`  rerun: FUZZ_FORMAT=${f.format} FUZZ_SEED=${f.seed} bun test test/collab-fuzz-xlsx-pptx.test.ts`)
+  lines.push(f.format === 'docx' ? `  rerun: FUZZ_SEED=${f.seed} bun test test/collab-fuzz-docx.test.ts` : `  rerun: FUZZ_FORMAT=${f.format} FUZZ_SEED=${f.seed} bun test test/collab-fuzz-xlsx-pptx.test.ts`)
   return lines.join('\n')
 }
 
