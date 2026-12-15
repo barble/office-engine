@@ -5,7 +5,7 @@ import type { LegacyFormat } from '../legacy'
 import type { MailInfo, MailTexts } from '../mail'
 import type { XOp } from '../../collab/xlsx-ops'
 import type { POp } from '../../collab/pptx-ops'
-import type { PptxCollabResult } from '../../collab/pptx-worker'
+import type { PCarried, PptxCollabResult } from '../../collab/pptx-worker'
 import type { Carried } from '../../collab/xlsx-worker'
 import type { ApplyKind } from '../../collab/session'
 import type { CanonStyle, DocxMeta, Block, EditOp, EditResult, HFSet, HFSetResult, PageSet, PageSetResult, ParaSpec, StyleInfo, StyleLook, StyleSetResult, TableOp } from '../docx/types'
@@ -241,7 +241,7 @@ export interface Methods {
   /** collaboration: these ops (by `rec`) were sequenced by the hub, they are never taken back (see `Adapter.sequenced`) */
   'collab.xlsx.sequenced'(recs: number[]): void
   /** collaboration: a shared PPTX operation (recorded as slide snapshots) */
-  'collab.pptx.apply'(op: POp): { res: PptxCollabResult; rec: number | null }
+  'collab.pptx.apply'(op: POp): { res: PptxCollabResult; rec: number | null; carried?: PCarried }
   'collab.pptx.revert'(rec: number): PptxCollabResult
   /**
    * collaboration: a fingerprint (16 hex digits) of the shared document as this copy holds it: equal on every copy that

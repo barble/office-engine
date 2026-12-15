@@ -1,4 +1,4 @@
-import { el, getAttr, isNode, kidsOf, local, parseRaw, rootEl, serialize, setAttr, type RNode } from './raw'
+import { el, getAttr, isNode, kidsOf, local, parseRaw, rootEl, serialize, setAttr, type RChild, type RNode } from './raw'
 import { hash128, hash128Bytes, hexOf } from './hash'
 import { normalize, ZipArchive } from './zip'
 import { crc32, rebuildZip, type PartData } from './zipwrite'
@@ -95,12 +95,41 @@ function relId(type: string, target: string, external: boolean, k: number): stri
   return 'R' + hexOf(hash128(`${type}\n${target}\n${external ? 'External' : 'Internal'}${k ? `\n${k}` : ''}`), 16)
 }
 
+/** whether a relationship id is one made here (`relId`), from what the relationship is */
+const madeId = (id: string) => /^R[0-9a-f]{16}$/.test(id)
+
+const cmpKey = (a: string, b: string) => (keyOf(a) < keyOf(b) ? -1 : keyOf(a) > keyOf(b) ? 1 : a < b ? -1 : a > b ? 1 : 0)
+
+/**
+ * Puts `node` among the `tag` children of `root` where the list as it stands says: before the first of them whose key
+ * is greater, after the last when none is (`at`: where, when there is none at all). The ones there are keep their
+ * places, so taking it out again leaves the list as it was; and two that are put in stand the same whichever went
+ * first. Nothing here looks at the file that was opened (see `OpcPackage.ownOrder`).
+ */
+function placeByKey(root: RNode, tag: string, node: RNode, key: (n: RNode) => string, at: number) {
+  let last = -1
+  for (let i = 0; i < root.c.length; i++) {
+    const c = root.c[i]
+    if (!isNode(c) || local(c.q) !== tag) continue
+    if (cmpKey(key(c), key(node)) > 0) {
+      root.c.splice(i, 0, node)
+      return
+    }
+    last = i
+  }
+  root.c.splice(last < 0 ? at : last + 1, 0, node)
+}
+
 /**
  * Puts the `tag` children of `root` in an order made of which there are, not of the order they were added in: those
  * the file has (`orig`: their keys and places in it) where the file has them, those added after them (`before`: in
  * front of them), by key. The other children (white space between elements) keep their places.
+ *
+ * `own` (`made`): the order says nothing of the file that was opened (see `OpcPackage.ownOrder`): the children whose
+ * key was made here (`madeId`) by key, after the others, which keep the order they stand in (nothing adds one of
+ * those to a part that is there, so it is the same wherever they were read from).
  */
-function settleOrder(root: RNode, tag: string, key: (n: RNode) => string, orig: Map<string, number>, added: 'before' | 'after') {
+function settleOrder(root: RNode, tag: string, key: (n: RNode) => string, orig: Map<string, number>, added: 'before' | 'after', own?: 'made') {
   const slots: number[] = []
   const nodes: RNode[] = []
   root.c.forEach((c, i) => {
@@ -109,9 +138,14 @@ function settleOrder(root: RNode, tag: string, key: (n: RNode) => string, orig: 
       nodes.push(c)
     }
   })
-  const filed = nodes.filter((n) => orig.has(keyOf(key(n)))).sort((a, b) => orig.get(keyOf(key(a)))! - orig.get(keyOf(key(b)))!)
-  const fresh = nodes.filter((n) => !orig.has(keyOf(key(n)))).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0))
-  const order = added === 'after' ? [...filed, ...fresh] : [...fresh, ...filed]
+  const byKey = (a: RNode, b: RNode) => cmpKey(key(a), key(b))
+  let order: RNode[]
+  if (own === 'made') order = [...nodes.filter((n) => !madeId(key(n))), ...nodes.filter((n) => madeId(key(n))).sort(byKey)]
+  else {
+    const filed = nodes.filter((n) => orig.has(keyOf(key(n)))).sort((a, b) => orig.get(keyOf(key(a)))! - orig.get(keyOf(key(b)))!)
+    const fresh = nodes.filter((n) => !orig.has(keyOf(key(n)))).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0))
+    order = added === 'after' ? [...filed, ...fresh] : [...fresh, ...filed]
+  }
   slots.forEach((at, i) => (root.c[at] = order[i]))
 }
 
@@ -132,6 +166,16 @@ export class OpcPackage {
 
   constructor(readonly zip: ZipArchive) {}
 
+  /**
+   * The order of what is added to the package's lists (the relationships of a part, the content types) says nothing of
+   * the file that was opened: it is made of what the lists hold. Set for the documents whose copies do not all open
+   * the same file (XLSX, PPTX: a copy that joins a room opens a snapshot of it, in which what the others added since the
+   * upload is "of the file"): by the rule that keeps the file's entries first, a part they add next would stand in
+   * one place in that copy and in another in theirs. (A DOCX room keeps its upload as the file every copy opens: its
+   * packages keep that rule, and their saved bytes.)
+   */
+  ownOrder = false
+
   has(path: string) {
     const ch = this.changes.get(normalize(path))
     if (ch) return ch.data !== null
@@ -147,6 +191,7 @@ export class OpcPackage {
     for (const [k, v] of this.changes) f.changes.set(k, v)
     // (the keys of the parts as the file has them: the same archive)
     f.origKeys = this.origKeys
+    f.ownOrder = this.ownOrder
     return f
   }
 
@@ -286,7 +331,7 @@ export class OpcPackage {
     for (let k = 1; ids.has(id); k++) id = relId(type, to, external, k)
     root.c.push(el('Relationship', external ? { Id: id, Type: type, Target: to, TargetMode: 'External' } : { Id: id, Type: type, Target: to }))
     root.self = false
-    settleOrder(root, 'Relationship', (r) => getAttr(r, 'Id') ?? '', await this.originalKeys(rp, 'Relationship', 'Id'), 'after')
+    settleOrder(root, 'Relationship', (r) => getAttr(r, 'Id') ?? '', await this.originalKeys(rp, 'Relationship', 'Id'), 'after', this.ownOrder ? 'made' : undefined)
     this.setPart(rp, serialize(nodes))
     return id
   }
@@ -322,7 +367,15 @@ export class OpcPackage {
     const nodes = parseRaw(await this.text(rp))
     const root = rootEl(nodes)!
     root.c = root.c.filter((c) => !(isNode(c) && gone.has(getAttr(c, 'Id') ?? '')))
-    this.setPart(rp, serialize(nodes))
+    this.setRels(rp, nodes)
+  }
+
+  /**
+   * Writes a relationships part. With `ownOrder`, one that holds no relationship any more is no part: the package is
+   * what its parts point at, whether the file that was opened had relationships there or not.
+   */
+  private setRels(rp: string, nodes: RChild[]) {
+    this.setPart(rp, this.ownOrder && !kidsOf(rootEl(nodes), 'Relationship').length ? null : serialize(nodes))
   }
 
   /** whether a relationship of some part (or of the package) still leads to `part` */
@@ -343,7 +396,7 @@ export class OpcPackage {
     const root = rootEl(nodes)!
     const base = dirOf(part)
     root.c = root.c.filter((c) => !(isNode(c) && resolvePath(base, getAttr(c, 'Target') ?? '').toLowerCase() === target.toLowerCase()))
-    this.setPart(rp, serialize(nodes))
+    this.setRels(rp, nodes)
   }
 
   /** the part a relationships part belongs to (`ppt/slides/_rels/slide1.xml.rels` -> `ppt/slides/slide1.xml`; `_rels/.rels` -> '', the package itself), undefined for any other part */
@@ -431,7 +484,7 @@ export class OpcPackage {
       const root = rootEl(nodes)!
       const gone = new Set(ids)
       root.c = root.c.filter((c) => !(isNode(c) && gone.has(getAttr(c, 'Id') ?? '') && rootKeys.has(normalize(resolvePath(dirOf(part), getAttr(c, 'Target') ?? '')))))
-      this.setPart(rp, serialize(nodes))
+      this.setRels(rp, nodes)
     }
     const goneKeys = new Set(plan.dropped.map(normalize))
     for (const p of plan.dropped) {
@@ -443,6 +496,14 @@ export class OpcPackage {
       const nodes = parseRaw(await this.text(ct))
       const root = rootEl(nodes)!
       root.c = root.c.filter((c) => !(isNode(c) && goneKeys.has(normalize(getAttr(c, 'PartName') ?? ''))))
+      if (this.ownOrder) {
+        // a default type no part needs any more goes with the last part of its extension (the drawing of a sheet's
+        // notes, the picture of a slide): the types are what the parts are, whatever the file that was opened listed
+        const ext = (p: string) => /\.([^./]+)$/.exec(p)?.[1].toLowerCase()
+        const left = new Set(this.paths().map(ext))
+        const lost = new Set(plan.dropped.map(ext).filter((e): e is string => !!e && e !== 'xml' && e !== 'rels' && !left.has(e)))
+        if (lost.size) root.c = root.c.filter((c) => !(isNode(c) && local(c.q) === 'Default' && lost.has((getAttr(c, 'Extension') ?? '').toLowerCase())))
+      }
       this.setPart(ct, serialize(nodes))
     }
     return plan
@@ -528,8 +589,12 @@ export class OpcPackage {
     const nodes = parseRaw(await this.text(ct))
     const root = rootEl(nodes)!
     if (kidsOf(root, 'Default').some((d) => getAttr(d, 'Extension')?.toLowerCase() === ext.toLowerCase())) return
-    root.c.unshift(el('Default', { Extension: ext, ContentType: contentType }))
-    settleOrder(root, 'Default', (d) => getAttr(d, 'Extension') ?? '', await this.originalKeys(ct, 'Default', 'Extension'), 'before')
+    const node = el('Default', { Extension: ext, ContentType: contentType })
+    if (this.ownOrder) placeByKey(root, 'Default', node, (d) => getAttr(d, 'Extension') ?? '', 0)
+    else {
+      root.c.unshift(node)
+      settleOrder(root, 'Default', (d) => getAttr(d, 'Extension') ?? '', await this.originalKeys(ct, 'Default', 'Extension'), 'before')
+    }
     this.setPart(ct, serialize(nodes))
   }
 
@@ -562,8 +627,12 @@ export class OpcPackage {
     const root = rootEl(nodes)!
     const pn = '/' + partName.replace(/^\/+/, '')
     root.c = root.c.filter((c) => !(isNode(c) && getAttr(c, 'PartName')?.toLowerCase() === pn.toLowerCase()))
-    if (contentType) root.c.push(el('Override', { PartName: pn, ContentType: contentType }))
-    settleOrder(root, 'Override', (o) => getAttr(o, 'PartName') ?? '', await this.originalKeys(ct, 'Override', 'PartName'), 'after')
+    if (this.ownOrder) {
+      if (contentType) placeByKey(root, 'Override', el('Override', { PartName: pn, ContentType: contentType }), (o) => getAttr(o, 'PartName') ?? '', root.c.length)
+    } else {
+      if (contentType) root.c.push(el('Override', { PartName: pn, ContentType: contentType }))
+      settleOrder(root, 'Override', (o) => getAttr(o, 'PartName') ?? '', await this.originalKeys(ct, 'Override', 'PartName'), 'after')
+    }
     this.setPart(ct, serialize(nodes))
   }
 

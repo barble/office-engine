@@ -142,6 +142,31 @@ The snapshot's own file, `{seq}.bin`, is the document at `seq`: it is what `file
 
 Given `fresh` (a function that opens another copy of the upload), `compact` applies the `init` it worked out to that copy, as a joining client would. The fingerprint must be the one of the document the history built, or `compact` throws and there is no snapshot. The room then goes on as before: newcomers open the upload and replay the history. The reference server passes it for every snapshot.
 
+### XLSX and PPTX snapshots
+
+An XLSX or PPTX snapshot is the document saved at `seq`, and a client joins from it by opening that file (`file?base=S`). The copy it then holds is the copy of a client that was there from the upload: the same fingerprint, and the same bytes when it saves. Three things make that so.
+
+**An operation says what it does.** Nothing a copy would have to hold from before the snapshot goes into applying one:
+
+| operation | carries | instead of |
+| --- | --- | --- |
+| a text edit in a slide (`text`) | the paragraphs it writes, as XML (`xml`; none: the edit did nothing where it was made, its shape being gone) | references to the runs of the text as the file first had it (`paras`), which a file saved since no longer has |
+| undo / redo (`revert`) | what the operation taken back had changed (`rec`): cells with their formats as content, layout, rules; shapes before and after. `null`: the copy that takes it back holds no record of it, and nothing is taken back anywhere | the name of that operation, for each copy to look up its own record of it |
+| a picture inserted in a slide | the part that holds its image (`media`) | the key it was sent under |
+
+The copy that makes the edit works the content out (the first time it applies the operation) and shares the operation with it. Every other copy, a rebase and `compact` apply what it says. The references a slide's text model gives (`k`, `src`) are a copy's own: they name the text as it is now, so a word made bold stays bold when the text is typed in again, and a reference taken from an older model keeps its meaning. An operation from before this (a text edit with `paras` only, a `revert` with no `rec`) is still applied, by the copies that hold what it names.
+
+**The store keeps a comment as the file gives it back.** `comments.set` makes it so before it stores it: the time to the second; in a workbook the id as a GUID (made from the id given when that is none: the comment still answers to the id it was given), the author without initials, one thread per cell (a thread set on a cell that has one answers it, and the hub's order says which of two set at once is the thread); in a presentation the place on the grid the file counts in (EMU), inside the slide. A thread anchored to a shape stays where the document has it when the shape moves: it is then written anchored to its slide. Text is kept without the characters XML has no place for. The people a presentation's comment mentions are kept as reading the file finds them (in its text, a name and an id, the longest name first): the file has no mention of its own, so a copy that read them and one that was given them may hold two people of one name in another order, and the fingerprint leaves the mentions out. It also leaves out what a file does not hold: a reply whose thread is gone, a thread on no cell or slide, the place in its file of a filter criterion kept as read.
+
+**A save is the document.** What a save writes does not depend on the file that was opened nor on the saves before it:
+
+- the persons / authors list is the people the comments name, in the order of their ids, and goes with the last comment;
+- a comment part made for a sheet is numbered as the sheet's part is; the shapes of a sheet's notes are numbered by their cells; a note that moved says its id (`guid`), and is read again under it;
+- what is added to a package's lists stands where the list as it is says (the content types before the first greater name; the relationships made here after the file's own, by id), and a list left empty is no part;
+- a row that holds nothing, sheet views that say nothing and the name of a filter that is gone are not written.
+
+DOCX keeps its own rule (the upload is the file every copy opens), and its saved bytes are unchanged.
+
 ## Limitations
 
 - Undo / redo only touches your own changes: a cell someone else typed over since is left as they left it. In a document, undo of typing in a paragraph someone else typed in since takes back your characters only; where the two changes are of the same characters, or yours was a change of formatting or of several paragraphs, that step is left out
@@ -149,7 +174,10 @@ Given `fresh` (a function that opens another copy of the upload), `compact` appl
 - A formula typed while someone else inserts / deletes rows or columns, or renames a sheet, is rewritten with that operation (it reads the cells meant)
 - A cell edit carries the `locale` its numbers were typed in ([API](api.md#numbers-typed-in-a-locale)): every participant and `compact` read `1,5` typed with `de-DE` as 1.5, whatever their own `locale`. Each replica takes the locale's separators from its own `Intl` data; spaces and apostrophes are read in all their forms, so the usual differences between browser and server versions do not change a value. A participant running an older version reads such an edit with a decimal point
 - A DOCX snapshot's `init` grows with how much of the document changed since the upload, not with the length of the history. Every picture inserted in the room travels in it, even one that was deleted since: a shared undo may bring it back
-- XLSX and PPTX: a copy that joins from a snapshot taken while others are editing can save a file that is not byte for byte theirs. Concurrent edits found two kinds of difference: new parts named otherwise (a slide added while another was deleted), and comment authors listed in another order. The content is the same. In a few runs of the seeded fuzzer with server snapshots (`FUZZ_SNAPS=1`), the fingerprints differed too, and the hub stops one of the copies. A snapshot taken when the last editor leaves is not affected: everyone who joins afterwards joins from it
+- An undo of a large change carries that change (every cell of a paste, with its formats): the operation is about as large as the one it takes back
+- An undo says the value, the formula and the format of a cell, the layout and the rules. What the uploaded file held of a cell beyond that (the fonts inside a rich text, a picture in a cell, a what-if table) comes back only in a copy whose file still has it: one that joined from a snapshot taken after the cell was typed over saves the cell's plain value. A filter criterion of a kind kept as read (custom, top 10, date, colour) stays through an undo while the filter has it; an undo that puts back a filter that was taken off puts it back without that criterion, for everyone
+- A thread that a sort moved stays where it is when the sort is undone and another thread was set meanwhile on the cell it came from (a cell holds one thread)
+- A workbook comment is kept under a GUID: one set with another id is listed under the GUID made from it
 - In a document, what two people do to one paragraph at the same moment is both kept: text typed inside a range someone else makes bold, deletes or types over; text typed in a paragraph someone else splits (Enter), joins to the one before it, or gives a style or a list (it goes to the half of the split it was typed in). Two changes of whole paragraphs at once (two pastes over the same lines, a paste and a split) are not merged: the one sequenced last is what stays
 - In a spreadsheet, a sort moves the rows as it found them, for everyone: a cell typed at the same moment goes with its row, wherever the sort put it, and a formula typed reads the cells of its row there (the rows are not sorted again by the new value). A sort of more than 20,000 rows is sorted again by each participant instead, from the cells as the room has them when the sort is sequenced (the same rows for all), and a cell typed in it at that moment stays at its place
 - A filter hides the rows as it found them, for everyone: a cell typed at the same moment does not show or hide its row. A filter that hides more than 20,000 separate runs of rows is worked out again by each participant instead, from the cells as the room has them when the filter is sequenced (the same rows for all)
@@ -163,5 +191,4 @@ Given `fresh` (a function that opens another copy of the upload), `compact` appl
 - A session that stops (a reset room, a copy out of step, a batch too old to merge) leaves the document as it is. Your changes that are not in the shared copy are still in it, and the message says how many: save the copy before reopening, or they are lost. They are not merged back into the shared document
 - The reference server has no authentication — put it behind your own auth
 - A new session on the same opened document (the `collab` prop changed its user, its color or the hub's address) goes on from where the last one was. One for another `room` or `base` on that document stops with an error: open the document again for it
-- Clients merge concurrent batches the same way only when they run the same version: a room should not mix versions from before and after 0.21
-- Shared undo in a spreadsheet or a presentation is applied by the clients that applied the change it undoes: one that joined from a snapshot taken after that change leaves it (its view of the document differs from the others' until it opens the document again)
+- Clients merge concurrent batches the same way only when they run the same version: a room should not mix versions from before and after 0.21. A client from before operations carried their content (see [XLSX and PPTX snapshots](#xlsx-and-pptx-snapshots)) does not apply a slide's text edit made by a newer one, and keeps a comment as it was given: its fingerprint differs, and the hub stops the copies that are fewer

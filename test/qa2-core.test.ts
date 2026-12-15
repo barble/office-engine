@@ -201,8 +201,10 @@ describe('sorting (P2-021, P2-022, N1-020, P2-036)', () => {
   test('a comment goes with its row, and back when the sort is undone', async () => {
     const o = await openBook(await book({ sheets: [{ name: 'S', rows: rows([[3, 'c'], [1, 'a'], [2, 'b']]) }] }))
     const sheet = o.info.xlsx.sheets[0].path
-    await o.engine.call('comments.set', ['c1', { id: 'c1', author: { name: 'Ann' }, at: { sheet, r: 0, c: 1 }, text: 'on c', time: '2026-11-19T00:00:00Z' }])
-    const where = async () => ((await o.engine.call('comments.list', [])) as any[]).find((c) => c.id === 'c1').at.r
+    // (an XLSX comment is kept under a GUID, as the file holds it)
+    const c1 = '{0C1A5E00-0000-4000-8000-0000000000C1}'
+    await o.engine.call('comments.set', [c1, { id: c1, author: { name: 'Ann' }, at: { sheet, r: 0, c: 1 }, text: 'on c', time: '2026-11-19T00:00:00Z' }])
+    const where = async () => ((await o.engine.call('comments.list', [])) as any[]).find((c) => c.id === c1).at.r
     await o.engine.call('xlsx.sheetOp', [0, { op: 'sort', range: { r0: 0, c0: 0, r1: 2, c1: 1 }, col: 0 }])
     expect([await o.shown(0, 2, 1), await where()]).toEqual(['c', 2])
     await o.engine.call('xlsx.undo', [])

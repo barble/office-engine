@@ -10,7 +10,7 @@ import {
 } from '../raw'
 import { EMU_PER_PX } from '../units'
 import { slideHidden, type PartPatch, type PptxPresentation } from './parser'
-import { COMMENT_EXT_RE, isCommentRel } from './comments'
+import { isCommentRel, unlinkedSlide } from './comments'
 import type { Box, PresentationMeta, ShapeOp, SlideModel, SlideOp } from './types'
 import { dict } from '../dict'
 
@@ -109,12 +109,24 @@ function allocIds(nodes: RChild[], want: unknown, n: number): number[] {
 /** a shape operation as shared in a room: an insert or a duplicate carries the id its creator chose (`newShapeId`) */
 export type ShapeOpId = ShapeOp & { id?: number }
 
+/**
+ * The prefix the slide gives DrawingML (`a:` in most): the one its root declares for that namespace. Not the prefix of
+ * the first element that looks like DrawingML: on a slide whose shapes are all gone that is `p:ext` (an extension of
+ * the slide), a shape inserted then was written with `p:xfrm`, and two copies that inserted it with other shapes on
+ * the slide (one before a collaborator deleted them, one after) wrote two different shapes.
+ */
 function aPrefix(nodes: RChild[]): string {
+  const root = rootEl(nodes)
+  // (also as a Strict Open XML file names the namespace)
+  const declared = root && /\sxmlns:([\w.-]+)=["'](?:http:\/\/schemas\.openxmlformats\.org\/drawingml\/2006\/main|http:\/\/purl\.oclc\.org\/ooxml\/drawingml\/main)["']/.exec(root.a)
+  if (declared) return declared[1] + ':'
+  // (declared further down: the first element of DrawingML tells it, which is not one of the slide's own namespace)
+  const own = root ? prefixOf(root.q) : ''
   let a = ''
   for (const n of nodes) {
     if (!isNode(n)) continue
     walkOoxml(n, (c) => {
-      if (!a && /:(off|ext|t|p|bodyPr)$/.test(c.q)) a = prefixOf(c.q)
+      if (!a && /:(off|ext|t|p|bodyPr)$/.test(c.q) && prefixOf(c.q) !== own) a = prefixOf(c.q)
       return !!a
     })
   }
@@ -237,6 +249,7 @@ export async function undoShapes(pres: PptxPresentation, redo = false): Promise<
     // the comments of a deleted slide come back with it (and go again on redo)
     for (const c of e.gone ?? []) pres.comments.set(c.id, redo ? null : c)
     const meta = await refreshMeta(pres)
+    pres.pruneText()
     const index = Math.max(0, Math.min(meta.count - 1, e.focus?.[redo ? 1 : 0] ?? 0))
     return { index, model: await pres.slide(index), meta: { ...meta, slides: meta.slides.map((x) => ({ ...x })) } }
   }
@@ -680,6 +693,7 @@ export async function slideOp(pres: PptxPresentation, op: SlideOp): Promise<Pres
   for (const w of new Set(watch)) before.set(w, await snap(pres, w))
   const commentsBefore = pres.comments.list()
   const meta = await applySlideOp(pres, op)
+  pres.pruneText()
   // parts the operation created had no text before
   for (const w of pres.pkg.paths()) if (!known.has(w) && !before.has(w)) before.set(w, null)
   const parts: PartPatch[] = []
@@ -722,7 +736,7 @@ async function applySlideOp(pres: PptxPresentation, op: SlideOp): Promise<Presen
       const src = slides[op.index]
       if (!src) break
       // comments stay with the original slide
-      const xml = (await pres.pkg.text(src.path)).replace(COMMENT_EXT_RE, '')
+      const xml = unlinkedSlide(await pres.pkg.text(src.path))
       const rp = relsPathFor(src.path)
       let rels = pres.pkg.has(rp) ? await pres.pkg.text(rp) : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>'
       // notes belong to the original slide only

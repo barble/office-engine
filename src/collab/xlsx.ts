@@ -243,6 +243,9 @@ export class XlsxCollab implements Adapter<XOp> {
     if (kind === 'local' && op.t === 'set' && carried?.fmts) op.cells = op.cells.map((c, i) => (carried.fmts![i] === undefined || c.fmt !== undefined ? c : { ...c, fmt: carried.fmts![i] }))
     // and pasted cells with their formats as content
     if (kind === 'local' && op.t === 'sheet' && op.op.op === 'paste' && carried?.styles && !op.op.styles) op.op = { ...op.op, styles: carried.styles }
+    // an operation taken back goes to the room with what it had changed: a copy that joined since holds no record of it
+    // (null: this copy holds no record of it, nothing is taken back anywhere)
+    if (kind === 'local' && op.t === 'revert' && op.rec === undefined) op.rec = carried?.rec ?? null
     // a sort goes to the room with the order it made here: the same rows move for everyone (see `transformX`)
     if (kind === 'local' && op.t === 'sheet' && op.op.op === 'sort' && !op.op.order && res?.sorted) op.op = { ...op.op, order: res.sorted }
     // the values of a filter column, with the rows they hid here: the same rows hide for everyone

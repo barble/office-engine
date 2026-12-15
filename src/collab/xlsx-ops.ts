@@ -1,7 +1,7 @@
 /** XLSX collaboration operations (shared by the main-thread adapter and the worker) + their transforms. */
 import { renameSheetInFormula, shiftFormula, translateFormula } from '../core/xlsx/formula'
 import type { CellInput, ClipCell, FindOptions, Range, SheetOp } from '../core/xlsx/types'
-import type { FmtPatchX } from '../core/xlsx/editor'
+import type { FmtPatchX, XRec } from '../core/xlsx/editor'
 import { numberSyntax } from '../core/number-input'
 import type { CommentOp } from './comments'
 
@@ -23,8 +23,14 @@ export type XOp =
   | { t: 'sheet'; id: string; sheet: string; op: SheetOp; name?: string }
   | { t: 'replace'; id: string; sheet: string; query: string; by: string; opts?: FindOptions; at?: { r: number; c: number } }
   | { t: 'book'; id: string; op: PBookOp }
-  /** sets the cells changed by op `target` back to their state before (`prev`) or after (`next`) it */
-  | { t: 'revert'; id: string; target: string; which: 'prev' | 'next' }
+  /**
+   * Sets the cells changed by op `target` back to their state before (`prev`) or after (`next`) it. `rec`: what
+   * `target` changed, as content, said by the copy that takes it back: a copy that joined after `target` (from a
+   * snapshot) holds no record of it, and does what the others do. Null: the copy that takes it back holds no record
+   * of it, and nothing is taken back anywhere. Without it (an operation from before it was sent) each copy looks its
+   * own record up.
+   */
+  | { t: 'revert'; id: string; target: string; which: 'prev' | 'next'; rec?: XRec | null }
   /** a comment set / deleted; a thread's cell moves with inserted / deleted rows and columns */
   | (CommentOp & { id: string })
 
@@ -231,6 +237,9 @@ const refilters = (o: SheetOp) => o.op === 'filter' || o.op === 'filterBy' || o.
 /** `op` adjusted to apply after `prior` (deterministic) */
 export function transformX(op: XOp, prior: XOp): XOp | null {
   if (op.t === 'comment') return transformComment(op, prior)
+  // rows, columns or sheets moved under what the operation to take back changed: it is out of reach (every copy
+  // forgets its records then, and what this one says of it names cells that are elsewhere now)
+  if (op.t === 'revert' && isStructural(prior)) return null
   // The rows a filter hid where it was made are not those of both filters, nor of the rows sorted: every replica works them
   // out from the cells.
   if (prior.t === 'sheet' && refilters(prior.op) && op.t === 'sheet' && op.sheet === prior.sheet && op.op.op === 'filterBy' && op.op.hidden) {
@@ -413,9 +422,14 @@ export function conflictsX(pending: XOp[], remote: XOp[]): boolean {
   if (remote.some((o) => isStructural(o) || o.t === 'revert')) return true
   // the same cells everywhere: those the room has, without what is typed here and not sequenced yet
   if (pending.some(fromCells) || remote.some(fromCells)) return true
-  // the same comment set on both sides: the one sequenced first is applied first everywhere
-  const cids = new Set(pending.flatMap((o) => (o.t === 'comment' ? [o.cid] : [])))
-  if (remote.some((o) => o.t === 'comment' && cids.has(o.cid))) return true
+  // Comments set on both sides: the one sequenced first is applied first everywhere. Not only the same comment set
+  // twice: a cell holds one thread, and a thread set on a cell that has one answers it (`XlsxComments.place`), so which
+  // of two threads set on one cell is the thread and which the answer is the order they are applied in.
+  if (pending.some((o) => o.t === 'comment') && remote.some((o) => o.t === 'comment')) return true
+  // A sort moves the threads of its rows, and is taken back with them: a comment set or deleted on the other side
+  // (which may be one of those threads: a deletion does not say where it was) is applied in the hub's order too.
+  const sorts = (o: XOp) => o.t === 'sheet' && o.op.op === 'sort'
+  if ((pending.some(sorts) && remote.some((o) => o.t === 'comment')) || (remote.some(sorts) && pending.some((o) => o.t === 'comment'))) return true
   if (pending.some((o) => o.t === 'revert' || isStructural(o))) return true
   // derived styles are appended to one table: keep its order identical everywhere (a paint format that carries its
   // format as content may append it too: it is adopted into each table)

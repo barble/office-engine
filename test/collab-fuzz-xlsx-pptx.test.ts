@@ -10,6 +10,8 @@
  *   FUZZ_NOSHRINK=1                                             print the failing run as it was found
  *   FUZZ_SNAPS=1                                                the server takes snapshots as it goes, and new replicas
  *                                                               join from them
+ *   FUZZ_SAVES=1                                                replicas save now and then along the way
+ *   FUZZ_JOINED=40                                              seeds of the run with both (the second test; 0: none)
  *
  * (DOCX: test/collab-fuzz-docx.test.ts on the same harness, and the timer-driven test/collab-docx.test.ts.) A failure prints the seed, the minimal action trace (delta debugging over
  * the events, deliveries and connection drops included) and the first differing part.
@@ -25,6 +27,18 @@ const first = Number(env('FUZZ_FROM') ?? 1)
 const ops = Number(env('FUZZ_OPS') ?? 30)
 const only = env('FUZZ_FORMAT') as Format | undefined
 const snapshots = env('FUZZ_SNAPS') === '1'
+const saves = env('FUZZ_SAVES') === '1'
+const nJoined = Number(env('FUZZ_JOINED') ?? 40)
+
+/**
+ * Seeds that failed with snapshots and saves before what they found was fixed. XLSX: an operation taken back that the
+ * newcomer held no record of (59, 68, 124), comments the file gave back otherwise than the room held them (1, 112, 164,
+ * 178, 305), lists and rows written by what the opened file had (31, 91, 116, 346, 824), a filter named by a save
+ * and taken back since (93). PPTX: a text edited again by reference to runs the newcomer's file no longer had (8, 18,
+ * 28), an operation taken back (31), comments (17, 24), a shape inserted on a slide left without one (48), lists (1,
+ * 2, 12).
+ */
+const JOINED: Record<string, number[]> = { xlsx: [1, 31, 59, 68, 91, 93, 112, 116, 124, 164, 178, 305, 346, 824], pptx: [1, 2, 8, 12, 17, 18, 24, 28, 31, 48] }
 
 describe('collab fuzz xlsx/pptx', () => {
   for (const format of formats) {
@@ -33,10 +47,25 @@ describe('collab fuzz xlsx/pptx', () => {
     test(`${format}: ${seeds.length} seeds converge, replay and lose nothing (known bugs ${known ? JSON.stringify(known) : 'off'})`, async () => {
       const failures: string[] = []
       for (const seed of seeds) {
-        const f = await runSeed(format, seed, { ops, known, verbose: one !== undefined, snapshots })
+        const f = await runSeed(format, seed, { ops, known, verbose: one !== undefined, snapshots, saves })
         if (f) failures.push(formatFailure(env('FUZZ_NOSHRINK') ? f : await shrink(f)))
       }
       if (failures.length) console.log(`${failures.length} of ${seeds.length} seeds failed\n\n` + failures.slice(0, 8).join('\n\n'))
+      expect(failures.length).toBe(0)
+    }, 600_000)
+
+    // The same runs with a server that takes snapshots as it goes (a new replica joins from each: it opens the document
+    // saved then, and holds what the others hold) and replicas that save along the way (what a copy saves later is what
+    // one that never saved does). Seeds of a range of their own: a failure found here is rerun with FUZZ_SNAPS=1
+    // FUZZ_SAVES=1 FUZZ_SEED=….
+    const joined = one !== undefined || snapshots || saves ? [] : [...new Set([...JOINED[format], ...Array.from({ length: nJoined }, (_, i) => first + i)])]
+    test.skipIf(!joined.length)(`${format}: ${joined.length} seeds with server snapshots and saves along the way`, async () => {
+      const failures: string[] = []
+      for (const seed of joined) {
+        const f = await runSeed(format, seed, { ops, known, snapshots: true, saves: true })
+        if (f) failures.push(formatFailure(env('FUZZ_NOSHRINK') ? f : await shrink(f)))
+      }
+      if (failures.length) console.log(`${failures.length} of ${joined.length} seeds failed\n\n` + failures.slice(0, 8).join('\n\n'))
       expect(failures.length).toBe(0)
     }, 600_000)
   }

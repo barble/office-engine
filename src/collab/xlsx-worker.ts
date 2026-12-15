@@ -2,7 +2,7 @@
  * Worker side of XLSX collaboration: runs operations on the XlsxEditor without its undo
  * history, keeping one exact record per applied operation (for rebasing and shared undo).
  */
-import type { Change, XfSpec, XlsxEditor } from '../core/xlsx/editor'
+import type { Change, XfSpec, XlsxEditor, XRec } from '../core/xlsx/editor'
 import type { MarkOwner } from '../core/xlsx/marks'
 import type { BookOp, CellInput, ClipCell, Range, SheetProgress, XlsxEditResult } from '../core/xlsx/types'
 import { canonCols, rowKey } from '../core/xlsx/layout'
@@ -52,6 +52,8 @@ export interface Carried {
   filter?: Range | null
   /** the formats the formulas of a set op take from the cells they read, as resolved here, by input (see `CellInput.fmt`) */
   fmts?: (string | undefined)[]
+  /** what the operation a revert takes back had changed, as content (see `XOp` revert) */
+  rec?: XRec
 }
 
 export class XlsxCollabWorker {
@@ -126,6 +128,12 @@ export class XlsxCollabWorker {
             : undefined
     // Applied here as the others apply it: with its formats as content, adopted into this table (the local copy too,
     // and a replay: one path everywhere, so a format the table holds twice is the same entry on every replica)
+    // an operation taken back: what it changed, from this copy's record of it, when the operation does not say it
+    if (op.t === 'revert' && op.rec === undefined) {
+      const ch = this.own(op.target)
+      const rec = ch && (await this.ed.portable(ch))
+      if (rec) carried = { rec }
+    }
     const run: XOp =
       carried?.style && op.t === 'fmt'
         ? { ...op, patch: { ...op.patch, style: carried.style } }
@@ -133,7 +141,9 @@ export class XlsxCollabWorker {
           ? { ...op, op: { ...op.op, styles: carried.styles } }
           : carried?.fmts && op.t === 'set'
             ? { ...op, cells: inputs! }
-            : op
+            : carried?.rec && op.t === 'revert'
+              ? { ...op, rec: carried.rec }
+              : op
     // What the editor recorded before is not this operation's (edits made before the room was joined; an operation
     // that changes nothing records nothing): reverting it would undo those instead.
     this.ed.takeRecord()
@@ -215,16 +225,36 @@ export class XlsxCollabWorker {
         }
       }
       case 'revert': {
-        const id = this.byOp.get(op.target)
-        const r = id !== undefined ? this.recs.get(id) : undefined
-        if (!r?.ch) throw new SkipOp()
-        // Past the last `MAX_RECS` records of its site the op is out of reach of a shared undo, whether this replica
-        // still holds its record or not: all replicas decide alike (see `MAX_RECS`).
-        const list = this.bySite.get(r.site)!
-        if (list.length - list.lastIndexOf(id!) > MAX_RECS) throw new SkipOp()
-        return ed.restoreRecord(r.ch, op.which)
+        // What the operation changed, as the operation that takes it back says it: one path for every copy, the one
+        // that made it too (its formats are entries of this table, found or added alike everywhere).
+        if (op.rec === null) throw new SkipOp()
+        if (op.rec !== undefined) {
+          await this.sheet(op.rec.sheet)
+          const said = await ed.adopted(op.rec)
+          if (!said) throw new SkipOp()
+          const res = ed.restoreRecord(said.ch, op.which)
+          if (said.styles) res.styles = [...(res.styles ?? []), ...said.styles]
+          return res
+        }
+        // (an operation from before that was sent: each copy's own record of it)
+        const ch = this.own(op.target)
+        if (!ch) throw new SkipOp()
+        return ed.restoreRecord(ch, op.which)
       }
     }
+  }
+
+  /**
+   * This copy's record of what op `target` changed. Past the last `MAX_RECS` records of its site the op is out of
+   * reach of a shared undo, whether this replica still holds its record or not: all replicas decide alike (see
+   * `MAX_RECS`).
+   */
+  private own(target: string): Change | undefined {
+    const id = this.byOp.get(target)
+    const r = id !== undefined ? this.recs.get(id) : undefined
+    if (!r?.ch) return undefined
+    const list = this.bySite.get(r.site)!
+    return list.length - list.lastIndexOf(id!) > MAX_RECS ? undefined : r.ch
   }
 
   /** the formats of pasted cells as content, by the index they have here */
@@ -467,7 +497,9 @@ export async function xlsxDigest(ed: XlsxEditor): Promise<string> {
     h.tag('P')
     h.json([d.frozen.rows, d.frozen.cols, d.gridLines])
     h.tag('F')
-    h.json(d.filter ? [d.filter, [...d.filterCols].sort((a, b) => a[0] - b[0])] : null)
+    // (a criterion kept as the file has it is named by its place in the file this copy opened: that it is there is
+    // what the copies agree on)
+    h.json(d.filter ? [d.filter, [...d.filterCols].sort((a, b) => a[0] - b[0]).map(([c, f]) => [c, 'kept' in f ? { kept: true, ...(f.bare ? { bare: true } : {}) } : f])] : null)
     h.tag('V')
     // a rule is its attributes and formulas, on the cells it covers (rules with the same, one rule)
     const rules = new Map<string, Range[]>()
@@ -481,7 +513,12 @@ export async function xlsxDigest(ed: XlsxEditor): Promise<string> {
     }
   }
   h.tag('K')
-  for (const c of wb.comments.list().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) h.json(c)
+  // the comments the file holds: threads on a cell of a sheet there is, and their replies (a reply whose thread is
+  // gone, a thread on no cell are never written nor shown: a copy that opened a saved file has none)
+  const all = wb.comments.list()
+  const paths = new Set(wb.sheets.map((s) => s.path))
+  const roots = new Set(all.filter((c) => !c.parent && c.at && 'sheet' in c.at && paths.has(c.at.sheet)).map((c) => c.id))
+  for (const c of all.filter((c) => roots.has(c.parent ?? c.id)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) h.json(c)
   return h.hex()
 }
 

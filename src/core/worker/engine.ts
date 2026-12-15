@@ -141,6 +141,8 @@ export class Engine {
     const main = await pkg.mainPart()
     await pkg.assertXml(main.path)
     this.kind = main.kind
+    // (a workbook, a presentation: a copy that joins a room opens a snapshot of it, see `OpcPackage.ownOrder`)
+    pkg.ownOrder = main.kind !== 'docx'
     const flavor = await pkg.flavor()
     const res: OpenResult = {
       kind: main.kind, name, size, ...(from ? { from } : {}), ...(imported ? { imported } : {}), ...(language !== undefined ? { language } : {}), ...(converted ? { converted: converted.format } : {}),
@@ -234,8 +236,9 @@ export class Engine {
       case 'comments.set': {
         const id = args[0] as string
         const c = args[1] === null ? null : checkedComment(args[1])
-        if (args[1] !== null && (!c || c.id !== id)) throw new Error('Invalid comment')
-        return this.comments().set(id, c)
+        // (the comment is the one named: by the id it is kept under, which a format may make from the one given)
+        if (args[1] !== null && (!c || this.comments().key(c.id) !== this.comments().key(id))) throw new Error('Invalid comment')
+        return this.comments().put(id, c)
       }
       case 'save':
         return this.save()

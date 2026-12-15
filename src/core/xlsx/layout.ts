@@ -38,7 +38,9 @@ export interface LayoutDelta {
 }
 
 export function filterState(d: SheetData): FilterState {
-  return d.filter ? { range: { ...d.filter }, cols: [...d.filterCols] } : null
+  // (the columns in their order, not in the order their criteria were set: two copies that hold the same filter say
+  // the same state, whichever way they came by it)
+  return d.filter ? { range: { r0: d.filter.r0, c0: d.filter.c0, r1: d.filter.r1, c1: d.filter.c1 }, cols: [...d.filterCols].sort((a, b) => a[0] - b[0]) } : null
 }
 
 export function layoutState(d: SheetData): LayoutState {
