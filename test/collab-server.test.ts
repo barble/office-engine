@@ -4,9 +4,14 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startCollab, type Collab } from '../src/collab'
+import { docxHost, docxWritten } from '../src/collab/docx-host'
+import type { Paragraph } from '../src/core/docx/types'
 import { DocumentClient } from '../src/core/worker/client'
+import { opInsert } from '../src/react/edit/input'
+import { plen, runsText, type RRun } from '../src/react/edit/rich'
 
 const SAMPLE = `${import.meta.dir}/../playground/public/samples/sample.xlsx`
+const DOCX = `${import.meta.dir}/../playground/public/samples/sample.docx`
 const ROOT = mkdtempSync(join(tmpdir(), 'oe-collab-'))
 const DATA = join(ROOT, 'data')
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -41,7 +46,7 @@ async function start(port: number) {
 
 async function enter(http: string, name: string) {
   const { snapshot } = (await (await fetch(`${http}/rooms/r1`)).json()) as { snapshot: number }
-  const client = await DocumentClient.open(`${http}/rooms/r1/file?seq=${snapshot}`, { worker: false })
+  const client = await DocumentClient.open(`${http}/rooms/r1/file?base=${snapshot}`, { worker: false })
   await client.call('xlsx.load', 0)
   await sleep(30)
   const collab = startCollab(client, { transport: http.replace('http', 'ws') + '/collab', room: 'r1', user: { name }, base: snapshot })
@@ -151,6 +156,66 @@ describe('reference collab server', () => {
     for (let i = 0; i < 200 && (await colJ(b.client, 21))[20] !== 'after'; i++) await sleep(20)
     expect((await colJ(b.client, 21))[20]).toBe('after')
     for (const x of [a, b]) {
+      x.collab.close()
+      x.client.destroy()
+    }
+  }, 60_000)
+
+  test('a DOCX room is snapshotted too: a newcomer opens the upload (`file?base=`) and the welcome brings it there', async () => {
+    const http = await start(19_000 + Math.floor(Math.random() * 1000))
+    await fetch(`${http}/rooms/w1/file`, { method: 'PUT', body: Bun.file(DOCX), headers: { 'X-File-Name': 'sample.docx' } })
+    const ws = http.replace('http', 'ws') + '/collab'
+    const enterDocx = async (name: string, src: string, base: number) => {
+      const client = await DocumentClient.open(src, { worker: false })
+      const host = await docxHost(client)
+      const collab = startCollab(client, { transport: ws, room: 'w1', user: { name }, base })
+      for (let i = 0; i < 300 && collab.status !== 'live' && collab.status !== 'error'; i++) await sleep(10)
+      return { client, host, collab }
+    }
+    const texts = (x: { host: { st: { blocks: unknown[] } } }) => (x.host.st.blocks as Paragraph[]).filter((b) => b.t === 'p').map((p) => runsText(p.runs as RRun[]))
+    const a = await enterDocx('Ann', `${http}/rooms/w1/file?base=0`, 0)
+    expect(a.collab.status).toBe('live')
+    // edits one batch at a time: a snapshot every 3
+    const first = a.host.st.blocks.findIndex((b) => b.t === 'p' && b.pid !== undefined && !b.ro)
+    for (const word of [' one', ' two', ' three', ' four']) {
+      const end = plen((a.host.st.blocks[first] as Paragraph).runs as RRun[])
+      opInsert(a.host.editor, { a: { pa: String(first), o: end }, f: { pa: String(first), o: end } }, word)
+      for (let i = 0; i < 300 && a.collab.pending; i++) await sleep(10)
+    }
+    let snapshot = 0
+    for (let i = 0; i < 200 && snapshot < 3; i++) {
+      snapshot = ((await (await fetch(`${http}/rooms/w1`)).json()) as { snapshot: number }).snapshot
+      await sleep(50)
+    }
+    expect(snapshot).toBeGreaterThanOrEqual(3)
+    // the file to open to join from it is the upload; the document at it, a file of its own (a download)
+    const base = await fetch(`${http}/rooms/w1/file?base=${snapshot}`)
+    expect(base.headers.get('X-Collab-Base')).toBe(String(snapshot))
+    expect(new Uint8Array(await base.arrayBuffer())).toEqual(new Uint8Array(await Bun.file(DOCX).arrayBuffer()))
+    const b = await enterDocx('Bob', `${http}/rooms/w1/file?base=${snapshot}`, snapshot)
+    expect(b.collab.status).toBe('live')
+    for (let i = 0; i < 300 && b.collab.session.rev !== a.collab.session.rev; i++) await sleep(10)
+    expect(texts(b)).toEqual(texts(a))
+    expect(texts(b)[first]).toEndWith(' one two three four')
+    await Promise.all([a, b].map((x) => x.collab.session.idle().then(() => docxWritten(x.host))))
+    expect(await b.client.direct('collab.digest')).toBe(await a.client.direct('collab.digest'))
+    const at = await DocumentClient.open(`${http}/rooms/w1/file?seq=${snapshot}`, { worker: false })
+    const atHost = await docxHost(at)
+    expect(runsText((atHost.st.blocks[first] as Paragraph).runs as RRun[])).toContain(' one two three')
+    at.destroy()
+    // a version between snapshots: built from the upload, the snapshot's `init` and the batches after it
+    const end = plen((a.host.st.blocks[first] as Paragraph).runs as RRun[])
+    opInsert(a.host.editor, { a: { pa: String(first), o: end }, f: { pa: String(first), o: end } }, ' five')
+    for (let i = 0; i < 300 && a.collab.pending; i++) await sleep(10)
+    const now = a.collab.session.rev
+    expect(((await (await fetch(`${http}/rooms/w1`)).json()) as { snapshot: number }).snapshot).toBeLessThan(now)
+    const later = await DocumentClient.open(`${http}/rooms/w1/file?seq=${now}`, { worker: false })
+    expect(runsText(((await docxHost(later)).st.blocks[first] as Paragraph).runs as RRun[])).toEndWith(' one two three four five')
+    later.destroy()
+    // a host that took that file to join from the snapshot is stopped (it would have the edits twice)
+    const wrong = await enterDocx('Cid', `${http}/rooms/w1/file?seq=${snapshot}`, snapshot)
+    expect(wrong.collab.status).toBe('error')
+    for (const x of [a, b, wrong]) {
       x.collab.close()
       x.client.destroy()
     }

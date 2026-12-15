@@ -31,7 +31,7 @@ async function room(sample: string) {
 
 async function join(id: string, user: string, name: string) {
   const { snapshot } = (await (await fetch(`${HTTP}/rooms/${id}`)).json()) as { snapshot: number }
-  const v = await viewer({ src: `${HTTP}/rooms/${id}/file?seq=${snapshot}`, name, collab: `ws://localhost:${PORT}/collab`, room: id, user, me: user, base: snapshot, editable: true, cmOpen: true })
+  const v = await viewer({ src: `${HTTP}/rooms/${id}/file?base=${snapshot}`, name, collab: `ws://localhost:${PORT}/collab`, room: id, user, me: user, base: snapshot, editable: true, cmOpen: true })
   await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
   await v.page.locator('.de-cm-panel').waitFor()
   return v

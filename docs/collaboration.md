@@ -12,24 +12,24 @@ bun run dev      # playground: open a file → "Share live" → send the link
 const { snapshot } = await (await fetch(`https://hub.example.com/rooms/${id}`)).json()
 
 <DocViewer
-  src={`https://hub.example.com/rooms/${id}/file?seq=${snapshot}`}
+  src={`https://hub.example.com/rooms/${id}/file?base=${snapshot}`}
   editable
   collab={{ transport: 'wss://hub.example.com/collab', room: id, base: snapshot, user: { name: 'Ann' } }}
 />
 ```
 
-`base` must be the sequence number of the file `src` points to. Without it the client assumes the original upload (`/rooms/:room/file` without `seq`) and replays the whole history.
+`base` is the snapshot the client joins from, and `src` must be the file to open for it: `file?base=N` serves that file. For an XLSX or PPTX room it is the document at `N`. For a DOCX room it is the upload: the hub's welcome brings it to `N` (see [DOCX snapshots](#docx-snapshots)). Without `base` the client assumes the original upload (`/rooms/:room/file` without `seq` or `base`) and replays the whole history.
 
 Without React: `mount(el, { src, collab })`, `<office-viewer src="…" collab="wss://…/collab" room="doc-42" user="Ann" base="42">`, or `startCollab(client, options)` on a `DocumentClient` (`@p10node/office-engine/collab`, no React).
 
 ## How it works
 
 - The hub (`CollabHub`, runtime-agnostic) only orders batches of operations, keeps the log and relays presence. Plug it into any WebSocket server (`scripts/collab-server.ts` does it for Bun) or implement `Transport` for your own backend.
-- Clients apply their edits immediately. When a collaborator's batch was ordered first, a client rolls its pending edits back, applies that batch, then replays its own (transformed) — so every client ends up with the same document. Newcomers open the latest snapshot and replay the batches after it.
+- Clients apply their edits immediately. When a collaborator's batch was ordered first, a client rolls its pending edits back, applies that batch, then replays its own (transformed) — so every client ends up with the same document. Newcomers join from the latest snapshot and replay the batches after it.
 - Structural changes (inserting / deleting rows or columns, the sheet list, the slide list) wait for the hub's order (one round trip).
 - Every copy saves the same bytes, not only the same content. An edit carries what it resolved where it was made (a sort its order, a filter its range, a format its style as content), so each copy applies the same thing. An edit rolled back leaves no trace in what is saved: the marks that tell the XLSX writer which rows and sections to write again go with it. Marks that a collaborator's edit set meanwhile stay. Edits whose outcome depends on their order (two changes of one sheet's validation lists, two that add styles) are applied in the hub's order everywhere. Where a file lists things the document holds as a set, the writer lists them in an order of their own, not in the order they were made: comments (as read, then by time), merged cells. What a writer must name and the document does not (a new comment author, a mention, a note's box) gets a name made from what it names, never a random one; the drawing of a sheet's notes is made at each save from the one the file had, not from the last save's. So two copies with different histories save the same file, and one copy saved twice writes it again as it was.
 - A batch reaches the other clients, and is acknowledged to its author, only once it is stored (when `onBatch` returns a promise, as `RoomStore.append` does): what any client holds as the room's history is on disk. A hub that crashes or restarts loses nothing a client has, since the author of a batch not yet stored still holds it and sends it again. A client that reconnects says which batch its state ends with; if the room's history no longer has that batch there (a restored backup, a log cut), it is told to reopen instead of carrying on with a history the room no longer has.
-- Every client reports a fingerprint of its document (`collab.digest`: 16 hex digits over content, not bytes) when it is quiet, and the hub compares the fingerprints of the same `seq`. If a copy differs from what a strict majority of the connected copies reported, it is told it went out of step (`diverged`) and stops, before what it saves or sends spreads the difference. When there is no majority (two copies, one each), the hub's `arbiter` decides by rebuilding the room from its log (the reference server does this). Without an arbiter, every copy in the split is told. XLSX and PPTX fingerprint their content; DOCX the file a save would write (`docxDigest`: two copies that hold the same document save the same bytes). The reference server's arbiter rebuilds a DOCX room from the upload and its whole history, with an editor that has no view. A client reports its fingerprint only to a hub whose `welcome` says it compares them, so a newer client still works with an older hub, without the check.
+- Every client reports a fingerprint of its document (`collab.digest`: 16 hex digits over content, not bytes) when it is quiet, and the hub compares the fingerprints of the same `seq`. If a copy differs from what a strict majority of the connected copies reported, it is told it went out of step (`diverged`) and stops, before what it saves or sends spreads the difference. When there is no majority (two copies, one each), the hub's `arbiter` decides by rebuilding the room from its log (the reference server does this). Without an arbiter, every copy in the split is told. XLSX and PPTX fingerprint their content; DOCX the file a save would write (`docxDigest`: two copies that hold the same document save the same bytes). The reference server's arbiter rebuilds a room from the nearest snapshot and the batches after it (a DOCX room with an editor that has no view). A client reports its fingerprint only to a hub whose `welcome` says it compares them, so a newer client still works with an older hub, without the check.
 
 | Format | Shared as                                                         | Same thing edited at once                                                                             |
 | ------ | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -43,7 +43,7 @@ Without React: `mount(el, { src, collab })`, `<office-viewer src="…" collab="w
 Saving an edit never rewrites the document:
 
 - Every batch the hub orders is appended to the room's op log. `RoomStore` buffers batches and writes them as one small segment per flush (every 250 ms on S3).
-- Every `SNAPSHOT_EVERY` batches, and when the last editor leaves, the server replays the new batches onto the latest snapshot (`compact`, on a worker thread) and stores the result as the next snapshot. That is the only time the document file is written again.
+- Every `SNAPSHOT_EVERY` batches, and when the last editor leaves, the server replays the new batches onto the latest snapshot (`compact`, on a worker thread) and stores the result as the next snapshot. That is the only time the document file is written again. A DOCX snapshot also stores its `init` (see [DOCX snapshots](#docx-snapshots)).
 - Snapshots and the op log together are the version history: the document at any `seq` is the nearest older snapshot plus the batches up to `seq`. Each batch records its `time` and `user`.
 - Downloading needs no server work: the browser exports the document it already holds.
 
@@ -54,9 +54,10 @@ Saving an edit never rewrites the document:
 | `{room}/head.json`                        | latest snapshot: `{ epoch, seq, size, name, type, time }`   |
 | `{room}/{epoch}/snap/{seq}.bin`           | the document at `seq` (`0`: the uploaded file)              |
 | `{room}/{epoch}/snap/{seq}.json` / `.ctx` | snapshot metadata / merge context                           |
+| `{room}/{epoch}/snap/{seq}.init`          | DOCX: the operations that bring the upload to `seq`         |
 | `{room}/{epoch}/ops/{first}-{last}.jsonl` | ordered batches, one segment per flush                      |
 
-Uploading a new file starts a new epoch and deletes the previous one.
+Uploading a new file starts a new epoch and deletes the previous one. The upload (`0.bin`) is kept, whatever `KEEP` says, while a kept snapshot is joined by opening it.
 
 ### Reference server
 
@@ -73,6 +74,7 @@ Uploading a new file starts a new epoch and deletes the previous one.
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `PUT /rooms/:room/file`                | sets the room's document (body = file, header `X-File-Name`) and starts a new history                       |
 | `GET /rooms/:room`                     | `{ name, size, seq, snapshot, peers }`                                                                      |
+| `GET /rooms/:room/file?base=S`         | the file to open to join from snapshot `S` (header `X-Collab-Base`): the document at `S`, a DOCX room's upload |
 | `GET /rooms/:room/file?seq=N`          | the document at `N` (Range support, header `X-Collab-Seq`); between snapshots it is built on demand         |
 | `GET /rooms/:room/file`                | the uploaded file (`seq` 0)                                                                                 |
 | `GET /rooms/:room/history?after=N`     | `{ seq, snapshots: [{ seq, size, time }], edits: [{ seq, time, user }] }`                                   |
@@ -96,7 +98,8 @@ const hub = new CollabHub({
 async function digestAt(room: string, seq: number) {
   const head = await store.head(room)
   if (!head || head.seq > seq) return undefined          // (the nearest older snapshot works too: see scripts/collab-server.ts)
-  const client = await DocumentClient.open(new Blob([(await store.file(room, head.seq))!]), { worker: false })
+  // the file a snapshot is replayed onto: its own, or the upload for a DOCX one (`store.opens`)
+  const client = await DocumentClient.open(new Blob([(await store.file(room, (await store.opens(room, head.seq))!))!]), { worker: false })
   try {
     await compact(client, { from: (await store.snapshot(room, head.seq))!, batches: await store.batches(room, head.seq, seq) })
     return (await client.direct('collab.digest')) ?? undefined
@@ -109,8 +112,11 @@ async function takeSnapshot(room: string) {
   const r = hub.rooms.get(room)
   const head = await store.head(room)
   if (!r || !head || r.seq <= head.seq) return
-  const client = await DocumentClient.open(new Blob([(await store.file(room, head.seq))!]), { worker: false })
-  const snap = await compact(client, { from: (await store.snapshot(room, head.seq))!, batches: r.log.filter((b) => b.seq > head.seq) })
+  const base = new Blob([(await store.file(room, (await store.opens(room, head.seq))!))!])
+  const open = () => DocumentClient.open(base, { worker: false })
+  const client = await open()
+  // `fresh`: a DOCX snapshot's `init` is checked on another copy of the upload (it throws rather than give a wrong one)
+  const snap = await compact(client, { from: (await store.snapshot(room, head.seq))!, batches: r.log.filter((b) => b.seq > head.seq), fresh: open })
   const file = new Uint8Array(await (await client.call('save')).arrayBuffer())
   client.destroy()
   if (await store.save(room, head, { ...snap, sites: r.nextSite }, file)) hub.snapshot(room, snap)
@@ -121,7 +127,20 @@ async function takeSnapshot(room: string) {
 - `hub.snapshot()` keeps `retain` (1000) batches below the latest snapshot in memory for clients reconnecting from older states; older ones must reopen the document.
 - A batch based further back than `maxBehind` (4000) batches, or below what the room still has, is refused: the sender is told to reopen the document. Sequenced, it would stop every client that receives it, and every one that replays the log later.
 - Who may edit is the server's to say: `hub.connect(send, { readOnly: true })` relays presence and refuses ops (a viewer that cannot edit is otherwise only kept from editing by its own page).
-- `compact` works headless for XLSX and PPTX. Run it on a worker (`DocumentClient.open(file, { worker: () => new Worker(…) })`) so large sheets don't block the server.
+- `compact` works headless, DOCX included (with an editor that has no view). Run it on a worker (`DocumentClient.open(file, { worker: () => new Worker(…) })`) so large sheets don't block the server.
+
+### DOCX snapshots
+
+DOCX operations name paragraphs and runs as the uploaded file has them: paragraph ids are given in reading order, and runs point to the runs of the source. A file saved from a snapshot would number them otherwise, and the history after it would land elsewhere. So a DOCX room keeps its upload as the file every copy opens. A snapshot adds the operations that bring the upload there (`Snapshot.init`, worked out by `compact`):
+
+- what the history did to the document as a whole (styles, page, headers and footers), its pictures, links and comments, in the log's order;
+- the top-level blocks that are not as the upload has them, region by region, each replaced by what the document holds there.
+
+A client that joins from such a snapshot opens the upload (`file?base=S`). The hub's `welcome` sends it `init`, which it applies before the batches after `S`. Every copy then has the same paragraph ids, whether it joined before the snapshot or after it. `origin`, the fingerprint of the upload as a copy holds it once opened, guards the join. A host that opened another file (the document at `S`, `file?seq=S`) would have the history applied a second time. Its session stops instead, with a message that names the base file. A client from before this version does not say that it can apply `init`. The hub refuses it such a snapshot (`This shared document needs a newer version of the editor`); it can still join from the upload while the room's log goes back to it.
+
+The snapshot's own file, `{seq}.bin`, is the document at `seq`: it is what `file?seq=S` serves (version history, downloads).
+
+Given `fresh` (a function that opens another copy of the upload), `compact` applies the `init` it worked out to that copy, as a joining client would. The fingerprint must be the one of the document the history built, or `compact` throws and there is no snapshot. The room then goes on as before: newcomers open the upload and replay the history. The reference server passes it for every snapshot.
 
 ## Limitations
 
@@ -129,7 +148,8 @@ async function takeSnapshot(room: string) {
 - A slide someone else adds, moves or deletes does not end the text you are typing in another slide: it goes on in its slide (the editing ends when that slide itself is deleted)
 - A formula typed while someone else inserts / deletes rows or columns, or renames a sheet, is rewritten with that operation (it reads the cells meant)
 - A cell edit carries the `locale` its numbers were typed in ([API](api.md#numbers-typed-in-a-locale)): every participant and `compact` read `1,5` typed with `de-DE` as 1.5, whatever their own `locale`. Each replica takes the locale's separators from its own `Intl` data; spaces and apostrophes are read in all their forms, so the usual differences between browser and server versions do not change a value. A participant running an older version reads such an edit with a decimal point
-- DOCX rooms are not snapshotted: their operations name paragraphs and runs as the uploaded file has them (ids given in reading order, source runs), which a file saved from a snapshot does not keep. Newcomers replay the whole history; `compact` applies a DOCX history to the uploaded file only, with the view's editor or one it makes with no view
+- A DOCX snapshot's `init` grows with how much of the document changed since the upload, not with the length of the history. Every picture inserted in the room travels in it, even one that was deleted since: a shared undo may bring it back
+- XLSX and PPTX: a copy that joins from a snapshot taken while others are editing can save a file that is not byte for byte theirs. Concurrent edits found two kinds of difference: new parts named otherwise (a slide added while another was deleted), and comment authors listed in another order. The content is the same. In a few runs of the seeded fuzzer with server snapshots (`FUZZ_SNAPS=1`), the fingerprints differed too, and the hub stops one of the copies. A snapshot taken when the last editor leaves is not affected: everyone who joins afterwards joins from it
 - In a document, what two people do to one paragraph at the same moment is both kept: text typed inside a range someone else makes bold, deletes or types over; text typed in a paragraph someone else splits (Enter), joins to the one before it, or gives a style or a list (it goes to the half of the split it was typed in). Two changes of whole paragraphs at once (two pastes over the same lines, a paste and a split) are not merged: the one sequenced last is what stays
 - In a spreadsheet, a sort moves the rows as it found them, for everyone: a cell typed at the same moment goes with its row, wherever the sort put it, and a formula typed reads the cells of its row there (the rows are not sorted again by the new value). A sort of more than 20,000 rows is sorted again by each participant instead, from the cells as the room has them when the sort is sequenced (the same rows for all), and a cell typed in it at that moment stays at its place
 - A filter hides the rows as it found them, for everyone: a cell typed at the same moment does not show or hide its row. A filter that hides more than 20,000 separate runs of rows is worked out again by each participant instead, from the cells as the room has them when the filter is sequenced (the same rows for all)

@@ -78,8 +78,8 @@ const params = new URLSearchParams(location.search)
 const COLLAB_HTTP = params.get('collab') ?? `${location.protocol}//${location.hostname}:8787`
 const COLLAB_WS = COLLAB_HTTP.replace(/^http/, 'ws') + '/collab'
 const roomUrl = (room: string) => `${COLLAB_HTTP}/rooms/${encodeURIComponent(room)}`
-/** a room's document at snapshot `seq` (joined with `base: seq`: only later edits are replayed) */
-const roomFile = (room: string, seq: number) => `${roomUrl(room)}/file?seq=${seq}`
+/** the file to open to join a room from snapshot `seq` (with `base: seq`: only later edits are replayed) */
+const roomFile = (room: string, seq: number) => `${roomUrl(room)}/file?base=${seq}`
 
 function userName(): string {
   try {

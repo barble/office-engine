@@ -28,7 +28,7 @@ import { CollabHub, type HubConnection } from '../src/collab/hub'
 import { startCollab, type Collab } from '../src/collab'
 import { compact } from '../src/collab/compact'
 import { decode, encode } from '../src/collab/codec'
-import type { ClientMsg, HubMsg } from '../src/collab/protocol'
+import type { ClientMsg, HubMsg, Snapshot } from '../src/collab/protocol'
 import type { Transport } from '../src/collab/transport'
 import type { DocComment } from '../src/core/comments'
 import type { SlideModel } from '../src/core/pptx/types'
@@ -163,6 +163,11 @@ export type Ev =
   | { k: 'deliver'; who: number; dir: 'up' | 'down' }
   | { k: 'drop'; who: number }
   | { k: 'join'; who: number }
+  /**
+   * The server takes a snapshot of the room (`compact` of what was published, from the snapshot before), and a new
+   * replica, `who`, joins from it: it opens the file a snapshot is joined from (the upload, for one that has `init`).
+   */
+  | { k: 'snap'; who: number }
 
 export interface Replica {
   who: number
@@ -180,6 +185,10 @@ export interface Replica {
 export interface Ctx {
   format: Format
   hub: CollabHub
+  /** the uploaded file */
+  base: Blob
+  /** the last snapshot the server took, and the file a replica opens to join from it */
+  snap?: { snap: Snapshot; file: Blob }
   reps: Replica[]
   /** the log lines of the run */
   notes: string[]
@@ -833,6 +842,11 @@ export interface FuzzOptions {
   verbose?: boolean
   /** called with the full trace of a run, pass or fail (statistics, debugging) */
   onTrace?: (trace: string[]) => void
+  /**
+   * The server takes snapshots now and then, and a new replica joins from each (two at most): drawn from a stream of
+   * their own, so a seed run without them is the same run as before they existed
+   */
+  snapshots?: boolean
 }
 
 export interface Failure {
@@ -875,7 +889,7 @@ async function pump(ctx: Ctx, minRounds = 2) {
   }
 }
 
-async function openReplica(d: Driver, who: number, base: Blob, hub: CollabHub, room: string): Promise<Replica> {
+async function openReplica(d: Driver, who: number, base: Blob, hub: CollabHub, room: string, from = 0): Promise<Replica> {
   const client = await DocumentClient.open(base, { worker: false })
   await d.prepare(client)
   const engine = { calls: 0, inflight: 0 }
@@ -886,9 +900,42 @@ async function openReplica(d: Driver, who: number, base: Blob, hub: CollabHub, r
     return direct(...a).finally(() => engine.inflight--)
   }) as typeof client.direct
   const wire = new Wire(hub)
-  const collab = startCollab(client, { transport: wire, room, user: { name: `u${who}` } })
+  const collab = startCollab(client, { transport: wire, room, user: { name: `u${who}` }, base: from })
   const rep: Replica = { who, client, collab, wire, busy: 0, running: [], engine }
   return rep
+}
+
+/**
+ * The server's snapshot of what the room published, from its snapshot before (as a store keeps it and the hub sends
+ * it: through the codec), and a new replica that joins from it. Its join is delivered at once (an app lets nobody edit
+ * a copy before its welcome); what the others send meanwhile waits on their wires as before.
+ */
+async function snapJoin(ctx: Ctx, d: Driver, who: number): Promise<string> {
+  const room = ctx.hub.rooms.get(ROOM)
+  if (!room || ctx.reps.length !== who) return `  (no snapshot: u${who} is not the next replica)`
+  const last = ctx.snap
+  const c = await DocumentClient.open(last && !last.snap.init ? last.file : ctx.base, { worker: false })
+  let taken: Snapshot
+  let file: Blob
+  try {
+    await d.prepare(c)
+    const fresh = () => DocumentClient.open(last && !last.snap.init ? last.file : ctx.base, { worker: false })
+    taken = await compact(c, { ...(last ? { from: last.snap } : {}), batches: room.log.filter((b) => b.seq <= room.published), fresh })
+    file = taken.init ? ctx.base : await c.call('save')
+  } finally {
+    c.destroy()
+  }
+  const snap = decode<Snapshot>(encode(taken))
+  if (!ctx.hub.snapshot(ROOM, snap)) return `  (snapshot @${snap.seq} refused by the hub)`
+  ctx.snap = { snap, file }
+  const rep = await openReplica(d, who, file, ctx.hub, ROOM, snap.seq)
+  ctx.reps.push(rep)
+  for (let i = 0; i < 200 && rep.collab.status !== 'live' && rep.collab.status !== 'error'; i++) {
+    await pump(ctx, 2)
+    rep.wire.deliverUp()
+    rep.wire.deliverDown()
+  }
+  return `  server snapshot @${snap.seq}${snap.init ? ` (${snap.init.length} init ops)` : ''}: u${who} joins from it (${rep.collab.status}${rep.collab.session.error ? ': ' + rep.collab.session.error : ''})`
 }
 
 /** delivers until the replica is live (the welcome) */
@@ -905,9 +952,25 @@ async function bringLive(ctx: Ctx, reps: Replica[]) {
 }
 
 const evLine = (e: Ev, note?: string) =>
-  e.k === 'act' ? `u${e.who}: ${note ?? JSON.stringify(e.a)}` : e.k === 'deliver' ? `  ${e.dir === 'up' ? `u${e.who} -> hub` : `hub -> u${e.who}`}` : e.k === 'drop' ? `  u${e.who} connection DROPS` : `  u${e.who} reconnects`
+  e.k === 'act'
+    ? `u${e.who}: ${note ?? JSON.stringify(e.a)}`
+    : e.k === 'deliver'
+      ? `  ${e.dir === 'up' ? `u${e.who} -> hub` : `hub -> u${e.who}`}`
+      : e.k === 'drop'
+        ? `  u${e.who} connection DROPS`
+        : e.k === 'snap'
+          ? `  server snapshot: u${e.who} joins from it`
+          : `  u${e.who} reconnects`
 
 async function exec(ctx: Ctx, d: Driver, e: Ev, trace: string[], g?: GenState) {
+  if (e.k === 'snap') {
+    trace.push(await snapJoin(ctx, d, e.who))
+    if (g && ctx.reps[e.who]) {
+      g.n[e.who] ??= 0
+      g.sentMade[e.who] ??= 0
+    }
+    return pump(ctx)
+  }
   const rep = ctx.reps[e.who]
   if (!rep) return
   if (e.k === 'deliver') {
@@ -1014,11 +1077,13 @@ async function check(ctx: Ctx, d: Driver, base: Blob, g: GenLog, quiet: boolean)
   for (const r of ctx.reps) if (r.collab.status === 'error') found.push({ kind: 'session', message: `replica ${r.who} stopped: ${r.collab.session.error}` })
   const docs: Map<string, string>[] = []
   for (const r of ctx.reps) docs.push(await saveParts(r.client, d))
-  // 1. convergence
+  // 1. convergence (and whether the fingerprints the hub compares tell it: when they do, the hub stops a copy)
   for (let i = 1; i < docs.length; i++) {
     const df = firstDiff(docs[0], docs[i])
     if (df) {
-      found.push({ kind: 'convergence', message: `replica 0 and replica ${i} differ in ${df.part}`, ...df })
+      const [d0, di] = await Promise.all([ctx.reps[0], ctx.reps[i]].map((r) => r.client.direct('collab.digest')))
+      const told = d0 === di ? 'their fingerprints agree' : 'their fingerprints differ: the hub stops one'
+      found.push({ kind: 'convergence', message: `replica 0 and replica ${i} differ in ${df.part} (${told})`, ...df })
       break
     }
   }
@@ -1097,7 +1162,7 @@ async function setup(format: Format, nClients: number, known: ReadonlySet<KnownB
   const hub = new CollabHub()
   const base = await d.base()
   const g = mkState(known, nClients, seed)
-  const ctx: Ctx = { format, hub, reps: [], notes: [], errors: [], data: { sent: g.sentinels } }
+  const ctx: Ctx = { format, hub, base, reps: [], notes: [], errors: [], data: { sent: g.sentinels } }
   for (let i = 0; i < nClients; i++) ctx.reps.push(await openReplica(d, i, base, hub, ROOM))
   await bringLive(ctx, ctx.reps)
   await pump(ctx)
@@ -1135,8 +1200,21 @@ export async function runSeed(format: Format, seed: number, opts: FuzzOptions = 
     const gens = ctx.reps.map((_, i) => new Rng(seed * 104729 + i * 31 + 7))
     // some replicas are slow: their queues are served less often
     const speed = ctx.reps.map(() => [0.15, 0.4, 1, 1][sched.int(4)])
+    const snaps = new Rng(seed * 6007 + 11)
     let acts = 0
     for (let step = 0; step < ops * 40 && acts < ops; step++) {
+      if (opts.snapshots && acts > 0 && ctx.reps.length < nClients + 2 && snaps.chance(0.03)) {
+        const who = ctx.reps.length
+        const ev: Ev = { k: 'snap', who }
+        events.push(ev)
+        await exec(ctx, d, ev, trace, g)
+        if (opts.verbose) console.log(trace[trace.length - 1])
+        if (ctx.reps[who]) {
+          gens.push(new Rng(seed * 104729 + who * 31 + 7))
+          speed.push([0.15, 0.4, 1, 1][snaps.int(4)])
+        }
+        continue
+      }
       const waiting = ctx.reps.flatMap((r, i) => [r.wire.up.length ? { who: i, dir: 'up' as const } : null, r.wire.down.length ? { who: i, dir: 'down' as const } : null]).filter((x) => x !== null)
       const kind = sched.weighted([waiting.length ? 5 : 0, 4, 0.25, 0.5])
       let ev: Ev | null = null
@@ -1278,7 +1356,8 @@ export function formatFailure(f: Failure): string {
   for (const a of f.also) lines.push(`  also: ${a}`)
   lines.push(`  trace (${f.events.length} events):`, ...f.trace.map((l) => '    ' + l))
   if (process.env.FUZZ_HUBLOG && f.hubLog.length) lines.push('  hub log:', ...f.hubLog.map((l) => '    ' + l))
-  lines.push(f.format === 'docx' ? `  rerun: FUZZ_SEED=${f.seed} bun test test/collab-fuzz-docx.test.ts` : `  rerun: FUZZ_FORMAT=${f.format} FUZZ_SEED=${f.seed} bun test test/collab-fuzz-xlsx-pptx.test.ts`)
+  const snaps = f.events.some((e) => e.k === 'snap') ? 'FUZZ_SNAPS=1 ' : ''
+  lines.push(f.format === 'docx' ? `  rerun: ${snaps}FUZZ_SEED=${f.seed} bun test test/collab-fuzz-docx.test.ts` : `  rerun: ${snaps}FUZZ_FORMAT=${f.format} FUZZ_SEED=${f.seed} bun test test/collab-fuzz-xlsx-pptx.test.ts`)
   return lines.join('\n')
 }
 

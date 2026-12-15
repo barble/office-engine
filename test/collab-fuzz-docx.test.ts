@@ -7,6 +7,8 @@
  *   FUZZ_OPS=60                                                           actions per run (default 30)
  *   FUZZ_NOSHRINK=1                                                       report failures as they are
  *   FUZZ_HUBLOG=1                                                         the hub's log in a report
+ *   FUZZ_SNAPS=1                                                          only the runs in which the server takes
+ *                                                                         snapshots and new replicas join from them
  *
  * The editor groups typing into one undo step by the time between keys: the clock is the run's own (it advances one
  * millisecond each time it is read), so a run does not depend on how fast the machine is.
@@ -20,6 +22,7 @@ const one = env('FUZZ_SEED') !== undefined ? Number(env('FUZZ_SEED')) : undefine
 const nSeeds = Number(env('FUZZ_SEEDS') ?? 40)
 const first = Number(env('FUZZ_FROM') ?? 1)
 const ops = Number(env('FUZZ_OPS') ?? 30)
+const snapsOnly = env('FUZZ_SNAPS') === '1'
 
 /**
  * Seeds that failed once, run every time besides the range (each shrank to a few events):
@@ -43,13 +46,26 @@ afterAll(() => {
 
 describe('collab fuzz docx', () => {
   const seeds = one !== undefined ? [one] : [...new Set([...REGRESSIONS, ...Array.from({ length: nSeeds }, (_, i) => first + i)])]
-  test(`${seeds.length} seeds converge, show the same, replay, compact and lose nothing`, async () => {
+  test.skipIf(snapsOnly)(`${seeds.length} seeds converge, show the same, replay, compact and lose nothing`, async () => {
     const failures: string[] = []
     for (const seed of seeds) {
       const f = await runSeed('docx', seed, { ops, verbose: one !== undefined })
       if (f) failures.push(formatFailure(env('FUZZ_NOSHRINK') ? f : await shrink(f)))
     }
     if (failures.length) console.log(`${failures.length} of ${seeds.length} seeds failed\n\n` + failures.slice(0, 6).join('\n\n'))
+    expect(failures.length).toBe(0)
+  }, 900_000)
+
+  // the server takes snapshots as it goes (the upload and the operations that bring it there), and new replicas join
+  // from them while the others go on, offline ones included (their batches based before the snapshot)
+  const withSnaps = one !== undefined ? [one] : Array.from({ length: snapsOnly ? nSeeds : 20 }, (_, i) => first + i)
+  test(`${withSnaps.length} seeds with server snapshots and replicas that join from them`, async () => {
+    const failures: string[] = []
+    for (const seed of withSnaps) {
+      const f = await runSeed('docx', seed, { ops, verbose: one !== undefined, snapshots: true })
+      if (f) failures.push(formatFailure(env('FUZZ_NOSHRINK') ? f : await shrink(f)))
+    }
+    if (failures.length) console.log(`${failures.length} of ${withSnaps.length} seeds failed\n\n` + failures.slice(0, 6).join('\n\n'))
     expect(failures.length).toBe(0)
   }, 900_000)
 })
