@@ -1222,6 +1222,103 @@ describe('collab docx: a paragraph a page break cuts', () => {
     for (const x of [a, b]) x.client.destroy()
     for (const x of [a, b]) x.collab.close()
   })
+
+  /** the parts of each paragraph a page break cuts stand together, and the worker writes the paragraphs in that order */
+  async function whole(x: Awaited<ReturnType<typeof open>>) {
+    const seen = new Set<number>()
+    let last: number | undefined
+    for (const b of x.st.blocks) {
+      if (b.t !== 'p' || b.pid === undefined) continue
+      // (a pid met again, not right after its last part: another paragraph came between the parts)
+      if (b.pid !== last) expect(seen.has(b.pid)).toBe(false)
+      seen.add(b.pid)
+      last = b.pid
+    }
+    expect(await outOfStep(x)).toEqual([])
+    const { bodyOrder } = await import('../src/core/docx/writer')
+    const order = bodyOrder((x.client as unknown as { engine: { docx: DocxDocument } }).engine.docx).filter((pid) => seen.has(pid))
+    expect(order).toEqual([...seen].filter((pid) => order.includes(pid)))
+  }
+
+  test('the paragraph holding only a page break, joined to the one before while the other editor presses Enter at its start: its parts stay together', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    const bi = a.st.blocks.findIndex((x) => x.t === 'p' && x.pb && x.pid !== undefined) - 1
+    // Bob, offline, joins it to the paragraph before (its break goes there); Ann presses Enter at its start, sequenced
+    // first. Bob's join is put back and done again over it: put back, the break's part had the id it took
+    b.transport.drop()
+    opBackspace(b.editor, { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } })
+    opEnter(a.editor, { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } })
+    await settle([a.collab])
+    b.transport.connect()
+    await settle([a.collab, b.collab])
+    for (const x of [a, b]) await whole(x)
+    expect(shown(b.st)).toEqual(shown(a.st))
+    const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
+    expect(await savedDiff(sa, sb)).toBeUndefined()
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+
+  test('lines pasted at its start while the other editor joins it away: the line that takes its break is in both files', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    const bi = a.st.blocks.findIndex((x) => x.t === 'p' && x.pb && x.pid !== undefined) - 1
+    // Ann, offline, pastes two lines at its start: the second takes the break. Bob's join is sequenced first: Ann's
+    // new paragraph (two parts) comes after the paragraph the join made, as a change of blocks
+    a.transport.drop()
+    const html = '<p>pasted line</p><p>after it</p>'
+    a.editor.pasteRich({ a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } }, { files: [], getData: (t: string) => (t === 'text/html' ? html : '') } as unknown as DataTransfer)
+    opBackspace(b.editor, { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } })
+    await settle([b.collab])
+    a.transport.connect()
+    await settle([a.collab, b.collab])
+    for (const x of [a, b]) {
+      await whole(x)
+      expect(x.st.blocks.some((y) => y.t === 'p' && runsText(y.runs as RRun[]) === 'after it')).toBe(true)
+    }
+    const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
+    expect(await savedDiff(sa, sb)).toBeUndefined()
+    // (written whole: the worker had the paragraph twice, its text given by its first part, then its break's empty one)
+    expect((await partsOf(sb)).get('word/document.xml')).toContain('>after it<')
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+})
+
+describe('collab docx: undo of a paste that brought a table', () => {
+  test('the text pasted into the paragraph, back by the undo, has the look the other copy gives it', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    // at the end of the title: its own text, the table and the line after it come as a change of blocks
+    const bi = a.st.blocks.findIndex((x) => x.t === 'p' && x.sid === 'Title')
+    const n = plen((a.st.blocks[bi] as Paragraph).runs as RRun[])
+    const html = '<p><b>p48</b> pasted</p><table><tr><td>t48</td><td>u</td></tr></table><p>after 48</p>'
+    a.editor.pasteRich({ a: { pa: String(bi), o: n }, f: { pa: String(bi), o: n } }, { files: [], getData: (t: string) => (t === 'text/html' ? html : '') } as unknown as DataTransfer)
+    await settle([a.collab, b.collab])
+    for (let k = 0; k < 2; k++) {
+      // (the step of blocks put back the title as the step held it: the runs as the clipboard gave them, never
+      // converted, where Bob's copy converted what the undo brought)
+      a.editor.undo()
+      await settle([a.collab, b.collab])
+      expect(shown(a.st)).toEqual(shown(b.st))
+    }
+    for (let k = 0; k < 2; k++) {
+      a.editor.redo()
+      await settle([a.collab, b.collab])
+      expect(shown(a.st)).toEqual(shown(b.st))
+    }
+    const [sa, sb] = await Promise.all([a.client.call('save'), b.client.call('save')])
+    expect(await savedDiff(sa, sb)).toBeUndefined()
+    for (const x of [a, b]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
 })
 
 describe('collab docx: a paragraph split while another editor joins it away', () => {

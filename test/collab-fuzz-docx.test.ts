@@ -32,8 +32,41 @@ const snapsOnly = env('FUZZ_SNAPS') === '1'
  *   67  a block change wrote one part of such a paragraph to the worker, which then held another paragraph than the model
  *   133 Enter at the end of a paragraph and a line typed in the new one, while another replica joined that paragraph to
  *       the one before (sequenced first): the Enter found none of its paragraphs, and the line was gone for everyone
+ *   1104, 1208 (60 actions) a paste that brought a table, undone: the step of blocks put back the paragraph as it held
+ *       it, its pasted runs never converted, and showed them so; the other copies converted what the undo brought
+ *   1343, 1350 (60 actions) a paste that brought a table into the paragraph holding only a page break: the break's part
+ *       stayed after the paste's last line with the first part's id, the paragraph in two pieces, the break out of the file
+ * [seed, actions per run]
  */
-const REGRESSIONS = [6, 61, 65, 67, 133]
+const REGRESSIONS: [number, number][] = [
+  [6, 30],
+  [61, 30],
+  [65, 30],
+  [67, 30],
+  [133, 30],
+  [1104, 60],
+  [1208, 60],
+  [1343, 60],
+  [1350, 60],
+]
+
+/**
+ * The same, for the runs with server snapshots: [seed, actions per run]. Each failed there, though none needed a
+ * snapshot to fail (a fresh copy built in one go, or a replica that joined later, ran into it):
+ *   167 a paste holding a table and a table inserted at the same paragraph: written in one edit, the second table went
+ *       in front of the first in the file (a table new to the file was put after the paragraph before it)
+ *   391 the paragraph holding only a page break joined to the one before, an Enter at its start sequenced first: the
+ *       join put back for the rebase left its break's part with the id it had taken, between the parts of another
+ *   452 typing in the cell of a table pasted after another: as 167
+ *   505 a paste at the start of that paragraph, joined away meanwhile: the new paragraph that took the break (two parts)
+ *       went to the worker as two paragraphs of one id, the second (empty) one written over the first, its text lost
+ */
+const SNAP_REGRESSIONS: [number, number][] = [
+  [167, 30],
+  [391, 60],
+  [452, 60],
+  [505, 60],
+]
 
 const realNow = Date.now
 beforeAll(() => {
@@ -45,11 +78,12 @@ afterAll(() => {
 })
 
 describe('collab fuzz docx', () => {
-  const seeds = one !== undefined ? [one] : [...new Set([...REGRESSIONS, ...Array.from({ length: nSeeds }, (_, i) => first + i)])]
+  const range = Array.from({ length: nSeeds }, (_, i) => first + i)
+  const seeds: [number, number][] = one !== undefined ? [[one, ops]] : [...REGRESSIONS.filter(([s]) => !range.includes(s)), ...range.map((s): [number, number] => [s, ops])]
   test.skipIf(snapsOnly)(`${seeds.length} seeds converge, show the same, replay, compact and lose nothing`, async () => {
     const failures: string[] = []
-    for (const seed of seeds) {
-      const f = await runSeed('docx', seed, { ops, verbose: one !== undefined })
+    for (const [seed, n] of seeds) {
+      const f = await runSeed('docx', seed, { ops: n, verbose: one !== undefined })
       if (f) failures.push(formatFailure(env('FUZZ_NOSHRINK') ? f : await shrink(f)))
     }
     if (failures.length) console.log(`${failures.length} of ${seeds.length} seeds failed\n\n` + failures.slice(0, 6).join('\n\n'))
@@ -58,11 +92,12 @@ describe('collab fuzz docx', () => {
 
   // the server takes snapshots as it goes (the upload and the operations that bring it there), and new replicas join
   // from them while the others go on, offline ones included (their batches based before the snapshot)
-  const withSnaps = one !== undefined ? [one] : Array.from({ length: snapsOnly ? nSeeds : 20 }, (_, i) => first + i)
+  const snapRange = Array.from({ length: snapsOnly ? nSeeds : 20 }, (_, i) => first + i)
+  const withSnaps: [number, number][] = one !== undefined ? [[one, ops]] : [...SNAP_REGRESSIONS.filter(([s]) => !snapRange.includes(s)), ...snapRange.map((s): [number, number] => [s, ops])]
   test(`${withSnaps.length} seeds with server snapshots and replicas that join from them`, async () => {
     const failures: string[] = []
-    for (const seed of withSnaps) {
-      const f = await runSeed('docx', seed, { ops, verbose: one !== undefined, snapshots: true })
+    for (const [seed, n] of withSnaps) {
+      const f = await runSeed('docx', seed, { ops: n, verbose: one !== undefined, snapshots: true })
       if (f) failures.push(formatFailure(env('FUZZ_NOSHRINK') ? f : await shrink(f)))
     }
     if (failures.length) console.log(`${failures.length} of ${withSnaps.length} seeds failed\n\n` + failures.slice(0, 6).join('\n\n'))

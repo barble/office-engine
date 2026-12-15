@@ -20,7 +20,7 @@ import { docxHost } from '../src/collab/docx-host'
 import type { DocxHost } from '../src/collab/docx'
 import type { DocxDocument } from '../src/core/docx/parser'
 import { paraSpec } from '../src/core/docx/spec'
-import { genParagraph } from '../src/core/docx/writer'
+import { bodyOrder, genParagraph } from '../src/core/docx/writer'
 import type { Block, Paragraph } from '../src/core/docx/types'
 import { opBackspace, opDelete, opEnter, opInsert } from '../src/react/edit/input'
 import { plen, runsText, type RRun } from '../src/react/edit/rich'
@@ -324,6 +324,19 @@ async function outOfStep(rep: Replica): Promise<string[]> {
     let k = 0
     while (now[k] === held[k]) k++
     out.push(`replica ${rep.who} paragraph ${pid} is out of step with its worker\n      worker: ${JSON.stringify(held.slice(Math.max(0, k - 80), k + 120))}\n      model : ${JSON.stringify(now.slice(Math.max(0, k - 80), k + 120))}`)
+  }
+  // the order a save writes the paragraphs in (those of tables' cells included) is the model's: a table new to the
+  // file put after the paragraph before a table it follows was saved before that table
+  const order = bodyOrder(doc)
+  const inWorker = new Set(order)
+  const inModel = new Set(all.flatMap((p) => (p.pid !== undefined ? [p.pid] : [])))
+  const saved = order.filter((pid) => inModel.has(pid))
+  // (the parts of a paragraph a page break cuts are one paragraph)
+  const shownOrder = all.flatMap((p) => (p.pid !== undefined && inWorker.has(p.pid) ? [p.pid] : [])).filter((pid, i, xs) => pid !== xs[i - 1])
+  const at = saved.findIndex((pid, i) => pid !== shownOrder[i])
+  if (at >= 0 || saved.length !== shownOrder.length) {
+    const i = at >= 0 ? at : Math.min(saved.length, shownOrder.length)
+    out.push(`replica ${rep.who} saves its paragraphs in another order than its model has them, from the ${i}th\n      worker: ${saved.slice(Math.max(0, i - 3), i + 4).join(' ')}\n      model : ${shownOrder.slice(Math.max(0, i - 3), i + 4).join(' ')}`)
   }
   return out
 }

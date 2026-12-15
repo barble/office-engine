@@ -386,8 +386,14 @@ export interface TableSpec {
 export interface TableOp {
   tid: number
   item?: number
-  /** paragraph the (new) table follows */
+  /** the block a table new to the file follows: a paragraph, or a table new to the file too (by its `tid`) */
   anchor?: number
+  /**
+   * The block it comes before (as `anchor`), taken when there is no `anchor` or the worker has no place for it: the
+   * block before the table has none of its own among the body's paragraphs (a table of the file), so the table goes in
+   * front of the one after it, not after the paragraph before that table
+   */
+  before?: number
   /** null deletes the table */
   spec: TableSpec | null
   /** paragraphs of the table whose re-converted blocks to return (after style / list changes), as `EditOp.want` */

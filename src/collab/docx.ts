@@ -511,6 +511,17 @@ export class DocxCollab implements Adapter<DocxOp> {
     return this.st.blocks.findIndex((b) => matches(b, k))
   }
 
+  /**
+   * The index of the last block of the one `k` names: a paragraph a page break cuts is several blocks, and what comes
+   * after it goes after its last part (after the first, it cut the paragraph in two)
+   */
+  private topEnd(k: BKey): number {
+    let i = this.topIndex(k)
+    if (i < 0) return i
+    while (i + 1 < this.st.blocks.length && matches(this.st.blocks[i + 1], k)) i++
+    return i
+  }
+
   /** contiguous paragraph addresses from the first block of pids[0], following `pids` */
   private region(pids: number[]): string[] | null {
     const want = new Set(pids)
@@ -812,7 +823,7 @@ export class DocxCollab implements Adapter<DocxOp> {
         }
         while (bi + count < this.st.blocks.length && op.before.some((k) => matches(this.st.blocks[bi + count], k))) count++
       } else {
-        bi = op.prev ? this.topIndex(op.prev) + 1 : 0
+        bi = op.prev ? this.topEnd(op.prev) + 1 : 0
         if (op.prev && bi === 0) return null
       }
       const before = this.st.blocks.slice(bi, bi + count)
@@ -870,7 +881,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       return
     }
     const k = u.next.length ? bkey(u.next[0]) : null
-    const prev = !k && u.prev ? this.topIndex(u.prev) : -1
+    const prev = !k && u.prev ? this.topEnd(u.prev) : -1
     // (nothing with an id to find the place by, a section break before it or what was put there filtered away: where
     // the step was made, the steps after it being undone already)
     const bi = k ? this.topIndex(k) : prev >= 0 ? prev + 1 : u.at
