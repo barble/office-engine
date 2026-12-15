@@ -31,7 +31,7 @@ import { decode, encode } from '../src/collab/codec'
 import type { ClientMsg, HubMsg, Snapshot } from '../src/collab/protocol'
 import type { Transport } from '../src/collab/transport'
 import type { DocComment } from '../src/core/comments'
-import type { SlideModel } from '../src/core/pptx/types'
+import type { PParaSpec, PRunSet, SlideModel, TextBody } from '../src/core/pptx/types'
 import type { Range, SheetOp } from '../src/core/xlsx/types'
 import { ZipArchive } from '../src/core/zip'
 import { openSource } from '../src/core/source'
@@ -168,6 +168,12 @@ export type Ev =
    * replica, `who`, joins from it: it opens the file a snapshot is joined from (the upload, for one that has `init`).
    */
   | { k: 'snap'; who: number }
+  /**
+   * A replica saves its document (someone downloads it, an autosave). Nothing of it is used: the file a copy saves
+   * later, and the fingerprint it reports, are those of a copy that never saved (a save is the document, not the
+   * saves before it).
+   */
+  | { k: 'save'; who: number }
 
 export interface Replica {
   who: number
@@ -239,6 +245,11 @@ export interface GenState {
   sentMade: number[]
   /** sentinels generated (XLSX: their number places them) */
   sentN: number
+  /**
+   * A stream of its own for what was added to a family after seeds were pinned on it (PPTX: text edits made from the
+   * model): the main stream draws what it drew before.
+   */
+  more?: Rng
 }
 
 export interface Sentinel {
@@ -638,8 +649,13 @@ function pptxGen(rng: Rng, g: GenState): Action | null {
   const pick = rng.int(1000)
   const n = ++g.uid
   switch (fam) {
-    case 'text':
-      return { fam, slide, pick, text: `t${n} ${rng.pick(WORDS)}` }
+    case 'text': {
+      // most text edits are made as a view makes them: from the model of the text, by reference to its runs (`rich`);
+      // some from what the view held before others changed the text (`stale`: someone who goes on typing)
+      const more = (g.more ??= new Rng(g.seed * 9973 + 17))
+      const rich = more.chance(0.6) ? { rich: { seed: more.int(1 << 30), stale: more.chance(0.25) } } : {}
+      return { fam, slide, pick, text: `t${n} ${rng.pick(WORDS)}`, ...rich }
+    }
     case 'move':
       return { fam, slide, pick, dx: rng.range(-60, 80), dy: rng.range(-40, 60), dw: rng.range(-20, 30), resize: rng.chance(0.4) }
     case 'fill':
@@ -679,6 +695,70 @@ const touchable = (m: SlideModel) => m.els.filter((e) => e.top !== undefined && 
 
 const para = (text: string) => [{ runs: [{ text }] }] as never
 
+/** the text as a view takes it up to edit: every paragraph and run by reference to what the model says it was made from */
+const specOf = (t: TextBody): PParaSpec[] =>
+  t.paras.map((p) => ({
+    ...(p.k !== undefined ? { k: p.k } : {}),
+    runs: p.runs.map((x) => (x.fld && x.src ? { text: '', src: x.src, fld: true } : { text: x.br ? '\n' : x.text, ...(x.src ? { src: x.src } : {}) })),
+  }))
+
+const RUN_SETS: PRunSet[] = [{ b: true }, { b: false }, { i: true }, { color: '#ff0000' }, { sz: 20 }, { u: true }, { color: '#00aa00', b: true }, { hl: '#ffff00' }]
+
+/** what someone does to a text they have open: formats a run, types in one, splits one, adds or drops a paragraph, changes one's layout */
+function richEdit(from: PParaSpec[], text: string, r: Rng): { spec: PParaSpec[]; log: string } {
+  const spec: PParaSpec[] = from.map((p) => ({ ...p, runs: p.runs.map((x) => ({ ...x, ...(x.set ? { set: { ...x.set } } : {}) })) }))
+  if (!spec.length) spec.push({ runs: [] })
+  const log: string[] = []
+  for (let n = 1 + r.int(3); n > 0; n--) {
+    const p = spec[r.int(spec.length)]
+    const texts = p.runs.filter((x) => !x.fld)
+    const run = texts.length ? texts[r.int(texts.length)] : undefined
+    switch (r.int(8)) {
+      case 0:
+      case 1:
+        if (!run) break
+        run.set = { ...run.set, ...r.pick(RUN_SETS) }
+        log.push('format')
+        break
+      case 2:
+        if (run) run.text = `${run.text.slice(0, 3)}${text}`
+        else p.runs.push({ text })
+        log.push('type')
+        break
+      case 3: {
+        const at = r.int(p.runs.length + 1)
+        const near = p.runs[Math.max(0, at - 1)]
+        p.runs.splice(at, 0, { text: ` ${text}`, ...(near?.src && !near.fld ? { src: near.src } : {}), ...(r.chance(0.5) ? { set: { i: true } } : {}) })
+        log.push('split')
+        break
+      }
+      case 4: {
+        const at = r.int(spec.length)
+        const src = spec[at].runs.find((x) => x.src && !x.fld)?.src
+        spec.splice(at + 1, 0, { ...(r.chance(0.8) && spec[at].k !== undefined ? { k: spec[at].k } : {}), runs: [{ text, ...(src ? { src } : {}) }] })
+        log.push('paragraph')
+        break
+      }
+      case 5:
+        if (spec.length > 1) {
+          spec.splice(r.int(spec.length), 1)
+          log.push('paragraph dropped')
+        }
+        break
+      case 6:
+        p.algn = r.pick(['left', 'center', 'right'] as const)
+        if (r.chance(0.4)) p.bullet = r.pick(['none', 'bullet', 'number'] as const)
+        log.push('layout')
+        break
+      case 7:
+        if (run) run.text = `${run.text}\n${text}`
+        log.push('line break')
+        break
+    }
+  }
+  return { spec, log: log.join(', ') || 'as it is' }
+}
+
 async function pptxRun(ctx: Ctx, rep: Replica, a: Action): Promise<string> {
   const c = rep.client
   const gx = ctx.data as { sent?: Sentinel[] }
@@ -693,6 +773,17 @@ async function pptxRun(ctx: Ctx, rep: Replica, a: Action): Promise<string> {
     case 'text': {
       const e = await pickEl()
       if (!e || e.t !== 'shape' || e.sid === undefined || !e.text) return `text: no shape on slide ${slide}`
+      const rich = a.rich as { seed: number; stale: boolean } | undefined
+      if (rich) {
+        // (what this replica's view held of the text the last time it edited it: someone who goes on typing sends that)
+        const held = ((ctx.data.specs ??= new Map()) as Map<string, PParaSpec[]>)
+        const key = `${rep.who}\n${c.info.pptx!.slides[slide].path}\n${e.sid}`
+        const stale = rich.stale ? held.get(key) : undefined
+        const { spec, log } = richEdit(stale ?? specOf(e.text), a.text as string, new Rng(rich.seed))
+        held.set(key, spec)
+        await c.call('pptx.setText', slide, e.sid, spec)
+        return `slide ${slide} shape ${e.top} text ${stale ? 'typed on' : 'edited'} (${log}) ${a.text}`
+      }
       await c.call('pptx.setText', slide, e.sid, para(a.text as string))
       return `slide ${slide} shape ${e.top} text = ${a.text}`
     }
@@ -847,6 +938,8 @@ export interface FuzzOptions {
    * their own, so a seed run without them is the same run as before they existed
    */
   snapshots?: boolean
+  /** replicas save now and then along the way (drawn from a stream of their own, as the snapshots are) */
+  saves?: boolean
 }
 
 export interface Failure {
@@ -960,7 +1053,9 @@ const evLine = (e: Ev, note?: string) =>
         ? `  u${e.who} connection DROPS`
         : e.k === 'snap'
           ? `  server snapshot: u${e.who} joins from it`
-          : `  u${e.who} reconnects`
+          : e.k === 'save'
+            ? `  u${e.who} saves`
+            : `  u${e.who} reconnects`
 
 async function exec(ctx: Ctx, d: Driver, e: Ev, trace: string[], g?: GenState) {
   if (e.k === 'snap') {
@@ -973,6 +1068,14 @@ async function exec(ctx: Ctx, d: Driver, e: Ev, trace: string[], g?: GenState) {
   }
   const rep = ctx.reps[e.who]
   if (!rep) return
+  if (e.k === 'save') {
+    trace.push(evLine(e))
+    // (after what the replica is doing: the engine takes its calls one at a time)
+    const p = rep.client.call('save').catch((err: Error) => ctx.notes.push(`u${e.who} save failed: ${err.message}`))
+    rep.running.push(p)
+    await p
+    return pump(ctx)
+  }
   if (e.k === 'deliver') {
     if (e.dir === 'up') rep.wire.deliverUp()
     else rep.wire.deliverDown()
@@ -1075,6 +1178,13 @@ async function check(ctx: Ctx, d: Driver, base: Blob, g: GenLog, quiet: boolean)
   const found: Checked[] = []
   // 0. sessions that stopped
   for (const r of ctx.reps) if (r.collab.status === 'error') found.push({ kind: 'session', message: `replica ${r.who} stopped: ${r.collab.session.error}` })
+  // 0b. the fingerprints, as the hub compares them while the copies work: before any of them saves here (a copy that
+  // saved along the way reports the fingerprint of one that did not)
+  if (!quiet) {
+    const prints = await Promise.all(ctx.reps.map((r) => r.client.direct('collab.digest')))
+    const i = prints.findIndex((p) => p !== prints[0])
+    if (i > 0) found.push({ kind: 'convergence', message: `replica 0 and replica ${i} report different fingerprints (${prints[0]}, ${prints[i]}): the hub stops one` })
+  }
   const docs: Map<string, string>[] = []
   for (const r of ctx.reps) docs.push(await saveParts(r.client, d))
   // 1. convergence (and whether the fingerprints the hub compares tell it: when they do, the hub stops a copy)
@@ -1201,8 +1311,16 @@ export async function runSeed(format: Format, seed: number, opts: FuzzOptions = 
     // some replicas are slow: their queues are served less often
     const speed = ctx.reps.map(() => [0.15, 0.4, 1, 1][sched.int(4)])
     const snaps = new Rng(seed * 6007 + 11)
+    const saves = new Rng(seed * 4099 + 29)
     let acts = 0
     for (let step = 0; step < ops * 40 && acts < ops; step++) {
+      if (opts.saves && acts > 0 && saves.chance(0.05)) {
+        const ev: Ev = { k: 'save', who: saves.int(ctx.reps.length) }
+        events.push(ev)
+        await exec(ctx, d, ev, trace, g)
+        if (opts.verbose) console.log(trace[trace.length - 1])
+        continue
+      }
       if (opts.snapshots && acts > 0 && ctx.reps.length < nClients + 2 && snaps.chance(0.03)) {
         const who = ctx.reps.length
         const ev: Ev = { k: 'snap', who }
@@ -1356,7 +1474,7 @@ export function formatFailure(f: Failure): string {
   for (const a of f.also) lines.push(`  also: ${a}`)
   lines.push(`  trace (${f.events.length} events):`, ...f.trace.map((l) => '    ' + l))
   if (process.env.FUZZ_HUBLOG && f.hubLog.length) lines.push('  hub log:', ...f.hubLog.map((l) => '    ' + l))
-  const snaps = f.events.some((e) => e.k === 'snap') ? 'FUZZ_SNAPS=1 ' : ''
+  const snaps = (f.events.some((e) => e.k === 'snap') ? 'FUZZ_SNAPS=1 ' : '') + (f.events.some((e) => e.k === 'save') ? 'FUZZ_SAVES=1 ' : '')
   lines.push(f.format === 'docx' ? `  rerun: ${snaps}FUZZ_SEED=${f.seed} bun test test/collab-fuzz-docx.test.ts` : `  rerun: ${snaps}FUZZ_FORMAT=${f.format} FUZZ_SEED=${f.seed} bun test test/collab-fuzz-xlsx-pptx.test.ts`)
   return lines.join('\n')
 }
@@ -1369,3 +1487,7 @@ export function parseKnown(v: string | undefined): boolean | KnownBug[] {
 }
 
 export const formats: Format[] = ['xlsx', 'pptx']
+
+/** the document a format's runs start from, and what makes a client that opened it ready (for scripted scenarios on the same files) */
+export const baseOf = (f: Format) => drivers[f]!.base()
+export const prepareOf = (f: Format, client: DocumentClient) => drivers[f]!.prepare(client)

@@ -1,17 +1,16 @@
 /**
  * Worker side of PPTX collaboration: each operation is recorded as what it changed on its slide (the shapes it touched,
- * their order, the background, the run maps of the texts), for an exact rollback (rebase) and for shared undo.
+ * their order, the background), for an exact rollback (rebase) and for shared undo. What this copy says of the runs of
+ * a text (its templates, its run maps) is its own, made again from the slide when an operation changed the text.
  */
 import { addImagePart, idOf, shapeOps, slideImageRel, slideOp, spTreeOf } from '../core/pptx/edit'
 import type { PptxPresentation } from '../core/pptx/parser'
 import type { PresentationMeta, ShapeOp, SlideModel, SlideOp } from '../core/pptx/types'
 import { relOfType } from '../core/opc'
-import { COMMENT_EXT_RE, isCommentRel } from '../core/pptx/comments'
+import { isCommentRel, unlinkedSlide } from '../core/pptx/comments'
 import { crc32 } from '../core/zipwrite'
 import { isNode, kidOf, local, parseRaw, rootEl, serialize, type RChild, type RNode } from '../core/raw'
-import type { POp } from './pptx-ops'
-
-type Gen = [string, unknown][]
+import type { POp, PRec } from './pptx-ops'
 
 /** a slide taken apart into what operations change one by one */
 interface Frame {
@@ -21,11 +20,6 @@ interface Frame {
   order: string[]
   /** `p:bg` as XML (null: the slide has none) */
   bg: string | null
-}
-
-interface Capture {
-  frame: Frame
-  gen: Gen
 }
 
 interface Pair<T> {
@@ -46,8 +40,6 @@ interface Rec {
   /** the drawing order, when the operation changed it (an insert, a delete, a reorder) */
   order?: Pair<string[]>
   bg?: Pair<string | null>
-  /** the run maps of the texts it edited; `top`: the shape they belong to (they follow what happens to its XML) */
-  gen: Map<string, Pair<unknown> & { top?: string }>
 }
 
 export interface PptxCollabResult {
@@ -58,7 +50,52 @@ export interface PptxCollabResult {
   meta?: PresentationMeta
   /** image relationship id (image ops) */
   rid?: string
+  /** the part that holds the image (image ops) */
+  media?: string
 }
+
+/** what `apply` hands back for the operation that is shared: what it did here, as content (see `POp`) */
+export interface PCarried {
+  /** a text edit: the paragraphs it wrote */
+  xml?: string[]
+  /** an operation taken back or made again: what that operation changed */
+  rec?: PRec
+}
+
+const str = (x: unknown): x is string => typeof x === 'string'
+const strs = (x: unknown): x is string[] => Array.isArray(x) && x.every(str)
+/** one element as XML, or none (null): what a record says a shape or a background was */
+const strOrNull = (x: unknown): x is string | null => {
+  if (x === null) return true
+  if (typeof x !== 'string') return false
+  const nodes = parseRaw(x).filter((n) => isNode(n) || n.trim())
+  return nodes.length === 1 && isNode(nodes[0])
+}
+
+/** what one operation changed, as an operation carries it; undefined when `x` (it comes from the room) is not that */
+function recOf(x: PRec, id: number, op: string): Rec | undefined {
+  if (!x || typeof x !== 'object' || !str(x.path) || !Array.isArray(x.shapes)) return undefined
+  const shapes = new Map<string, Pair<string | null>>()
+  for (const s of x.shapes) {
+    if (!Array.isArray(s) || !str(s[0]) || !strOrNull(s[1]) || !strOrNull(s[2])) return undefined
+    shapes.set(s[0], { before: s[1], after: s[2] })
+  }
+  const rec: Rec = { id, path: x.path, op, shapes }
+  if (x.order) {
+    if (!strs(x.order.before) || !strs(x.order.after)) return undefined
+    rec.order = { before: x.order.before, after: x.order.after }
+  }
+  if (x.bg) {
+    if (!strOrNull(x.bg.before) || !strOrNull(x.bg.after)) return undefined
+    rec.bg = { before: x.bg.before, after: x.bg.after }
+  }
+  return rec
+}
+
+const wireOf = (r: Rec): PRec => ({ path: r.path, shapes: [...r.shapes].map(([k, s]) => [k, s.before, s.after]), ...(r.order ? { order: r.order } : {}), ...(r.bg ? { bg: r.bg } : {}) })
+
+/** an image part of the presentation, as an operation may name one (and nothing else of the package) */
+const MEDIA_RE = /^ppt\/media\/[^/]+$/
 
 /**
  * Records kept per site (the author of an operation, from its id): what a participant can still take back is bounded
@@ -98,21 +135,15 @@ function frameOf(xml: string): Frame {
 const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i])
 
 /** `Rec` of what changed from `a` to `b` (the slide) */
-function diffFrames(a: Capture, b: Capture, base: Pick<Rec, 'id' | 'path' | 'op'>): Rec {
-  const rec: Rec = { ...base, shapes: new Map(), gen: new Map() }
-  for (const k of new Set([...a.frame.shapes.keys(), ...b.frame.shapes.keys()])) {
-    const x = a.frame.shapes.get(k) ?? null
-    const y = b.frame.shapes.get(k) ?? null
+function diffFrames(a: Frame, b: Frame, base: Pick<Rec, 'id' | 'path' | 'op'>): Rec {
+  const rec: Rec = { ...base, shapes: new Map() }
+  for (const k of new Set([...a.shapes.keys(), ...b.shapes.keys()])) {
+    const x = a.shapes.get(k) ?? null
+    const y = b.shapes.get(k) ?? null
     if (x !== y) rec.shapes.set(k, { before: x, after: y })
   }
-  if (!sameList(a.frame.order, b.frame.order)) rec.order = { before: a.frame.order, after: b.frame.order }
-  if (a.frame.bg !== b.frame.bg) rec.bg = { before: a.frame.bg, after: b.frame.bg }
-  const ga = new Map(a.gen)
-  const gb = new Map(b.gen)
-  const top = rec.shapes.size === 1 ? [...rec.shapes.keys()][0] : undefined
-  for (const k of new Set([...ga.keys(), ...gb.keys()])) {
-    if (JSON.stringify(ga.get(k)) !== JSON.stringify(gb.get(k))) rec.gen.set(k, { before: ga.get(k), after: gb.get(k), top })
-  }
+  if (!sameList(a.order, b.order)) rec.order = { before: a.order, after: b.order }
+  if (a.bg !== b.bg) rec.bg = { before: a.bg, after: b.bg }
   return rec
 }
 
@@ -134,7 +165,7 @@ export class PptxCollabWorker {
     private maxRecs = MAX_RECS,
   ) {}
 
-  /** text templates of every slide, taken in the shared state (before any op / right after slide-list changes) */
+  /** text templates of every slide, taken before any op (and right after slide-list changes): what the model's run references point into, in this copy */
   private async originals() {
     for (const s of this.pres.meta.slides) await this.pres.keepOriginal(s.path)
   }
@@ -145,12 +176,8 @@ export class PptxCollabWorker {
     return this.pres.meta.slides.findIndex((s) => s.path === path)
   }
 
-  private get genMaps(): Map<string, unknown> {
-    return (this.pres as unknown as { genMaps: Map<string, unknown> }).genMaps
-  }
-
-  private async capture(path: string): Promise<Capture> {
-    return { frame: frameOf(await this.pres.pkg.text(path)), gen: [...this.genMaps].filter(([k]) => k.startsWith(path + '#')) }
+  private async capture(path: string): Promise<Frame> {
+    return frameOf(await this.pres.pkg.text(path))
   }
 
   /**
@@ -247,12 +274,8 @@ export class PptxCollabWorker {
       }
     }
     pres.pkg.setPart(rec.path, serialize(nodes))
-    for (const [k, g] of rec.gen) {
-      const apply = g.top !== undefined ? done.has(g.top) : JSON.stringify(this.genMaps.get(k)) === JSON.stringify(g[from])
-      if (!apply) continue
-      if (g[to] === undefined) this.genMaps.delete(k)
-      else this.genMaps.set(k, g[to])
-    }
+    // the texts of the shapes put back are what they were: what this copy says of their runs is made again from them
+    if (done.size) await pres.syncText(rec.path, new Set([...done].map((k) => Number(k.split('~')[0]))))
     pres.touched = true
   }
 
@@ -290,7 +313,7 @@ export class PptxCollabWorker {
     return i < 0 ? {} : { slide: i, model: await this.pres.slide(i) }
   }
 
-  async apply(op: POp): Promise<{ res: PptxCollabResult; rec: number | null }> {
+  async apply(op: POp): Promise<{ res: PptxCollabResult; rec: number | null; carried?: PCarried }> {
     const pres = this.pres
     await (this.ready ??= this.originals())
     if (op.t === 'image') {
@@ -301,7 +324,7 @@ export class PptxCollabWorker {
         media = await addImagePart(pres, op.bytes, op.ext)
         this.images.set(op.key, media)
       }
-      return { res: { rid: await slideImageRel(pres, op.slide, media) }, rec: null }
+      return { res: { rid: await slideImageRel(pres, op.slide, media), media }, rec: null }
     }
     if (op.t === 'slides') {
       const o = op.op
@@ -330,8 +353,16 @@ export class PptxCollabWorker {
     if (op.t === 'comment') return { res: {}, rec: null }
     let path: string
     let target: Rec | undefined
+    let carried: PCarried | undefined
     if (op.t === 'revert') {
-      target = this.find(op.target)
+      // What the operation changed comes with this one: a copy that joined after it (from a snapshot) holds no record
+      // of it. The copy that takes it back says it, from its own record; an operation from before that names one only.
+      if (op.rec === undefined) {
+        const own = this.find(op.target)
+        if (own) carried = { rec: wireOf(own) }
+      }
+      const said = op.rec ?? carried?.rec
+      target = said ? recOf(said, 0, op.target) : undefined
       if (!target) return { res: {}, rec: null }
       path = target.path
     } else path = op.slide
@@ -339,10 +370,16 @@ export class PptxCollabWorker {
     if (i < 0) return { res: {}, rec: null }
     const before = await this.capture(path)
     if (op.t === 'text') {
+      // (an edit that did nothing where it was made)
+      if (op.xml && !op.xml.length) return { res: {}, rec: null }
       try {
-        await pres.setText(i, op.sid, op.paras, op.cell)
+        // The paragraphs are made once, by the copy that edits (from its templates, which are its own), and written
+        // as they are by every copy, this one too.
+        const made = op.xml ? undefined : await pres.textXml(i, op.sid, op.paras ?? [], op.cell)
+        if (made) carried = { xml: made.xml }
+        await pres.setTextXml(i, op.sid, op.xml ?? made!.xml, op.cell, made?.map)
       } catch {
-        // shape deleted by a collaborator: skipped everywhere alike
+        // shape deleted by a collaborator (or paragraphs that are none): skipped everywhere alike
         return { res: {}, rec: null }
       }
     } else if (op.t === 'shapes') {
@@ -352,8 +389,9 @@ export class PptxCollabWorker {
           ops.push(o as ShapeOp)
           continue
         }
-        const { key, ...rest } = o
-        const media = this.images.get(key)
+        const { key, media: named, ...rest } = o
+        // (the part the image is in: known here by its key, or named by the operation for a copy that joined since)
+        const media = this.images.get(key) ?? (named && MEDIA_RE.test(named) ? named : undefined)
         ops.push({ ...rest, rid: media && pres.pkg.has(media) ? await slideImageRel(pres, path, media) : undefined } as ShapeOp)
       }
       await shapeOps(pres, i, ops)
@@ -363,7 +401,7 @@ export class PptxCollabWorker {
     pres.redoStack = []
     const rec = diffFrames(before, await this.capture(path), { id: ++this.seq, path, op: op.id })
     this.add(rec)
-    return { res: await this.model(path), rec: rec.id }
+    return { res: await this.model(path), rec: rec.id, ...(carried ? { carried } : {}) }
   }
 
   /** exactly undoes an applied operation (rebase) */
@@ -411,8 +449,8 @@ const REL_ATTR = /(\s[\w-]+:(?:embed|link|id|pict|dm|lo|qs|cs))="([^"]*)"/g
  * Covers the slide list (order, paths, hidden), each slide's XML, its notes, and the comments. What is legitimately
  * different between replicas is left out or normalized: relationship ids (an image added on each replica gets the next
  * free one there) are replaced by what they point to (a part: the CRC of its bytes; an external link: its address),
- * the comments' extension of a slide (written when the file is saved), threads on slides that are gone and replies
- * whose thread is gone (never written, never shown).
+ * the comments' extension of a slide (written when the file is saved), threads on slides that are gone or on none and
+ * replies whose thread is gone (never written, never shown), the people a comment mentions (found again in its text).
  */
 export async function pptxDigest(pres: PptxPresentation): Promise<string> {
   const fp = new Fingerprint()
@@ -431,7 +469,7 @@ export async function pptxDigest(pres: PptxPresentation): Promise<string> {
       }
       what.set(r.id, `${r.type.slice(r.type.lastIndexOf('/') + 1)}=${r.external ? 'ext:' : ''}${to}`)
     }
-    const xml = (await pkg.text(s.path)).replace(COMMENT_EXT_RE, '').replace(REL_ATTR, (m, a, v) => (what.has(v) ? `${a}="@${what.get(v)}"` : m))
+    const xml = unlinkedSlide(await pkg.text(s.path)).replace(REL_ATTR, (m, a, v) => (what.has(v) ? `${a}="@${what.get(v)}"` : m))
     fp.field(`slide ${s.path}`, xml)
     fp.field('rels', [...what.values()].sort().join('|'))
     const notes = relOfType(rels, 'notesSlide')
@@ -439,13 +477,11 @@ export async function pptxDigest(pres: PptxPresentation): Promise<string> {
   }
   const slides = new Set(pres.meta.slides.map((s) => s.path))
   const all = pres.comments.list()
-  const roots = new Set(all.filter((c) => !c.parent).map((c) => c.id))
+  const roots = new Set(all.filter((c) => !c.parent && !!c.at && 'slide' in c.at && slides.has(c.at.slide)).map((c) => c.id))
+  // (the people a comment mentions are not in the file: they are found again in its text, among the authors)
   const shown = all
-    .filter((c) => (c.parent ? roots.has(c.parent) : !c.at || !('slide' in c.at) || slides.has(c.at.slide)))
+    .filter((c) => (c.parent ? roots.has(c.parent) : !!c.at && 'slide' in c.at && slides.has(c.at.slide)))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  fp.field(
-    'comments',
-    JSON.stringify(shown.map((c) => [c.id, c.parent ?? null, c.author.name, c.author.id ?? null, c.author.initials ?? null, c.time, c.text, c.done ?? false, c.at ?? null, (c.mentions ?? []).map((m) => [m.name, m.id ?? null])])),
-  )
+  fp.field('comments', JSON.stringify(shown.map((c) => [c.id, c.parent ?? null, c.author.name, c.author.id ?? null, c.author.initials ?? null, c.time, c.text, c.done ?? false, c.at ?? null])))
   return fp.hex
 }

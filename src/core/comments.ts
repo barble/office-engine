@@ -22,7 +22,10 @@ export type CommentMention = CommentUser
 export type CommentAnchor = { sheet: string; r: number; c: number } | { slide: string; x: number; y: number }
 
 export interface DocComment {
-  /** durable id: the same after saving and reopening (DOCX durableId, XLSX / PPTX GUID) */
+  /**
+   * durable id: the same after saving and reopening (DOCX durableId, XLSX / PPTX GUID). A workbook comment set under an
+   * id that is no GUID is kept under the GUID made from it (and still answers to the id it was given, `CommentStore.key`)
+   */
   id: string
   /** id of the thread's root comment, for replies */
   parent?: string
@@ -183,6 +186,27 @@ export function checkedComment(c: unknown): DocComment | null {
   return out
 }
 
+/**
+ * `s` as an XML file gives it back: without the characters XML 1.0 has no place for (they are left out when it is
+ * written, see `escText`), a half of a surrogate pair that stands alone as U+FFFD (what encoding it to UTF-8 makes of
+ * it). What a store keeps of a comment is written this way, so that the file says what the store holds.
+ */
+export function fileText(s: string): string {
+  let out = ''
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    if (c < 0x20 ? c !== 0x09 && c !== 0x0a && c !== 0x0d : c === 0xfffe || c === 0xffff) continue
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const d = s.charCodeAt(i + 1)
+      if (d >= 0xdc00 && d <= 0xdfff) {
+        out += s[i] + s[i + 1]
+        i++
+      } else out += '\ufffd'
+    } else out += c >= 0xdc00 && c <= 0xdfff ? '\ufffd' : s[i]
+  }
+  return out
+}
+
 /** ISO time without milliseconds (what Office writes) */
 export const nowIso = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
 
@@ -220,6 +244,37 @@ export class CommentStore<Orig = unknown> {
     return prev
   }
 
+  /** the id comment `id` is kept under: the one the file gives it back with (a format that writes another makes it here) */
+  key(id: string): string {
+    return id
+  }
+
+  /**
+   * `c` as the file gives it back once saved and read again (a time to the second, a place on the grid the file
+   * counts in, the author as the file can name one…): what the store keeps. A copy that opens a saved file then holds
+   * what a copy that was there holds, and their fingerprints agree.
+   */
+  protected canon(c: DocComment): DocComment {
+    return c
+  }
+
+  /**
+   * Sets (null: deletes) comment `id` as someone asks for it (an editor, a collaborator): kept as the file would give
+   * it back (`key`, `canon`), within what the format allows (`place`). Returns what it was.
+   */
+  put(id: string, c: DocComment | null): DocComment | null {
+    const k = this.key(id)
+    const next = c ? this.place(this.canon({ ...c, id: k })) : null
+    // (what the format has no place for: nothing changes)
+    if (next === undefined) return this.map.get(k) ?? null
+    return this.set(k, next)
+  }
+
+  /** `c` where the format has a place for it (itself; another comment made of it; undefined: nowhere) */
+  protected place(c: DocComment): DocComment | undefined {
+    return c
+  }
+
   /** whether `c` is the comment as read (not changed since) */
   pristine(id: string): boolean {
     return !this.touched.has(id) && this.orig.has(id)
@@ -229,10 +284,19 @@ export class CommentStore<Orig = unknown> {
   private ranks?: Map<string, number>
 
   /**
+   * Whether the comments read from the file come first, in its order (`threads`). A format whose copies do not all
+   * open the same file (XLSX, PPTX: a copy that joins a room opens a snapshot of it, where the comments made since the
+   * upload are comments of the file) says no: what is "of the file" differs between them, and the order is that of
+   * the comments themselves, by time then id.
+   */
+  protected ranked = true
+
+  /**
    * The thread roots, and the replies of each root that is there, in one order whatever the order of the edits that
    * made them (see `threadsOf`): what a format writes from it is the same on every replica.
    */
   threads(): CommentThread[] {
+    if (!this.ranked) return threadsOf(this.map.values(), () => 0)
     if (this.ranks?.size !== this.orig.size) this.ranks = new Map([...this.orig.keys()].map((k, i) => [k, i]))
     const ranks = this.ranks
     return threadsOf(this.map.values(), (id) => ranks.get(id) ?? Infinity)

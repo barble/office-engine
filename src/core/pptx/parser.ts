@@ -1,6 +1,6 @@
 import { colorOf, officeHex, type ColorCtx } from '../color'
 import type { DocComment } from '../comments'
-import { readPptxComments, PptxComments, writePptxComments } from './comments'
+import { readPptxComments, PptxComments, staleAnchors, writePptxComments } from './comments'
 import { cssFont } from '../fonts'
 import { OpcPackage, relOfType, relsOfType, type Rels } from '../opc'
 import { parseTheme, type Theme } from '../theme'
@@ -65,6 +65,27 @@ function findCell(nodes: RChild[], sid: number, cell: [number, number]): RNode |
 
 /** key of a text target (a shape, or a table cell of a graphic frame) */
 const tkey = (path: string, sid: number, cell?: [number, number]) => `${path}#${sid}${cell ? `:${cell[0]}.${cell[1]}` : ''}`
+
+/** the children of a paragraph that hold text or stand in it: runs, line breaks, fields */
+const runsOf = (para: RNode | undefined) => kidsOf(para).filter((c) => ['r', 'br', 'fld'].includes(local(c.q)))
+
+/** an element as its XML (none: the empty string): two that say the same are the same string */
+const sigOf = (n: RNode | undefined) => (n ? serialize(n) : '')
+
+/** what tells a run from another for a text edit to build on: its properties (a field: all of it) */
+const runSig = (c: RNode) => (local(c.q) === 'fld' ? `F${serialize(c)}` : `R${sigOf(kidOf(c, 'rPr'))}`)
+
+/** the run properties of a run that has none of its own, in a paragraph that ends with `end` (prefix `A`) */
+const endRPr = (end: RNode | undefined, A: string): RNode => (end ? { ...clone(end), q: A + 'rPr' } : el(A + 'rPr', { lang: 'en-US', dirty: '0' }))
+
+/** a paragraph given as XML (by a collaborator): one `a:p` holding properties, runs, line breaks and fields, and nothing else */
+function paraNode(xml: string): RNode {
+  const nodes = parseRaw(xml).filter((n) => isNode(n) || n.trim())
+  const n = nodes[0]
+  if (nodes.length !== 1 || !isNode(n) || local(n.q) !== 'p') throw new Error('Not a paragraph')
+  for (const c of n.c) if (!isNode(c) ? c.trim() : !['pPr', 'r', 'br', 'fld', 'endParaRPr'].includes(local(c.q))) throw new Error('Not a paragraph')
+  return n
+}
 
 function applyPRunSet(rPr: RNode, set: PRunSet, A: string) {
   if (set.sz !== undefined) setAttr(rPr, 'sz', String(Math.round(set.sz * 100)))
@@ -515,13 +536,28 @@ export class PptxPresentation {
   redoStack: UndoEntry[] = []
   private originals = new Map<string, string>()
   private lateShapes = new Map<string, string>()
+  /** the paragraphs a kept template (`lateShapes`) had before any were added to it (see `intern`) */
+  private tplBase = new Map<string, number>()
 
   /**
    * Takes the slide XML that text edits use as template (their run references point into it).
-   * Done lazily on the first text edit; collaboration takes it up front so every client uses the same.
+   * Done lazily on the first text edit; collaboration takes it up front. The templates are this copy's own: what an
+   * edit shares is the paragraphs it gives (`textXml`), which every copy writes whatever its templates are.
    */
   async keepOriginal(path: string) {
     if (!this.originals.has(path)) this.originals.set(path, await this.pkg.text(path))
+  }
+
+  /**
+   * Forgets what was kept of the texts of slides that are gone (their templates, their run maps): a slide added later
+   * may take the part name of one that was deleted, and its texts are not those.
+   */
+  pruneText() {
+    const there = new Set(this.meta.slides.map((s) => s.path))
+    for (const p of [...this.originals.keys()]) if (!there.has(p)) this.originals.delete(p)
+    for (const m of [this.lateShapes, this.tplBase, this.genMaps] as Map<string, unknown>[]) {
+      for (const k of [...m.keys()]) if (!there.has(k.slice(0, k.lastIndexOf('#')))) m.delete(k)
+    }
   }
 
   genMap(path: string, sid: number, cell?: [number, number]): GenPara[] | undefined {
@@ -543,44 +579,32 @@ export class PptxPresentation {
     return this.genMaps.size > 0 || this.touched || this.comments.dirty
   }
 
-  /** Rewrites the paragraphs of shape `sid` on slide `index` and returns the re-rendered slide. */
   /**
-   * `step`: the edit begins a step of its own for undo (the text was just entered). Without it, typing that goes on in
-   * the text the last edit was of is one step with it.
+   * The template of text `key` (a shape, or a table cell): what the run references of an edit point into. The shape
+   * as the slide had it when its first edit came (`originals`), or a copy kept by key: a shape added after that is its
+   * own template, and so is a template that was given paragraphs of its own (see `intern`).
    */
-  async setText(index: number, sid: number, paras: PParaSpec[], cell?: [number, number], step = false): Promise<SlideModel> {
-    const info = this.meta.slides[index]
-    if (!info) throw new Error(`No slide #${index}`)
-    const p = info.path
-    await this.keepOriginal(p)
-    const before = await this.pkg.text(p)
-    const genBefore = this.genSnap(p)
-    const curNodes = parseRaw(before)
-    // a table cell (`a:tc`) holds its text like a shape (`p:sp`) does: an `txBody` of `a:p`
-    const find = (nodes: RChild[]) => (cell ? findCell(nodes, sid, cell) : findShape(nodes, sid))
-    const shape = find(curNodes)
-    // a shape added after the slide's original was taken is its own template
-    const key = tkey(p, sid, cell)
-    if (shape && !this.lateShapes.has(key) && !find(parseRaw(this.originals.get(p)!))) this.lateShapes.set(key, serialize([shape]))
-    const late = this.lateShapes.get(key)
-    const origShape = late ? (parseRaw(late)[0] as RNode) : find(parseRaw(this.originals.get(p)!))
-    if (!shape || !origShape) throw new Error(cell ? `Cell ${cell} of table ${sid} not found` : `Shape ${sid} not found`)
-    let txBody = kidOf(shape, 'txBody')
-    const origBody = kidOf(origShape, 'txBody')
+  private template(p: string, sid: number, cell?: [number, number]): RNode | undefined {
+    const late = this.lateShapes.get(tkey(p, sid, cell))
+    if (late) return parseRaw(late)[0] as RNode
+    const nodes = parseRaw(this.originals.get(p)!)
+    return cell ? findCell(nodes, sid, cell) : findShape(nodes, sid)
+  }
+
+  /**
+   * The paragraphs `paras` say, built from the template `orig` of text `key`: the properties of a paragraph are those
+   * of the template paragraph `k` (left out: the last one the template had first), those of a run are those of the
+   * template run `src`, with what the edit sets on top. `map`: the reference each paragraph and run was built from.
+   */
+  private buildParas(key: string, orig: RNode, paras: PParaSpec[]): { nodes: RNode[]; map: GenPara[] } {
+    const origBody = kidOf(orig, 'txBody')
     const origParas = kidsOf(origBody, 'p')
-    const P = prefixOf(shape.q)
     const A = prefixOf((kidOf(origBody, 'bodyPr') ?? origParas[0])?.q ?? 'a:x') || 'a:'
-    if (!txBody) {
-      txBody = el((cell ? A : P) + 'txBody', {}, [el(A + 'bodyPr'), el(A + 'lstStyle')])
-      // in a cell the text body comes before the cell properties
-      if (cell) shape.c.unshift(txBody)
-      else shape.c.push(txBody)
-      shape.self = false
-    }
-    const origRuns = origParas.map((op) => kidsOf(op).filter((c) => ['r', 'br', 'fld'].includes(local(c.q))))
+    const last = origParas[(this.tplBase.get(key) ?? origParas.length) - 1]
+    const origRuns = origParas.map(runsOf)
     const map: GenPara[] = []
-    const out: RNode[] = paras.map((spec) => {
-      const tpl = spec.k !== undefined ? origParas[spec.k] : origParas[origParas.length - 1]
+    const nodes: RNode[] = paras.map((spec) => {
+      const tpl = spec.k !== undefined ? origParas[spec.k] : last
       const node = el(A + 'p')
       const tplPPr = kidOf(tpl, 'pPr')
       const wants = spec.algn || spec.lvl !== undefined || spec.bullet || spec.lnPct
@@ -591,8 +615,7 @@ export class PptxPresentation {
       const gp: GenPara = { k: spec.k, runs: [] }
       const baseRPr = (src?: [number, number]) => {
         const r = src ? origRuns[src[0]]?.[src[1]] : undefined
-        const rp: RNode | undefined = kidOf(r, 'rPr') ?? (end ? { ...clone(end), q: A + 'rPr' } : undefined)
-        return rp ? clone(rp) : el(A + 'rPr', { lang: 'en-US', dirty: '0' })
+        return clone(kidOf(r, 'rPr') ?? endRPr(end, A))
       }
       for (const run of spec.runs) {
         if (run.fld && run.src) {
@@ -622,12 +645,139 @@ export class PptxPresentation {
       map.push(gp)
       return node
     })
+    return { nodes, map }
+  }
+
+  /**
+   * The run map of text `key` as its paragraphs are now (`shape`: the shape or cell in the slide): for each
+   * paragraph the template paragraph that has its properties, for each run the template run that has its
+   * properties. An edit made from the model (`k`, `src`) then builds on the text as it is: a word made bold stays
+   * bold when the text is typed in again. What the template does not hold (a run that was given a format, a
+   * paragraph a collaborator wrote) is added to it, in paragraphs after its own: a template only grows, so a reference
+   * taken from an older model keeps its meaning. `hint`: the references the paragraphs were built from, kept where
+   * they still say what the text has. Returns whether the map is the one a text has without any (each run its own).
+   */
+  private intern(p: string, sid: number, cell: [number, number] | undefined, shape: RNode, hint?: GenPara[]): boolean {
+    const key = tkey(p, sid, cell)
+    const tpl = this.template(p, sid, cell)
+    const cur = kidsOf(kidOf(shape, 'txBody'), 'p')
+    if (!tpl) {
+      // (a shape the slide did not have when its template was taken: it is its own, as it is now)
+      this.lateShapes.set(key, serialize([shape]))
+      this.tplBase.set(key, cur.length)
+      this.genMaps.delete(key)
+      return true
+    }
+    let body = kidOf(tpl, 'txBody')
+    const tplParas = kidsOf(body, 'p')
+    const A = prefixOf((kidOf(body, 'bodyPr') ?? tplParas[0] ?? cur[0])?.q ?? 'a:x') || 'a:'
+    const tplRuns = tplParas.map(runsOf)
+    const paraSig = (n: RNode) => `${sigOf(kidOf(n, 'pPr'))}\u0000${sigOf(kidOf(n, 'endParaRPr'))}`
+    const byPara = new Map<string, number>()
+    tplParas.forEach((n, i) => byPara.has(paraSig(n)) || byPara.set(paraSig(n), i))
+    const byRun = new Map<string, [number, number]>()
+    tplRuns.forEach((rs, i) => rs.forEach((c, j) => byRun.has(runSig(c)) || byRun.set(runSig(c), [i, j])))
+    const holds = (src: [number, number] | undefined, sig: string) => !!src && !!tplRuns[src[0]]?.[src[1]] && runSig(tplRuns[src[0]][src[1]]) === sig
+    const added: RNode[] = []
+    const map: GenPara[] = cur.map((para, pi) => {
+      const ps = paraSig(para)
+      const hk = hint?.[pi]?.k
+      let k = hk !== undefined && tplParas[hk] && paraSig(tplParas[hk]) === ps ? hk : tplParas[pi] && paraSig(tplParas[pi]) === ps ? pi : byPara.get(ps)
+      // what this paragraph has that the template lacks: one paragraph more in the template, with its properties
+      let more: RNode | undefined
+      const grow = () => {
+        if (!more) {
+          const pPr = kidOf(para, 'pPr')
+          const end = kidOf(para, 'endParaRPr')
+          more = { q: para.q, a: para.a, self: false, c: [...(pPr ? [clone(pPr)] : []), ...(end ? [clone(end)] : [])] }
+          added.push(more)
+        }
+        return tplParas.length + added.indexOf(more)
+      }
+      if (k === undefined) {
+        k = grow()
+        byPara.set(ps, k)
+      }
+      const fromEnd = sigOf(endRPr(kidOf(para, 'endParaRPr'), A))
+      const runs = runsOf(para).map((c, j): [number, number] | undefined => {
+        const sig = runSig(c)
+        const h = hint?.[pi]?.runs[j]
+        if (holds(h, sig)) return h
+        const rPr = local(c.q) !== 'fld' ? kidOf(c, 'rPr') : undefined
+        // a run that says nothing of its own: the one in its place when that one says nothing either, else none
+        if (local(c.q) !== 'fld' && !rPr) return tplRuns[pi]?.[j] && !kidOf(tplRuns[pi][j], 'rPr') && local(tplRuns[pi][j].q) !== 'fld' ? [pi, j] : undefined
+        if (holds([pi, j], sig)) return [pi, j]
+        // a run that says what the end of its paragraph does: no run to build on
+        if (rPr && sigOf(rPr) === fromEnd) return undefined
+        const known = byRun.get(sig)
+        if (known) return known
+        const at = grow()
+        const kept = clone(c)
+        const end = more!.c.length && local((more!.c[more!.c.length - 1] as RNode).q) === 'endParaRPr' ? more!.c.length - 1 : more!.c.length
+        more!.c.splice(end, 0, kept)
+        const src: [number, number] = [at, runsOf(more!).indexOf(kept)]
+        byRun.set(sig, src)
+        return src
+      })
+      return { k, runs }
+    })
+    if (added.length) {
+      if (!this.tplBase.has(key)) this.tplBase.set(key, tplParas.length)
+      if (!body) {
+        const now = kidOf(shape, 'txBody')!
+        body = { q: now.q, a: now.a, self: false, c: [] }
+        if (cell) tpl.c.unshift(body)
+        else tpl.c.push(body)
+        tpl.self = false
+      }
+      body.c.push(...added)
+      body.self = false
+      this.lateShapes.set(key, serialize([tpl]))
+    }
+    this.genMaps.set(key, map)
+    return !added.length && map.every((g, pi) => g.k === pi && g.runs.every((r, j) => r?.[0] === pi && r[1] === j))
+  }
+
+  /**
+   * Writes `nodes` as the paragraphs of the text of shape `sid` (its table cell `cell`) on slide `index`. `map`: the
+   * references they were built from (see `intern`).
+   */
+  private async writeParas(index: number, sid: number, cell: [number, number] | undefined, make: (key: string, orig: RNode) => { nodes: RNode[]; map?: GenPara[] }, step: boolean): Promise<SlideModel> {
+    const info = this.meta.slides[index]
+    if (!info) throw new Error(`No slide #${index}`)
+    const p = info.path
+    await this.keepOriginal(p)
+    const before = await this.pkg.text(p)
+    const genBefore = this.genSnap(p)
+    const curNodes = parseRaw(before)
+    // a table cell (`a:tc`) holds its text like a shape (`p:sp`) does: an `txBody` of `a:p`
+    const shape = cell ? findCell(curNodes, sid, cell) : findShape(curNodes, sid)
+    // a shape added after the slide's original was taken is its own template
+    const key = tkey(p, sid, cell)
+    if (shape && !this.template(p, sid, cell)) {
+      this.lateShapes.set(key, serialize([shape]))
+      this.tplBase.set(key, kidsOf(kidOf(shape, 'txBody'), 'p').length)
+    }
+    const origShape = this.template(p, sid, cell)
+    if (!shape || !origShape) throw new Error(cell ? `Cell ${cell} of table ${sid} not found` : `Shape ${sid} not found`)
+    const { nodes, map } = make(key, origShape)
+    let txBody = kidOf(shape, 'txBody')
+    if (!txBody) {
+      const P = prefixOf(shape.q)
+      const origBody = kidOf(origShape, 'txBody')
+      const A = prefixOf((kidOf(origBody, 'bodyPr') ?? kidsOf(origBody, 'p')[0] ?? nodes[0])?.q ?? 'a:x') || 'a:'
+      txBody = el((cell ? A : P) + 'txBody', {}, [el(A + 'bodyPr'), el(A + 'lstStyle')])
+      // in a cell the text body comes before the cell properties
+      if (cell) shape.c.unshift(txBody)
+      else shape.c.push(txBody)
+      shape.self = false
+    }
     const keep = txBody.c.filter((c) => !(isNode(c) && local(c.q) === 'p'))
-    txBody.c = [...keep, ...out]
+    txBody.c = [...keep, ...nodes]
     txBody.self = false
     const text = serialize(curNodes)
     this.pkg.setPart(p, text)
-    this.genMaps.set(key, map)
+    this.intern(p, sid, cell, shape, map)
     if (text !== before) {
       const top = this.undoStack[this.undoStack.length - 1]
       if (!step && top?.text === key && top.after === before && top.gen) {
@@ -642,8 +792,117 @@ export class PptxPresentation {
     return this.slide(index)
   }
 
+  /**
+   * Rewrites the paragraphs of shape `sid` on slide `index` and returns the re-rendered slide.
+   * `step`: the edit begins a step of its own for undo (the text was just entered). Without it, typing that goes on in
+   * the text the last edit was of is one step with it.
+   */
+  async setText(index: number, sid: number, paras: PParaSpec[], cell?: [number, number], step = false): Promise<SlideModel> {
+    return this.writeParas(index, sid, cell, (key, orig) => this.buildParas(key, orig, paras), step)
+  }
+
+  /**
+   * The paragraphs an edit of a text (`setText`) writes, as XML: what a collaboration shares of it. The references of
+   * `paras` (`k`, `src`) mean something in this copy only (its templates are its own); the paragraphs they give are
+   * what every copy writes (`setTextXml`).
+   */
+  async textXml(index: number, sid: number, paras: PParaSpec[], cell?: [number, number]): Promise<{ xml: string[]; map: GenPara[] }> {
+    const info = this.meta.slides[index]
+    if (!info) throw new Error(`No slide #${index}`)
+    const p = info.path
+    await this.keepOriginal(p)
+    const key = tkey(p, sid, cell)
+    let orig = this.template(p, sid, cell)
+    if (!orig) {
+      const nodes = parseRaw(await this.pkg.text(p))
+      const shape = cell ? findCell(nodes, sid, cell) : findShape(nodes, sid)
+      if (!shape) throw new Error(cell ? `Cell ${cell} of table ${sid} not found` : `Shape ${sid} not found`)
+      this.lateShapes.set(key, serialize([shape]))
+      this.tplBase.set(key, kidsOf(kidOf(shape, 'txBody'), 'p').length)
+      orig = this.template(p, sid, cell)!
+    }
+    const { nodes, map } = this.buildParas(key, orig, paras)
+    return { xml: nodes.map((n) => serialize(n)), map }
+  }
+
+  /**
+   * Writes paragraphs given as XML (see `textXml`) as the text of shape `sid`: nothing of this copy's templates goes
+   * into them, so every copy that holds the shape writes the same. `map`: the references they were built from here,
+   * when they were (the copy that made the edit).
+   */
+  async setTextXml(index: number, sid: number, xml: string[], cell?: [number, number], map?: GenPara[], step = false): Promise<SlideModel> {
+    const nodes = xml.map(paraNode)
+    return this.writeParas(index, sid, cell, () => ({ nodes, map }), step)
+  }
+
+  /**
+   * The run maps of the texts of slide `path` made again from its XML as it is (see `intern`): its shapes were put
+   * back to what they were (an operation taken back), or written by someone else, and what the maps said of their
+   * runs is no longer what the runs are. `tops`: only the texts in the top-level elements with these ids.
+   */
+  async syncText(path: string, tops?: ReadonlySet<number>) {
+    await this.keepOriginal(path)
+    const nodes = parseRaw(await this.pkg.text(path))
+    // (of two shapes with one id the first is the one a text edit finds: its text is the text of that id)
+    const seen = new Set<string>()
+    const sync = (sid: number, cell: [number, number] | undefined, shape: RNode) => {
+      const key = tkey(path, sid, cell)
+      if (seen.has(key)) return
+      seen.add(key)
+      // (a text nothing was ever said of, in a shape that has no template: it is read as it is)
+      if (!this.genMaps.has(key) && !this.template(path, sid, cell)) return
+      if (this.intern(path, sid, cell, shape)) this.genMaps.delete(key)
+    }
+    const idOfEl = (c: RNode) => {
+      for (const k of c.c) {
+        if (!isNode(k) || !/^nv\w+Pr$/.test(local(k.q))) continue
+        const id = getAttr(kidOf(k, 'cNvPr') ?? c, 'id')
+        return id !== undefined ? Number(id) : undefined
+      }
+      return undefined
+    }
+    const visit = (n: RNode) => {
+      walkOoxml(n, (c) => {
+        const l = local(c.q)
+        if (l === 'sp') {
+          const id = idOfEl(c)
+          if (id !== undefined && kidOf(c, 'txBody')) sync(id, undefined, c)
+          return true
+        }
+        if (l === 'graphicFrame') {
+          const id = idOfEl(c)
+          let tbl: RNode | undefined
+          walkOoxml(c, (t) => {
+            if (tbl) return true
+            if (local(t.q) === 'tbl') tbl = t
+            return !!tbl
+          })
+          if (id !== undefined && tbl) kidsOf(tbl, 'tr').forEach((tr, r) => kidsOf(tr, 'tc').forEach((tc, col) => kidOf(tc, 'txBody') && sync(id, [r, col], tc)))
+          return true
+        }
+      })
+    }
+    for (const n of nodes) {
+      if (!isNode(n)) continue
+      if (!tops) {
+        visit(n)
+        continue
+      }
+      // the top-level elements of the shape tree named by `tops`
+      walkOoxml(n, (c) => {
+        if (local(c.q) !== 'spTree') return
+        for (const top of kidsOf(c)) {
+          const id = idOfEl(top)
+          if (id !== undefined && tops.has(id)) visit({ q: 'x', a: '', self: false, c: [top] })
+        }
+        return true
+      })
+    }
+  }
+
   async save(): Promise<Blob> {
-    if (this.comments.dirty) await writePptxComments(this.pkg, this.mainPath, this.comments, this.meta.slides)
+    // (also when a shape a thread was anchored to moved from under it: the file would give the thread back elsewhere)
+    if (this.comments.dirty || (await staleAnchors(this.pkg, this.comments, this.meta.slides))) await writePptxComments(this.pkg, this.mainPath, this.comments, this.meta.slides)
     return this.pkg.save(PPTX_MIME)
   }
 }

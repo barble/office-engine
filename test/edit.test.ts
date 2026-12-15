@@ -163,9 +163,11 @@ describe('pptx write-back', () => {
     ]])
     const again = res.els.find((e: any) => e.sid === shape.sid)
     expect(again.text.paras.length).toBe(2)
-    expect(again.text.paras[0].runs[0].src).toEqual(r0.src)
-    // second edit on top of the first keeps referring to the original XML
-    await engine.call('pptx.setText', [2, shape.sid, [{ k: 0, algn: 'center', runs: [{ text: 'Rounded corner!', src: again.text.paras[0].runs[0].src, set: { b: true, color: '#ffff00' } }] }]])
+    // a second edit, made from the model as it is now (as a view that opens the text again makes it: the paragraph and
+    // the run it names, and nothing set), builds on the text as the first one left it
+    const [p0] = again.text.paras
+    expect(p0.runs[0].b).toBe(true)
+    await engine.call('pptx.setText', [2, shape.sid, [{ k: p0.k, runs: [{ text: 'Rounded corner!', src: p0.runs[0].src }] }]])
     const saved = (await engine.call('save', [])) as Blob
     const re = new Engine(() => {})
     await re.open(saved, {})
@@ -178,6 +180,50 @@ describe('pptx write-back', () => {
     // other slides untouched
     const s0: any = await re.call('pptx.slide', [0])
     expect(s0.els.some((e: any) => e.text?.paras[0]?.runs[0]?.text === 'office-engine')).toBe(true)
+  })
+})
+
+describe('pptx: a shape inserted on a slide left without one', () => {
+  test('is written in the namespace the slide gives DrawingML, not in that of the first element that looks like it', async () => {
+    // a slide with an extension list, as PowerPoint writes them (here: the one that points at the slide's comments)
+    const first = new Engine(() => {})
+    const info: any = await first.open(new Blob([await Bun.file(S('sample.pptx')).arrayBuffer()]), {})
+    const cm = '{12121212-1212-4212-8212-121212121212}'
+    await first.call('comments.set', [cm, { id: cm, author: { name: 'Ann' }, time: '2026-11-07T09:00:00Z', text: 'x', at: { slide: info.pptx.slides[1].path, x: 10, y: 10 } }])
+    const engine = new Engine(() => {})
+    await engine.open((await first.call('save', [])) as Blob, {})
+    const before: any = await engine.call('pptx.slide', [1])
+    await engine.call('pptx.shapes', [1, before.els.filter((e: any) => e.top !== undefined).map((e: any) => ({ op: 'delete', top: e.top }))])
+    await engine.call('pptx.shapes', [1, [{ op: 'insert', kind: 'rect', box: { x: 40, y: 40, w: 100, h: 40 }, text: 'alone' }]])
+    const zip = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+    const xml = await zip.text('ppt/slides/slide2.xml')
+    expect(xml).toContain('<a:xfrm><a:off x="381000" y="381000"/>')
+    expect(xml).not.toContain('<p:xfrm>')
+    expect(xml).not.toContain('<p:off')
+  })
+})
+
+describe('pptx: a slide added under the part name of one that was deleted', () => {
+  test('has texts of its own: nothing kept of the deleted slide is theirs', async () => {
+    const engine = new Engine(() => {})
+    const info: any = await engine.open(new Blob([await Bun.file(S('sample.pptx')).arrayBuffer()]), {})
+    const last = info.pptx.slides.length - 1
+    const path = info.pptx.slides[last].path
+    const shape = async (i: number) => ((await engine.call('pptx.slide', [i])) as any).els.find((e: any) => e.t === 'shape' && e.sid !== undefined && e.text)
+    const was = await shape(last)
+    // the text of a shape of the last slide, in a format the slide's template does not have
+    const p0 = was.text.paras[0]
+    await engine.call('pptx.setText', [last, was.sid, [{ k: p0.k, runs: [{ text: 'Edited', src: p0.runs[0]?.src, set: { b: true, sz: 60 } }] }]])
+    await engine.call('pptx.slides', [{ op: 'delete', index: last }])
+    const meta: any = await engine.call('pptx.slides', [{ op: 'add', after: last - 1, layout: 'title' }])
+    expect(meta.slides[last].path).toBe(path)
+    const now = await shape(last)
+    expect(now.sid).toBe(was.sid)
+    // read as it is: each paragraph and run is its own, and typing in it builds on the new slide's text
+    expect(now.text.paras.map((p: any) => p.k)).toEqual(now.text.paras.map((_: any, i: number) => i))
+    const res: any = await engine.call('pptx.setText', [last, now.sid, [{ k: 0, runs: [{ text: 'A new title' }] }]])
+    const after = res.els.find((e: any) => e.sid === now.sid).text.paras[0].runs[0]
+    expect([after.text, !!after.b, after.sz === 60]).toEqual(['A new title', false, false])
   })
 })
 
