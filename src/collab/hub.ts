@@ -10,7 +10,7 @@
  * open its file and only replay the batches after it, while the hub drops older batches.
  */
 import { cssColor } from '../core/color'
-import { checkClientMsg, PEER_COLORS, type Batch, type ClientMsg, type Entry, type HubMsg, type PeerInfo, type Snapshot } from './protocol'
+import { checkClientMsg, PEER_COLORS, type Batch, type ClientMsg, type HubMsg, type PeerInfo, type Snapshot } from './protocol'
 
 export interface RoomState {
   id: string
@@ -32,8 +32,8 @@ export interface RoomState {
   nextSite: number
   /** the key given with each site: a client that reconnects with its site and that key has the site again */
   keys: Map<number, string>
-  /** snapshots clients can join from: seq → context */
-  snaps: Map<number, Entry[]>
+  /** snapshots clients can join from, by seq (their context, and what brings the base file to them: see `Snapshot`) */
+  snaps: Map<number, Snapshot>
   /**
    * batches based below this are refused: a client that joins from the latest snapshot holds the batches of its
    * context only, and could not merge one based further back (nor could anyone who replays the log later)
@@ -244,16 +244,17 @@ export class CollabHub {
 
   /**
    * Registers a snapshot of a loaded room (`compact` output, its file stored where clients can open
-   * it): clients may join from it, and batches older than `retain` below it are dropped.
+   * it): clients may join from it (with its `init`, those that opened the base file: see `Snapshot.init`), and
+   * batches older than `retain` below it are dropped.
    * Returns false when the snapshot doesn't fit the room (e.g. it was reset meanwhile).
    */
   snapshot(id: string, snap: Snapshot): boolean {
     const r = this.rooms.get(id)
     if (!r || snap.seq > r.published || snap.seq < r.start) return false
-    r.snaps.set(snap.seq, snap.ctx)
+    r.snaps.set(snap.seq, snap)
     const seqs = [...r.snaps.keys()].sort((a, b) => a - b)
     const newest = seqs[seqs.length - 1]
-    r.floor = Math.max(r.floor, mergeFloor(newest, r.snaps.get(newest)!))
+    r.floor = Math.max(r.floor, mergeFloor(r.snaps.get(newest)!))
     for (const s of seqs.splice(0, Math.max(0, seqs.length - (this.opts.keep ?? 3)))) r.snaps.delete(s)
     const cut = Math.min(seqs[0], seqs[seqs.length - 1] - (this.opts.retain ?? 1000))
     if (cut > r.start) {
@@ -276,6 +277,22 @@ export class CollabHub {
       for (const [s, p] of room.peers) if (s !== except) p.send(m)
     }
     const join = (r: RoomState, msg: Extract<ClientMsg, { t: 'hello' }>) => {
+      let from: number
+      let snap: Snapshot | undefined
+      let reset: boolean
+      if (msg.have !== undefined) {
+        // reconnect: everything after `have` is needed, from the same history (the batch it applied last is ours)
+        from = msg.have
+        reset = from > r.published || from < r.start || !holds(r, from, msg.last)
+      } else {
+        // first join from the original upload (0) or a snapshot
+        from = msg.base ?? 0
+        snap = from === 0 ? undefined : r.snaps.get(from)
+        reset = from > r.published || from < r.start || (from > 0 && !snap)
+        // a snapshot joined by opening the base file: a client that cannot bring that file to it would edit the upload
+        // as if it were the snapshot's document (see `Snapshot.init`)
+        if (!reset && snap?.init && !msg.init) return send({ t: 'error', message: 'This shared document needs a newer version of the editor' })
+      }
       room = r
       // a site again only for the client it was given to: after a restart the hub does not know which client had
       // which site, and two clients with one site would skip each other's batches as their own
@@ -286,24 +303,12 @@ export class CollabHub {
       // a color the client asks for is relayed to every peer, whose views use it as CSS: a color, or one of the palette
       const color = cssColor(msg.user.color) || PEER_COLORS.find((c) => !used.has(c)) || PEER_COLORS[site % PEER_COLORS.length]
       const info: PeerInfo = { ...msg.user, site, color }
-      let from: number
-      let ctx: Entry[] | undefined
-      let reset: boolean
-      if (msg.have !== undefined) {
-        // reconnect: everything after `have` is needed, from the same history (the batch it applied last is ours)
-        from = msg.have
-        reset = from > r.published || from < r.start || !holds(r, from, msg.last)
-      } else {
-        // first join from the original upload (0) or a snapshot
-        from = msg.base ?? 0
-        ctx = from === 0 ? undefined : r.snaps.get(from)
-        reset = from > r.published || from < r.start || (from > 0 && !ctx)
-      }
+      const joined = snap && !reset ? { ctx: snap.ctx, ...(snap.init ? { init: snap.init, ...(snap.origin !== undefined ? { origin: snap.origin } : {}) } : {}) } : {}
       send({
         t: 'welcome', site, key: r.keys.get(site), digest: true, seq: r.published, from, reset,
         log: reset ? [] : r.log.filter((b) => b.seq > from && b.seq <= r.published),
         peers: [...r.peers.values()].map((p) => p.info),
-        ...(ctx && !reset ? { ctx } : {}),
+        ...joined,
       })
       r.peers.set(site, { info, send })
       broadcast({ t: 'join', peer: info }, site)
@@ -401,14 +406,14 @@ function createRoom(id: string, loaded: Loaded): RoomState {
     ids: new Set(log.map((b) => b.id)),
     peers: new Map(),
     keys: new Map(),
-    snaps: new Map(snap ? [[snap.seq, snap.ctx]] : []),
-    floor: snap ? mergeFloor(snap.seq, snap.ctx) : 0,
+    snaps: new Map(snap ? [[snap.seq, snap]] : []),
+    floor: snap ? mergeFloor(snap) : 0,
     digests: new Map(),
   }
 }
 
-/** the oldest base a client that joined from the snapshot `seq` (with context `ctx`) can merge a batch from */
-function mergeFloor(seq: number, ctx: Entry[]): number {
+/** the oldest base a client that joined from the snapshot can merge a batch from */
+function mergeFloor({ seq, ctx }: Snapshot): number {
   if (!seq) return 0
   // (a context that does not reach the snapshot is not one to merge with)
   return ctx.length && ctx[ctx.length - 1].seq === seq ? ctx[0].seq - 1 : seq
@@ -424,7 +429,7 @@ function holds(r: RoomState, have: number, last: string | undefined): boolean {
     const b = r.log[have - r.start - 1]
     return b?.seq === have && b.id === last
   }
-  const e = r.snaps.get(have)?.at(-1)
+  const e = r.snaps.get(have)?.ctx.at(-1)
   return !e || e.seq !== have || e.id === undefined || e.id === last
 }
 

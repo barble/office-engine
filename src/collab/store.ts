@@ -4,11 +4,14 @@
  *   {room}/head.json                          latest snapshot: { epoch, seq, size, name, type, time }
  *   {room}/{epoch}/snap/{seq}.bin             the document at `seq` (seq 0: the uploaded file)
  *   {room}/{epoch}/snap/{seq}.json / .ctx     its metadata / merge context
+ *   {room}/{epoch}/snap/{seq}.init            what brings the upload to it, for a snapshot joined by opening the upload
+ *                                             (a DOCX room's: see `Snapshot.init`)
  *   {room}/{epoch}/ops/{first}-{last}.jsonl   sequenced batches, one segment per flush
  *
  * Saving an edit appends a small segment; the document itself is rewritten only when a snapshot
  * is taken (`compact`). Snapshots and segments together are the version history: any `seq` is
- * a snapshot plus the batches after it. Uploading a new file starts a new epoch.
+ * a snapshot plus the batches after it. Uploading a new file starts a new epoch. The upload is kept
+ * while a snapshot is joined by opening it, `keep` or not.
  */
 import { decode, encode } from './codec'
 import type { RoomLog } from './hub'
@@ -71,7 +74,8 @@ export interface RoomStoreOptions {
   onError?: (error: Error, room: string) => void
 }
 
-type SnapMeta = Version & { sites?: number }
+/** `upload`: the snapshot has a `.init`, and is joined by opening the upload */
+type SnapMeta = Version & { sites?: number; upload?: true }
 
 const pad = (n: number) => String(n).padStart(12, '0')
 const enc = new TextEncoder()
@@ -154,15 +158,31 @@ export class RoomStore {
     return epoch ? this.blobs.get(`${this.epochDir(room, epoch)}snap/${pad(seq)}.bin`) : null
   }
 
-  /** snapshot `seq` with its merge context */
+  /**
+   * Snapshot `seq` with its merge context, and what brings the upload to it when it has that (`init`: the file to
+   * open for it is then the upload's, `file(room, 0)`)
+   */
   async snapshot(room: string, seq: number, epoch?: string): Promise<(Snapshot & SnapMeta) | null> {
     epoch ??= (await this.head(room))?.epoch
     if (!epoch) return null
     const d = `${this.epochDir(room, epoch)}snap/${pad(seq)}`
     const meta = parse<SnapMeta>(await this.blobs.get(d + '.json'))
     if (!meta) return null
-    const ctx = await this.blobs.get(d + '.ctx')
-    return { ...meta, ctx: ctx ? decode<Entry[]>(dec.decode(ctx)) : [] }
+    const [ctx, init] = await Promise.all([this.blobs.get(d + '.ctx'), meta.upload ? this.blobs.get(d + '.init') : null])
+    // (one whose `init` is gone is not one to join from: it is missing)
+    if (meta.upload && !init) return null
+    return { ...meta, ctx: ctx ? decode<Entry[]>(dec.decode(ctx)) : [], ...(init ? decode<Pick<Snapshot, 'init' | 'origin'>>(dec.decode(init)) : {}) }
+  }
+
+  /**
+   * The snapshot whose file is opened to join from snapshot `seq`: itself, or 0 (the upload) for one that has `init`.
+   * Null when there is no such snapshot.
+   */
+  async opens(room: string, seq: number, epoch?: string): Promise<number | null> {
+    epoch ??= (await this.head(room))?.epoch
+    if (!epoch) return null
+    const meta = parse<SnapMeta>(await this.blobs.get(`${this.epochDir(room, epoch)}snap/${pad(seq)}.json`))
+    return meta ? (meta.upload ? 0 : seq) : null
   }
 
   /** stored snapshots, oldest first */
@@ -277,6 +297,9 @@ export class RoomStore {
         if (!head) return undefined
         const snapshot = await this.snapshot(room, head.seq, head.epoch)
         const log = await this.batches(room, Math.max(0, head.seq - (this.opts.retain ?? 1000)), Infinity, head.epoch)
+        // (one joined by opening the upload whose `init` is gone: offered without it, it would be the upload taken for
+        // the document at its seq; the room has no snapshot to join from then)
+        if (!snapshot && head.seq > 0 && (await this.opens(room, head.seq, head.epoch)) === 0) return { log }
         return { log, snapshot: snapshot ?? { seq: head.seq, ctx: [] } }
       }),
     )
@@ -295,8 +318,10 @@ export class RoomStore {
       // In order, each only once what it names is stored: the file and its context, then its metadata (what lists it
       // as a version), then the head (what makes it the latest). A save that stops between two leaves nothing that
       // names what is missing.
-      await Promise.all([this.blobs.put(`${d}snap/${pad(snap.seq)}.bin`, file), this.blobs.put(`${d}snap/${pad(snap.seq)}.ctx`, enc.encode(encode(snap.ctx)))])
-      await this.blobs.put(`${d}snap/${pad(snap.seq)}.json`, json({ seq: snap.seq, size: file.length, time, sites: snap.sites } satisfies SnapMeta))
+      const at = `${d}snap/${pad(snap.seq)}`
+      const init = snap.init ? [this.blobs.put(`${at}.init`, enc.encode(encode({ init: snap.init, ...(snap.origin !== undefined ? { origin: snap.origin } : {}) })))] : []
+      await Promise.all([this.blobs.put(`${at}.bin`, file), this.blobs.put(`${at}.ctx`, enc.encode(encode(snap.ctx))), ...init])
+      await this.blobs.put(`${at}.json`, json({ seq: snap.seq, size: file.length, time, sites: snap.sites, ...(snap.init ? { upload: true as const } : {}) } satisfies SnapMeta))
       const next: RoomHead = { ...head, seq: snap.seq, size: file.length, time }
       await this.blobs.put(this.dir(room) + 'head.json', json(next))
       this.heads.set(room, next)
@@ -306,12 +331,16 @@ export class RoomStore {
     })
   }
 
-  /** drops snapshots beyond `keep` and the segments no remaining snapshot needs */
+  /** drops snapshots beyond `keep` and the segments no remaining snapshot needs (and the upload, when none opens it) */
   private async prune(room: string, head: RoomHead) {
     const d = `${this.epochDir(room, head.epoch)}snap/`
-    const seqs = [...new Set((await this.blobs.list(d)).map((k) => Number(/(\d+)\.\w+$/.exec(k)?.[1])).filter((n) => !Number.isNaN(n)))].sort((a, b) => a - b)
+    const keys = await this.blobs.list(d)
+    const seqs = [...new Set(keys.map((k) => Number(/(\d+)\.\w+$/.exec(k)?.[1])).filter((n) => !Number.isNaN(n)))].sort((a, b) => a - b)
     const drop = seqs.slice(0, Math.max(0, seqs.length - this.opts.keep!))
-    for (const s of drop) for (const ext of ['bin', 'json', 'ctx']) await this.blobs.delete(`${d}${pad(s)}.${ext}`)
+    const kept = new Set(seqs.slice(drop.length))
+    // (a snapshot that has `init` is joined by opening the upload)
+    const upload = keys.some((k) => k.endsWith('.init') && kept.has(Number(/(\d+)\.init$/.exec(k)?.[1])))
+    for (const s of drop) for (const ext of ['bin', 'json', 'ctx', 'init']) if (!(s === 0 && ext === 'bin' && upload)) await this.blobs.delete(`${d}${pad(s)}.${ext}`)
     const oldest = seqs[drop.length]
     const floor = Math.min(oldest, head.seq - (this.opts.retain ?? 1000))
     for (const k of await this.blobs.list(`${this.epochDir(room, head.epoch)}ops/`)) {

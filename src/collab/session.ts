@@ -178,7 +178,7 @@ export class CollabSession<Op = unknown> {
         transport.send(
           this.joined
             ? { t: 'hello', room: opts.room, user: opts.user, have: this.rev, last: this.last(), site: this.site, key: this.key }
-            : { t: 'hello', room: opts.room, user: opts.user, base: opts.base || undefined },
+            : { t: 'hello', room: opts.room, user: opts.user, base: opts.base || undefined, init: true },
         )
       } else if (s === 'closed') {
         this.online = false
@@ -407,6 +407,7 @@ export class CollabSession<Op = unknown> {
         if (first) {
           this.log = (m.ctx ?? []) as Entry<Op>[]
           this.setStatus('syncing')
+          if (Array.isArray(m.init) && !(await this.init(m.init as Op[], m.origin))) return
         }
         this.peers.clear()
         for (const p of m.peers) this.peers.set(p.site, checkedPeer(p))
@@ -454,6 +455,31 @@ export class CollabSession<Op = unknown> {
         this.emit('diverged', m.seq)
         return this.fail('This copy of the shared document went out of step with the others; reopen the document')
     }
+  }
+
+  /**
+   * Brings the file opened to the snapshot joined from (see `Snapshot.init`): the room's base file, which it must be.
+   * Another (the snapshot's own document, opened by a host that took the wrong file) would have the operations applied
+   * a second time: the session stops instead. False when it stopped.
+   */
+  private async init(ops: Op[], origin: string | undefined): Promise<boolean> {
+    if (origin !== undefined) {
+      let d: string | undefined
+      try {
+        d = await this.adapter.digest?.()
+      } catch (e) {
+        console.error('[office-engine collab] digest failed', e)
+      }
+      // (none: this copy cannot tell, and the fingerprints it reports later do)
+      if (d !== undefined && d !== origin) {
+        this.fail("The file opened is not the one this shared document starts from: open the room's base file")
+        return false
+      }
+    }
+    await this.remote(ops)
+    this.adapter.settled?.()
+    this.emit('change', undefined)
+    return this.statusNow() !== 'error'
   }
 
   private async onBatch(b: Batch) {

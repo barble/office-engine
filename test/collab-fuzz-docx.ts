@@ -11,7 +11,10 @@
  * fingerprints agree. Sentinels (invariant 3): a paragraph "SENT<n>" a replica adds at the end of the document, which
  * no other action touches; it must be there once, unless its author undid since or someone rejected changes.
  */
-import type { DocumentClient } from '../src/core/worker/client'
+import { DocumentClient } from '../src/core/worker/client'
+import { decode, encode } from '../src/collab/codec'
+import { compact } from '../src/collab/compact'
+import type { Snapshot } from '../src/collab/protocol'
 import { getHost } from '../src/collab/hosts'
 import { docxHost } from '../src/collab/docx-host'
 import type { DocxHost } from '../src/collab/docx'
@@ -347,7 +350,50 @@ async function docxExtra(ctx: Ctx): Promise<string[]> {
   }
   const digests = await Promise.all(ctx.reps.map((r) => r.client.direct('collab.digest')))
   if (new Set(digests).size > 1) out.push(`the fingerprints differ: ${digests.join(' ')}`)
+  out.push(...(await snapshotCheck(ctx, digests[0], views[0])))
   return out
+}
+
+/**
+ * The room's document as snapshots (`compact`: the upload and the operations that bring it there, `docxInit`), as a
+ * server takes them: one halfway through the log, the next from it (its `init`, then the batches after it), and a copy
+ * of the upload that joins from that one (`init` in the welcome, its file checked against `origin`). Each is the
+ * replicas' document: fingerprint, what it shows, its worker in step with its model.
+ */
+async function snapshotCheck(ctx: Ctx, digest: string | null, view: string[]): Promise<string[]> {
+  const log = ctx.hub.rooms.get('room')?.log ?? []
+  const base = await docxDriver.base()
+  const half = log[Math.floor(log.length / 2)]?.seq ?? 0
+  const first = await DocumentClient.open(base, { worker: false })
+  const next = await DocumentClient.open(base, { worker: false })
+  const joined = await DocumentClient.open(base, { worker: false })
+  const out: string[] = []
+  const same = async (who: string, client: DocumentClient) => {
+    const d = await client.direct('collab.digest')
+    if (d !== digest) out.push(`${who} has another fingerprint: ${d} (the replicas ${digest})`)
+    const shownThere = shown((await docxHost(client)).st)
+    const k = view.findIndex((x, i) => x !== shownThere[i])
+    if (k >= 0 || view.length !== shownThere.length) {
+      const at = k >= 0 ? k : Math.min(view.length, shownThere.length)
+      out.push(`${who} shows paragraph ${at} differently\n      replicas: ${view[at]?.slice(0, 300)}\n      ${who}: ${shownThere[at]?.slice(0, 300)}`)
+    }
+    out.push(...(await outOfStep({ who: 99, client } as Replica)).map((m) => `${who}: ${m}`))
+  }
+  try {
+    const a = await compact(first, { batches: log.filter((b) => b.seq <= half) })
+    const b = await compact(next, { from: a, batches: log })
+    await same(`the copy that applied snapshot ${a.seq} (${a.init?.length} ops) and the batches after it`, next)
+    // (as a store keeps it and the hub sends it)
+    await compact(joined, { from: decode<Snapshot>(encode(b)), batches: [] })
+    await same(`a copy that joined from snapshot ${b.seq} (${b.init?.length} ops)`, joined)
+    return out
+  } catch (e) {
+    return [...out, `snapshot: ${(e as Error).message}`]
+  } finally {
+    first.destroy()
+    next.destroy()
+    joined.destroy()
+  }
 }
 
 async function docxLoss(ctx: Ctx, rep: Replica, g: GenLog): Promise<string[]> {

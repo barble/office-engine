@@ -31,7 +31,7 @@ async function room(sample: string) {
 }
 
 const join = (id: string, user: string, base = 0) =>
-  viewer({ src: `${HTTP}/rooms/${id}/file?seq=${base}`, name: 'shared.xlsx', collab: `ws://localhost:${PORT}/collab`, room: id, user, base, editable: true })
+  viewer({ src: `${HTTP}/rooms/${id}/file?base=${base}`, name: 'shared.xlsx', collab: `ws://localhost:${PORT}/collab`, room: id, user, base, editable: true })
 
 describe('real-time collaboration', () => {
   test('edits reach the other editor; presence is shown', async () => {

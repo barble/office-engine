@@ -109,6 +109,62 @@ describe('RoomStore', () => {
     expect((await store.batches('x', 0)).map((b) => b.seq)).toEqual([7, 8, 9])
   })
 
+  test('a snapshot joined by opening the upload (`init`): stored and loaded with it, and the upload kept while one is', async () => {
+    const blobs = new MemoryBlobStore()
+    const store = new RoomStore(blobs, { flushMs: 0, keep: 2, retain: 1 })
+    let head = await store.create('x', bytes('v0'), INFO)
+    const init = (s: number) => [{ t: 'image', key: `k${s}`, bytes: new Uint8Array([s, 255]) }, { t: 'blocks', before: [{ p: 1 }], prev: null, next: [] }]
+    for (let s = 1; s <= 9; s++) {
+      store.append('x', batch(s))
+      await store.flush()
+      if (s % 3 === 0) head = (await store.save('x', head, { seq: s, ctx: [], init: init(s), origin: `d${s}` }, bytes(`v${s}`)))!
+    }
+    expect(await store.snapshot('x', 9)).toMatchObject({ seq: 9, ctx: [], init: init(9), origin: 'd9' })
+    expect((await store.load('x'))?.snapshot).toMatchObject({ seq: 9, init: init(9), origin: 'd9' })
+    // its file is the document at 9, for a download; the one to open to join from it is the upload's
+    expect(new TextDecoder().decode((await store.file('x', 9))!)).toBe('v9')
+    expect(await store.opens('x', 9)).toBe(0)
+    expect(await store.opens('x', 7)).toBeNull()
+    // older snapshots go (`keep`), the upload stays
+    expect((await store.versions('x')).map((v) => v.seq)).toEqual([6, 9])
+    expect(await store.snapshot('x', 3)).toBeNull()
+    expect(new TextDecoder().decode((await store.file('x', 0))!)).toBe('v0')
+    expect(keys(blobs).filter((k) => k.endsWith('.init')).map((k) => Number(/(\d+)\.init$/.exec(k)![1]))).toEqual([6, 9])
+    // a snapshot of another kind: its own file is opened
+    head = (await store.save('x', head, { seq: 10, ctx: [] }, bytes('v10')))!
+    expect(await store.opens('x', 10)).toBe(10)
+    expect((await store.snapshot('x', 10))?.init).toBeUndefined()
+    // (one whose `init` is gone is not offered)
+    await blobs.delete(keys(blobs).find((k) => k.endsWith(`${String(9).padStart(12, '0')}.init`))!)
+    expect(await store.snapshot('x', 9)).toBeNull()
+  })
+
+  test("the head snapshot's `init` gone: the room is loaded with no snapshot to join from, not with the upload taken for it", async () => {
+    const blobs = new MemoryBlobStore()
+    const store = new RoomStore(blobs, { flushMs: 0 })
+    const head = await store.create('x', bytes('v0'), INFO)
+    for (let s = 1; s <= 3; s++) store.append('x', batch(s))
+    await store.flush()
+    await store.save('x', head, { seq: 3, ctx: [], init: [], origin: 'd0' }, bytes('v3'))
+    expect((await store.load('x'))?.snapshot).toMatchObject({ seq: 3, init: [], origin: 'd0' })
+    await blobs.delete(keys(blobs).find((k) => k.endsWith('.init'))!)
+    const loaded = await store.load('x')
+    expect(loaded?.snapshot).toBeUndefined()
+    expect(loaded?.log.map((b) => b.seq)).toEqual([1, 2, 3])
+  })
+
+  test('the upload goes with the snapshots when none is joined by opening it', async () => {
+    const blobs = new MemoryBlobStore()
+    const store = new RoomStore(blobs, { flushMs: 0, keep: 1, retain: 1 })
+    let head = await store.create('x', bytes('v0'), INFO)
+    for (let s = 1; s <= 4; s++) {
+      store.append('x', batch(s))
+      await store.flush()
+      if (s % 2 === 0) head = (await store.save('x', head, { seq: s, ctx: [] }, bytes(`v${s}`)))!
+    }
+    expect(await store.file('x', 0)).toBeNull()
+  })
+
   test('room ids never escape the store prefix', async () => {
     const blobs = new MemoryBlobStore()
     const store = new RoomStore(blobs, { prefix: 'collab/' })
