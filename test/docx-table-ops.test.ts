@@ -191,3 +191,115 @@ describe('a row added to a table made in a heading', () => {
     client.destroy()
   })
 })
+
+describe('a table new to the file is saved where the document has it', () => {
+  /** pastes `html` at `o` of block `bi`, then the first cell's text of each table, in the model and in the file saved and opened again */
+  async function paste(pick: (blocks: Block[]) => { bi: number; o: number }, html: string) {
+    const { DocumentClient } = await import('../src/core/worker/client')
+    const { docxHost, docxWritten } = await import('../src/collab/docx-host')
+    const client = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
+    const host = await docxHost(client)
+    const { bi, o } = pick(host.st.blocks)
+    host.editor.pasteRich({ a: { pa: String(bi), o }, f: { pa: String(bi), o } }, { files: [], getData: (t: string) => (t === 'text/html' ? html : '') } as unknown as DataTransfer)
+    await docxWritten(host)
+    const firsts = (blocks: Block[]) => blocks.flatMap((b) => (b.t === 'tbl' ? [textOf(b.rows[0].cells[0].blocks[0])] : []))
+    const model = firsts(host.st.blocks)
+    const saved = await client.call('save')
+    client.destroy()
+    const again = await DocumentClient.open(saved, { worker: false })
+    const reopened = firsts((await docxHost(again)).st.blocks)
+    again.destroy()
+    return { model, reopened }
+  }
+  const endOf = (blocks: Block[], bi: number) => ({ bi, o: (blocks[bi] as Paragraph).runs.map((r) => (r.t === 'text' ? r.text.length : 1)).reduce((a, b) => a + b, 0) })
+
+  test('two tables pasted together keep their order (they were saved the other way round)', async () => {
+    const { model, reopened } = await paste(
+      (blocks) => endOf(blocks, blocks.findIndex((b) => b.t === 'p' && b.pid !== undefined && !b.ro && textOf(b).length > 0)),
+      '<p>x</p><table><tr><td>AAA</td><td>a</td></tr></table><table><tr><td>BBB</td><td>b</td></tr></table><p>y</p>',
+    )
+    expect(model.filter((t) => t === 'AAA' || t === 'BBB')).toEqual(['AAA', 'BBB'])
+    expect(reopened).toEqual(model)
+  })
+
+  test('one pasted right after a table of the file stays after it (it was saved before it)', async () => {
+    const { model, reopened } = await paste((blocks) => ({ bi: blocks.findIndex((b) => b.t === 'tbl' && b.item !== undefined) + 1, o: 0 }), '<table><tr><td>CCC</td><td>c</td></tr></table><p>z</p>')
+    expect(model.indexOf('CCC')).toBe(model.indexOf('Region') + 1)
+    expect(reopened).toEqual(model)
+  })
+})
+
+describe('a table new to the file, put next to what has a place', () => {
+  test('the block before it unknown to the worker: it goes in front of the block after it', async () => {
+    const { DocumentClient } = await import('../src/core/worker/client')
+    const { docxHost } = await import('../src/collab/docx-host')
+    const client = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
+    const { st } = await docxHost(client)
+    const p = st.blocks.find((b): b is Paragraph => b.t === 'p' && b.pid !== undefined && textOf(b).startsWith('This document shows'))!
+    const t = newTable(1, 2, 300, mk)
+    t.rows[0].cells[0].blocks = [para('DDD')]
+    t.tid = pid++
+    // (a table it followed, whose write never reached the worker)
+    await client.direct('docx.table', { tid: t.tid, anchor: 999_999_999, before: p.pid, spec: tableSpec(t) })
+    const zip = await ZipArchive.open(new BlobSource(await client.call('save')))
+    const xml = new TextDecoder().decode(await zip.bytes('word/document.xml'))
+    expect(xml.indexOf('>DDD<')).toBeGreaterThan(0)
+    expect(xml.indexOf('>DDD<')).toBeLessThan(xml.indexOf('This document shows'))
+    expect(xml.lastIndexOf('<w:p', xml.indexOf('This document shows'))).toBeGreaterThan(xml.indexOf('>DDD<'))
+    client.destroy()
+  })
+})
+
+describe('a paste that brings a table into a paragraph a page break cuts', () => {
+  test('the break goes with the paste\'s last line: the paragraph stays whole, the file keeps the break; undo and redo too', async () => {
+    const { DocumentClient } = await import('../src/core/worker/client')
+    const { docxHost, docxWritten } = await import('../src/collab/docx-host')
+    const { bodyOrder } = await import('../src/core/docx/writer')
+    const client = await DocumentClient.open(Bun.file(S('sample.docx')) as unknown as Blob, { worker: false })
+    const host = await docxHost(client)
+    const { editor, st } = host
+    const doc = (client as unknown as { engine: { docx: import('../src/core/docx/parser').DocxDocument } }).engine.docx
+    // the paragraph holding only a page break: two parts of one pid, the second starts with the break
+    const bi = st.blocks.findIndex((b) => b.t === 'p' && b.pb && b.pid !== undefined) - 1
+    expect(st.blocks[bi]).toMatchObject({ t: 'p', pid: 35 })
+    const html = '<p>pasted line</p><table><tr><td>EEE</td><td>e</td></tr></table><p>last line</p>'
+    editor.pasteRich({ a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } }, { files: [], getData: (t: string) => (t === 'text/html' ? html : '') } as unknown as DataTransfer)
+    await docxWritten(host)
+    /** each pid's parts stand together, and the worker writes the paragraphs in the model's order */
+    const whole = () => {
+      const pids = st.blocks.flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [b.pid] : []))
+      const runs = pids.filter((pid, i) => pid !== pids[i - 1])
+      expect(new Set(runs).size).toBe(runs.length)
+      const order = bodyOrder(doc).filter((pid) => runs.includes(pid))
+      expect(order).toEqual(runs.filter((pid) => order.includes(pid)))
+    }
+    whole()
+    const last = st.blocks.findIndex((b) => b.t === 'p' && textOf(b) === 'last line')
+    expect(st.blocks[last + 1]).toMatchObject({ t: 'p', pb: true, pid: (st.blocks[last] as Paragraph).pid })
+    const xml = async () => new TextDecoder().decode(await (await ZipArchive.open(new BlobSource(await client.call('save')))).bytes('word/document.xml'))
+    const saved = await xml()
+    expect(saved.indexOf('>last line<')).toBeGreaterThan(saved.indexOf('>EEE<'))
+    expect(saved.indexOf('w:type="page"', saved.indexOf('>last line<'))).toBeGreaterThan(0)
+    const pid = 35
+    // every step undone, then done again: each time whole
+    let steps = 0
+    while (editor.canUndo) {
+      editor.undo()
+      await docxWritten(host)
+      whole()
+      steps++
+    }
+    // undone: the paragraph as it was, the break back in it
+    expect(st.blocks[bi]).toMatchObject({ t: 'p', pid })
+    expect(textOf(st.blocks[bi])).toBe('')
+    expect(st.blocks[bi + 1]).toMatchObject({ t: 'p', pb: true, pid })
+    for (let k = 0; k < steps; k++) {
+      editor.redo()
+      await docxWritten(host)
+      whole()
+    }
+    const again = await xml()
+    expect(again.indexOf('w:type="page"', again.indexOf('>last line<'))).toBeGreaterThan(0)
+    client.destroy()
+  })
+})
